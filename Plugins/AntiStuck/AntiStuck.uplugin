@@ -3,7 +3,7 @@
 	"Version": 1,
 	"VersionName": "0.1.0",
 	"FriendlyName": "AntiStuck",
-	"Description": "Add one component to any AI character and it notices when it is stuck, works out why and frees itself.",
+	"Description": "Notices when an AI character is stuck, works out why, frees it, and reports the spot so the map can be fixed.",
 	"Category": "Reuse",
 	"CanContainContent": true,
 	"Modules": [

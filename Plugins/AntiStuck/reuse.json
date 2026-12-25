@@ -1,7 +1,7 @@
 {
 	"name": "AntiStuck",
-	"summary": "Add one component to any AI character and it notices when it is stuck, works out why and frees itself.",
-	"multiplayer": "TODO: say what the server owns, what clients may ask for, and what they see",
-	"tags": [],
+	"summary": "Add one component to an AI character that uses ordinary pathfinding: it notices when it is stuck on walls, railings, stairs, ledges or in crowds, works out why, frees itself, shares what worked with the others, and writes every stuck spot to a file so the map can be fixed.",
+	"multiplayer": "Runs on the server only and replicates nothing. Clients ask for nothing and see the result through normal character movement. A character is relocated only while no player can see it.",
+	"tags": ["ai", "navigation", "stuck", "pathfinding", "movement", "zombies", "horde", "stairs", "railing", "recovery", "map debugging", "server authority"],
 	"requires": []
 }

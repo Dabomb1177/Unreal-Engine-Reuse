@@ -1,68 +1,156 @@
 #include "AntiStuckComponent.h"
 
+#include "AntiStuckSubsystem.h"
+#include "Components/BoxComponent.h"
+#include "Components/CapsuleComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
+#include "GameFramework/Character.h"
+#include "GameFramework/CharacterMovementComponent.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/FileHelper.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
 namespace
 {
-/** An empty game world that lasts for one test. */
-struct FScopedTestWorld
+/** A floor, and a ledge 60 cm high that a character with a step height of 45 cm walks against. */
+struct FLedgeWorld
 {
-	FScopedTestWorld()
+	FLedgeWorld()
 	{
 		World = UWorld::CreateWorld(EWorldType::Game, false);
 		GEngine->CreateNewWorldContext(EWorldType::Game).SetCurrentWorld(World);
 		World->InitializeActorsForPlay(FURL());
 		World->BeginPlay();
+		AddBox(FVector(0, 0, -50), FVector(2000, 2000, 50));
+		AddBox(FVector(700, 0, 30), FVector(500, 1000, 30));
+
+		Character = World->SpawnActor<ACharacter>(ACharacter::StaticClass(), FTransform(FVector(0, 0, 95)));
+		Character->GetCharacterMovement()->bRunPhysicsWithNoController = true;
+		Character->GetCharacterMovement()->MaxStepHeight = 45;
 	}
 
-	~FScopedTestWorld()
+	~FLedgeWorld()
 	{
 		GEngine->DestroyWorldContext(World);
 		World->DestroyWorld(false);
 	}
 
+	void AddBox(const FVector& Center, const FVector& Extent)
+	{
+		AActor* Actor = World->SpawnActor<AActor>();
+		UBoxComponent* Box = NewObject<UBoxComponent>(Actor);
+		Box->SetBoxExtent(Extent);
+		Box->SetCollisionProfileName(TEXT("BlockAll"));
+		Actor->SetRootComponent(Box);
+		Box->RegisterComponent();
+		Actor->SetActorLocation(Center);
+	}
+
+	UAntiStuckComponent* AddHelp()
+	{
+		UAntiStuckComponent* Component = NewObject<UAntiStuckComponent>(Character);
+		Component->RegisterComponent();
+		return Component;
+	}
+
+	/** Walks towards the ledge for one frame. */
+	void Step()
+	{
+		Character->AddMovementInput(FVector(1, 0, 0));
+		++GFrameCounter; // Timers and the search budget count frames.
+		World->Tick(LEVELTICK_All, 1.f / 60);
+	}
+
+	double FeetHeight() const
+	{
+		return Character->GetActorLocation().Z - Character->GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
+	}
+
 	UWorld* World = nullptr;
+	ACharacter* Character = nullptr;
 };
-
-UAntiStuckComponent* AddComponent(UWorld* World)
-{
-	AActor* Actor = World->SpawnActor<AActor>();
-	UAntiStuckComponent* Component = NewObject<UAntiStuckComponent>(Actor);
-	Component->RegisterComponent();
-	return Component;
-}
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAntiStuckServerSetsValueTest, "Reuse.AntiStuck.ServerSetsValue",
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAntiStuckLedgeTest, "Reuse.AntiStuck.HelpsOverALedge",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
 
-bool FAntiStuckServerSetsValueTest::RunTest(const FString& Parameters)
+bool FAntiStuckLedgeTest::RunTest(const FString& Parameters)
 {
-	FScopedTestWorld Test;
-	UAntiStuckComponent* Component = AddComponent(Test.World);
+	FLedgeWorld Test;
+	for (int32 I = 0; I < 180; ++I)
+	{
+		Test.Step();
+	}
+	TestTrue(TEXT("without help it stays in front of the ledge"), Test.FeetHeight() < 10);
 
-	TestTrue(TEXT("the component replicates"), Component->GetIsReplicated());
-	TestTrue(TEXT("the server may set the value"), Component->SetValue(5));
-	TestEqual(TEXT("the value changed"), Component->GetValue(), 5);
+	UAntiStuckComponent* Component = Test.AddHelp();
+	for (int32 I = 0; I < 240 && Test.FeetHeight() < 55; ++I)
+	{
+		Test.Step();
+	}
+	TestTrue(TEXT("with help it gets onto the ledge"), Test.FeetHeight() >= 55);
+	TestTrue(TEXT("it knew what was in the way"), Component->GetCause() == EAntiStuckCause::StepTooHigh);
+	TestEqual(TEXT("the place is remembered"), Test.World->GetSubsystem<UAntiStuckSubsystem>()->GetNumPlaces(), 1);
+
+	for (int32 I = 0; I < 60; ++I)
+	{
+		Test.Step();
+	}
+	TestFalse(TEXT("it lets go afterwards"), Component->IsRecovering());
+	TestEqual(TEXT("the step height is the character's own again"), Test.Character->GetCharacterMovement()->MaxStepHeight, 45.f);
 	return true;
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAntiStuckClientCannotSetValueTest, "Reuse.AntiStuck.ClientCannotSetValue",
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAntiStuckPauseTest, "Reuse.AntiStuck.PauseLetsGo",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
 
-bool FAntiStuckClientCannotSetValueTest::RunTest(const FString& Parameters)
+bool FAntiStuckPauseTest::RunTest(const FString& Parameters)
 {
-	FScopedTestWorld Test;
-	UAntiStuckComponent* Component = AddComponent(Test.World);
-	Component->GetOwner()->SetRole(ROLE_SimulatedProxy);
+	FLedgeWorld Test;
+	UAntiStuckComponent* Component = Test.AddHelp();
+	const UCharacterMovementComponent* Movement = Test.Character->GetCharacterMovement();
+	for (int32 I = 0; I < 480 && Movement->MaxStepHeight < 46; ++I)
+	{
+		Test.Step();
+	}
+	TestTrue(TEXT("it raises the step height"), Movement->MaxStepHeight > 46);
+	Component->SetPaused(true);
+	TestFalse(TEXT("it no longer controls the character"), Component->IsRecovering());
+	TestEqual(TEXT("the step height is the character's own again"), Movement->MaxStepHeight, 45.f);
+	return true;
+}
 
-	TestFalse(TEXT("a client may not set the value"), Component->SetValue(5));
-	TestEqual(TEXT("the value did not change"), Component->GetValue(), 0);
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAntiStuckClientTest, "Reuse.AntiStuck.IdleOnClients",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FAntiStuckClientTest::RunTest(const FString& Parameters)
+{
+	FLedgeWorld Test;
+	Test.Character->SetRole(ROLE_SimulatedProxy);
+	const UAntiStuckComponent* Component = Test.AddHelp();
+	TestFalse(TEXT("it does not tick on a client"), Component->IsComponentTickEnabled());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAntiStuckReportTest, "Reuse.AntiStuck.WritesTheReport",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FAntiStuckReportTest::RunTest(const FString& Parameters)
+{
+	FLedgeWorld Test;
+	UAntiStuckSubsystem* Shared = Test.World->GetSubsystem<UAntiStuckSubsystem>();
+	if (!TestNotNull(TEXT("the subsystem exists"), Shared))
+	{
+		return false;
+	}
+	Shared->Places.Confirm({1, 2, 3}, {1, 0, 0}, reuse::antistuck::Cause::LowObstacle, 5);
+	const FString File = Shared->WriteReport();
+	FString Text;
+	TestTrue(TEXT("the file can be read"), FFileHelper::LoadFileToString(Text, *File));
+	TestTrue(TEXT("it contains the place"), Text.Contains(TEXT("\"location\": [1, 2, 3], \"cause\": \"LowObstacle\"")));
 	return true;
 }
 
