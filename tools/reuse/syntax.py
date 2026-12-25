@@ -70,6 +70,27 @@ def _expand_bodies(text: str) -> str:
     return text
 
 
+def _stub_header(stubs: Path, plugin: str) -> str:
+    """The stand-ins, plus members this plugin adds to them in extra/<Plugin>.members.
+
+    Each line there is `Class: declarations`, because C++ cannot reopen a class.
+    """
+    text = (stubs / "UEStub.h").read_text(encoding="utf-8")
+    added = stubs / "extra" / f"{plugin}.members"
+    if added.is_file():
+        for number, raw in enumerate(added.read_text(encoding="utf-8").splitlines(), 1):
+            line = raw.split("//")[0].strip()
+            if not line:
+                continue
+            name, _, members = line.partition(":")
+            m = re.search(rf"\b(?:class|struct)\s+{re.escape(name.strip())}\b[^;{{(]*\{{", text)
+            if not m or not members.strip():
+                raise ReuseError(f"{added.name}:{number}: no stand-in class {name.strip()!r}, or no members",
+                                 "write `Class: declarations;`, or declare a new class in the .h file")
+            text = text[:m.end()] + f" public: {members.strip()}" + text[m.end():]
+    return text
+
+
 def _known(repo, plugin: str):
     """Engine headers the stand-ins cover, and which header each engine type needs."""
     headers, owner = set(), {}
@@ -122,6 +143,7 @@ def syntax_plugin(repo, name: str):
             out = engine / header
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text('#pragma once\n#include "UEStub.h"\n', encoding="utf-8")
+        (engine / "UEStub.h").write_text(_stub_header(stubs, name), encoding="utf-8")
         extra = stubs / "extra" / f"{name}.h"
         prelude = temp / "prelude.h"
         prelude.write_text('#include "UEStub.h"\n' + (f'#include "{extra}"\n' if extra.is_file() else ""))
@@ -150,20 +172,32 @@ def syntax_plugin(repo, name: str):
 
         module_dirs = [p for p in (temp / "Source").glob("*/*") if p.name in ("Public", "Private")]
         exports = [f"-D{p.parent.name.upper()}_API=" for p in module_dirs]
-        command = ["clang++", "-std=c++20", *sorted(set(exports)), "-fsyntax-only", "-fno-exceptions", "-fno-rtti", "-Wall",
+        command = ["clang++", "-std=c++20", *sorted(set(exports)), "-fno-exceptions", "-fno-rtti", "-Wall",
                    "-Wshadow", "-Wno-unused-value", "-Wno-unused-private-field", "-Wno-undefined-inline",
                    "-Wno-undefined-internal", "-Wno-unused-variable", "-Wno-unused-function",
                    "-Wno-undefined-var-template", "-ferror-limit=30",
-                   f"-I{engine}", f"-I{stubs}", *[f"-I{d}" for d in module_dirs], "-include", str(prelude)]
+                   f"-I{engine}", *[f"-I{d}" for d in module_dirs], "-include", str(prelude)]
+        # Parse the stand-ins once instead of once per file.
+        compiled = subprocess.run([*command[:-2], "-x", "c++-header", str(prelude), "-o", f"{prelude}.pch"],
+                                  capture_output=True, text=True, errors="replace")
+        if compiled.returncode == 0:
+            command[-2:] = ["-include-pch", f"{prelude}.pch"]
 
         def compile_one(path):
             # No processor slot: this takes about a second and should not queue behind long tests.
-            return subprocess.run([*command, str(temp / path.relative_to(folder))],
+            return subprocess.run([*command, "-fsyntax-only", str(path)],
                                   capture_output=True, text=True, errors="replace").stderr
 
         sources = [p for p in files if p.suffix == ".cpp"]
         with ThreadPoolExecutor(2) as pool:
-            output = "".join(pool.map(compile_one, sources))
+            # Unreal also compiles a module's files as one, where names in separate files can collide.
+            units = [temp / p.relative_to(folder) for p in sources]
+            for module in sorted({p.parts[len(temp.parts) + 1] for p in units}):
+                unity = temp / f"Unity_{module}.cpp"
+                unity.write_text("".join(f'#include "{p}"\n' for p in units
+                                         if p.parts[len(temp.parts) + 1] == module))
+                units.append(unity)
+            output = "".join(pool.map(compile_one, units))
         for item in parse_build_log(output):
             item["file"] = item["file"].replace(str(temp), repo.show(folder))
             problems.append(item)

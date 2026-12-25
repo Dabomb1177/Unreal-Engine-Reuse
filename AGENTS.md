@@ -68,8 +68,9 @@ claim something works in Unreal before `test` has passed.
 ## Rules
 
 - Units are Unreal's: centimetres, seconds, degrees. Z is up.
-- New engine calls that `syntax` does not know go in `tools/ue_stubs/extra/<Name>.h` (declarations)
-  and `extra/<Name>.txt` (one header per line, then the types that need it). Declare them as the
+- New engine calls that `syntax` does not know go in `tools/ue_stubs/extra/`: new classes and
+  functions in `<Name>.h`, new members of a known class in `<Name>.members` (`AActor: void Foo();` per
+  line), and headers in `<Name>.txt` (one per line, then the types that need it). Declare them as the
   engine really does. If you are unsure that something exists, use something you are sure of.
 - Do not weaken a test or a check to get a pass.
 - Never edit `verified.json`.

@@ -93,3 +93,27 @@ def test_cores_stay_free_of_unreal(cmd, demo, line, expected):
     with open(demo / CORE, "a") as f:
         f.write("\n" + line + "\n")
     assert expected in {p["code"] for p in cmd("check")[1]["problems"]}
+
+
+def test_missing_engine_members_can_be_declared(cmd, demo, repo):
+    edit(demo / SOURCE, "OnRep_Value(OldValue); //", "GetOwner()->DoNewThing(3); //")
+    assert "DoNewThing" in messages(cmd("syntax")[1])
+    extra = repo.root / "tools/ue_stubs/extra/Demo.members"
+    extra.write_text("AActor: void DoNewThing(int32);  // added in 5.9\n")
+    assert cmd("syntax")[0] == 0
+    extra.write_text("ANotThere: void DoNewThing(int32);\n")
+    code, out = cmd("syntax")
+    assert code == 2 and "ANotThere" in out["summary"]
+
+
+def test_names_that_collide_in_a_unity_build_are_reported(cmd, demo):
+    for file in ("One", "Two"):
+        (demo / f"Source/Demo/Private/{file}.cpp").write_text(
+            '#include "CoreMinimal.h"\nstatic int32 Limit() { return 1; }\nint32 Use' + file + "() { return Limit(); }\n")
+    code, out = cmd("syntax")
+    assert code == 1 and "redefinition of 'Limit'" in messages(out)
+
+
+def test_mixed_integer_types_are_reported(cmd, demo):
+    edit(demo / SOURCE, "OnRep_Value(OldValue); //", "FMath::Max(uint32(1), OldValue); //")
+    assert "Max" in messages(cmd("syntax")[1])
