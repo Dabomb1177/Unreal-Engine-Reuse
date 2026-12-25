@@ -419,22 +419,24 @@ i32 World::FindOrAddPlayer(std::string_view Key, std::string_view Name)
 {
 	Key = Key.substr(0, kLongestKey);
 	const i32 Known = FindPlayer(Key);
-	if (Known != kNone && !Name.empty())
+	if (Known != kNone)
 	{
-		S.Players[size_t(Known)].Name = Shorten(Name, 64);
+		Player& Back = S.Players[size_t(Known)];
+		Back.LastSeenDay = S.Day();
+		Back.Name = Name.empty() ? Back.Name : Shorten(Name, 64);
 	}
 	if (Known != kNone || Key.empty())
 	{
 		return Known;
 	}
 	Player New{.Key = std::string(Key), .Name = Shorten(Name, 64), .Views = std::vector<View>(S.Factions.size()),
-		.Standing = std::vector<std::int8_t>(S.Factions.size()), .LastDeedDay = 0};
+		.Standing = std::vector<std::int8_t>(S.Factions.size()), .LastSeenDay = S.Day()};
 	if (S.Players.size() < size_t(kMaxPlayers))
 	{
 		S.Players.push_back(std::move(New));
 		return i32(S.Players.size()) - 1;
 	}
-	// Everyone has a place already. Reuse one that nobody in the world remembers.
+	// Everyone has a place already. Reuse that of the player who has been away for longest, of those nobody in the world remembers.
 	std::array<bool, kMaxPlayers> Remembered{};
 	const auto Mark = [&Remembered](Actor Who)
 	{
@@ -447,6 +449,7 @@ i32 World::FindOrAddPlayer(std::string_view Key, std::string_view Name)
 	{
 		Mark(E.By);
 		Mark(E.To);
+		Mark(E.Blamed);
 	}
 	for (const Person& P : S.People)
 	{
@@ -460,15 +463,19 @@ i32 World::FindOrAddPlayer(std::string_view Key, std::string_view Name)
 	{
 		Mark(M.Blamed);
 	}
+	i32 Oldest = kNone;
 	for (size_t P = 0; P < S.Players.size(); ++P)
 	{
-		if (!Remembered[P])
+		if (!Remembered[P] && (Oldest == kNone || S.Players[P].LastSeenDay < S.Players[size_t(Oldest)].LastSeenDay))
 		{
-			S.Players[P] = std::move(New);
-			return i32(P);
+			Oldest = i32(P);
 		}
 	}
-	return kNone;
+	if (Oldest != kNone)
+	{
+		S.Players[size_t(Oldest)] = std::move(New);
+	}
+	return Oldest;
 }
 
 bool World::NameRegion(i32 Region, std::string_view Name)
@@ -479,6 +486,30 @@ bool World::NameRegion(i32 Region, std::string_view Name)
 	}
 	S.Regions[size_t(Region)].Name = Shorten(Name, 64);
 	return true;
+}
+
+i32 World::ChooseLand(std::span<const i32> Near, std::span<const i32> Taken) const
+{
+	i32 Best = kNone, Least = 0;
+	for (i32 R = 0; R < RegionCount(); ++R)
+	{
+		if (std::find(Taken.begin(), Taken.end(), R) != Taken.end())
+		{
+			continue;
+		}
+		i32 Closest = 1 << 20;
+		for (const i32 Known : Near)
+		{
+			const i32 Hours = TravelHours(R, Known);
+			Closest = Hours == kNone ? Closest : std::min(Closest, Hours);
+		}
+		if (Best == kNone || Closest < Least)
+		{
+			Best = R;
+			Least = Closest;
+		}
+	}
+	return Best;
 }
 
 bool World::SetDanger(i32 Region, i32 PerMille)
@@ -499,7 +530,7 @@ DeedOutcome World::Report(const Deed& What)
 		return Fail(DeedResult::NoSuchPlayer);
 	}
 	const Actor Doer = Actor::OfPlayer(What.Player);
-	S.Players[size_t(What.Player)].LastDeedDay = S.Day();
+	S.Players[size_t(What.Player)].LastSeenDay = S.Day();
 	const bool bRegion = What.Region >= 0 && What.Region < RegionCount();
 	Region* Place = bRegion ? &S.Regions[size_t(What.Region)] : nullptr;
 	const auto Lives = [this](i32 F) { return F >= 0 && F < FactionCount() && S.Factions[size_t(F)].Alive; };
@@ -642,6 +673,18 @@ DeedOutcome World::Report(const Deed& What)
 		Feel(Other, Doer, 150, Because);
 		EndWar(One, Other, Because);
 		return Done(Because, 1);
+	}
+	case DeedKind::RaiseRebellion:
+	{
+		if (!Place || Place->Owner == kNone)
+		{
+			return Fail(DeedResult::NoSuchTarget);
+		}
+		Id Call = 0;
+		const bool bContent = Place->Unrest < kReadyToRise;
+		const bool bFighting = std::any_of(S.Battles.begin(), S.Battles.end(), [&](const Battle& B) { return !B.Over && B.Region == What.Region; });
+		const i64 Rebels = bContent || bFighting ? 0 : RiseUp(What.Region, Doer, bSecret, &Call);
+		return Rebels > 0 ? Done(Call, Rebels) : Fail(DeedResult::Refused);
 	}
 	}
 	return Fail(DeedResult::NoSuchTarget);

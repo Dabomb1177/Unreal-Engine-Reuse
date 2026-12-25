@@ -15,6 +15,8 @@ constexpr i64 kMostGoods = 1'000'000'000'000;
 constexpr i64 kMostPeople = 1'000'000'000;
 constexpr i64 kMostHours = 24ll * 1'000'000;
 constexpr i32 kMostParties = 4096;
+constexpr i32 kMostFalls = 2; // after that nobody believes in the return of a faction any more
+constexpr i32 kReadyToRise = 250; // the unrest at which people follow somebody who calls them to arms
 
 /** What the world does each hour and each day, in order. */
 enum class Work : i32
@@ -29,10 +31,22 @@ struct EventMeta
 	i32 Weight;
 	i32 Feeling;       // what the one it was done to feels about the doer
 	bool Mutual;       // both sides feel it
-	const char* Text;  // {by} {to} {at} {who} {n} {regions}
-	const char* Alone; // when nobody did it
+	/**
+	 * Several ways to say it, separated by |. The first also has to make sense if nobody knows who did it.
+	 * {by} {to} {at} {who} {pact} {n}, or {n:thing} for "1 thing" and "2 things".
+	 * What is in [ ] is left out if somebody or some number in it is missing.
+	 */
+	const char* Text;
+	const char* Alone; // when the doer or the other side is missing
 };
 const EventMeta& MetaOf(EventKind Kind);
+
+/** Done quickly and by few, so that a story can name the wrong side. Everybody sees who holds a place and who is at war. */
+inline bool CanBeMistaken(EventKind Kind)
+{
+	return Kind == EventKind::Raid || Kind == EventKind::Murdered || Kind == EventKind::AttemptFailed || Kind == EventKind::PlayerStole || Kind == EventKind::PlayerKilled ||
+		Kind == EventKind::PlayerKilledNotable || Kind == EventKind::PlayerRoused;
+}
 
 /** The first bytes of a text, without cutting a UTF-8 character in half. */
 inline std::string Shorten(std::string_view Text, size_t Most)
@@ -69,6 +83,9 @@ const T* FindById(const std::vector<T>& All, Id Wanted)
 {
 	return FindById(const_cast<std::vector<T>&>(All), Wanted);
 }
+
+/** What a traveller can see and hear in a place. */
+inline Sighting LookAt(const Region& Place) { return {Place.Owner, Place.Soldiers, Place.People, Place.Goods[0], Place.Walls, Place.Hunger}; }
 
 /** The faction an actor belongs to. */
 inline i32 SideOf(const State& S, Actor Who)

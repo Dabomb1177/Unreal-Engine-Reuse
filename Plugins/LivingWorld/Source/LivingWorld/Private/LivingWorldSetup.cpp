@@ -62,6 +62,7 @@ reuse::livingworld::Setup LivingWorld::ToCore(const ULivingWorldSetup& Asset)
 
 void ULivingWorldSetup::Generate()
 {
+	Modify();
 	namespace core = reuse::livingworld;
 	core::Setup Wanted = LivingWorld::ToCore(*this);
 	Wanted.Seed = Seed ? uint32(Seed) : FGuid::NewGuid().A;

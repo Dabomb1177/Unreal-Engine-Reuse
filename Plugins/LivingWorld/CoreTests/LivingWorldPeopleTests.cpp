@@ -276,7 +276,7 @@ TEST(UnseenDeedsAreBlamedOnOthersUntilTheTruthComesOut)
 		EXPECT_EQ(Of.AttitudeToPlayer(F, Player), 0);
 		const i32 Before = Of.Attitude(F, i32(Mistake.Blamed.Ref));
 		EXPECT(Of.Report({.Kind = DeedKind::RevealTruth, .Player = Player, .Faction = F, .Event = Deed.Event}).Result == DeedResult::Done);
-		EXPECT(Of.Attitude(F, i32(Mistake.Blamed.Ref)) > Before);
+		EXPECT(Of.Attitude(F, i32(Mistake.Blamed.Ref)) > Before || Before == -1000); // some are hated for more than one can show
 		EXPECT(Of.AttitudeToPlayer(F, Player) < 0);
 		EXPECT_EQ(Find().Event, Id(0));
 		EXPECT(Of.Report({.Kind = DeedKind::RevealTruth, .Player = Player, .Faction = F, .Event = Deed.Event}).Result == DeedResult::NoSuchTarget);
@@ -427,7 +427,7 @@ TEST(NonsenseFromTheGameChangesNothing)
 		const auto Pick = [&](i32 Most) { return i32(Random() % u64(Most + 4)) - 2; };
 		const State& S = Of.Get();
 		Deed D;
-		D.Kind = static_cast<DeedKind>(Random() % 10); // 9 does not exist
+		D.Kind = static_cast<DeedKind>(Random() % 11); // 10 does not exist
 		D.Player = Random() % 20 ? Player : Pick(1);
 		D.Region = Pick(24);
 		D.Faction = Pick(i32(S.Factions.size()));

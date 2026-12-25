@@ -41,7 +41,7 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Living World")
 	APlayerController* GetPlayer() const;
 
-	/** Server only. */
+	/** Server only, for the subsystem. */
 	void SetKnowledge(const FLivingWorldKnowledge& New);
 
 	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;

@@ -38,11 +38,11 @@ enum class ELivingWorldQuestKind : uint8
 	FeedTheHungry UMETA(ToolTip = "Bring Amount measures of food to Region. Report it with GiveGoods."),
 	TurnTheArmy UMETA(ToolTip = "Stop Party, an army on its way to Region. DestroyParty."),
 	GuardCaravan UMETA(ToolTip = "Keep Party safe until it arrives. SecureRegion makes its road safer."),
-	Avenge UMETA(ToolTip = "The giver wants justice for Event. KillPerson if AgainstPerson is set."),
+	Avenge UMETA(ToolTip = "The giver wants justice for Event. KillPerson with AgainstPerson. If that is 0, another player is to blame."),
 	MakePeace UMETA(ToolTip = "End the war of Faction and AgainstFaction. MakePeace."),
-	RestoreExile UMETA(ToolTip = "The people of Region want their old rulers back."),
+	RestoreExile UMETA(ToolTip = "The people of Region want their old rulers back. RaiseRebellion there."),
 	RevealTruth UMETA(ToolTip = "AgainstFaction blames Faction for Event, wrongly. RevealTruth to AgainstFaction."),
-	ClearRoad UMETA(ToolTip = "Region is dangerous. SecureRegion.")
+	ClearRoad UMETA(ToolTip = "Region is dangerous. SecureRegion until its Danger is below 0.48.")
 };
 
 UENUM(BlueprintType)
@@ -87,7 +87,8 @@ enum class ELivingWorldDeedKind : uint8
 	SecureRegion UMETA(ToolTip = "Region, Amount: tenths of a percent of danger removed, to 1000"),
 	DestroyParty UMETA(ToolTip = "Party. Its cargo goes to the players"),
 	RevealTruth UMETA(ToolTip = "Event, Faction: tell that faction who really did it"),
-	MakePeace UMETA(ToolTip = "Faction, OtherFaction")
+	MakePeace UMETA(ToolTip = "Faction, OtherFaction. Refused if one of them does not want it"),
+	RaiseRebellion UMETA(ToolTip = "Region: call its people to arms against their rulers. Refused if Unrest is below 0.25, if they are fighting already, or if almost nobody is left")
 };
 
 UENUM(BlueprintType)
@@ -336,6 +337,7 @@ struct LIVINGWORLD_API FLivingWorldQuest
 	UPROPERTY(BlueprintReadOnly, Category = "Living World")
 	int32 AgainstFaction = INDEX_NONE;
 
+	/** Who must die (Avenge) or leads the army (TurnTheArmy), or 0. */
 	UPROPERTY(BlueprintReadOnly, Category = "Living World")
 	int64 AgainstPerson = 0;
 
@@ -349,7 +351,7 @@ struct LIVINGWORLD_API FLivingWorldQuest
 	UPROPERTY(BlueprintReadOnly, Category = "Living World")
 	int64 Amount = 0;
 
-	/** The last game day it can be done on, or -1. */
+	/** The day a party arrives, for the quests about one. Otherwise -1: open until its reason is gone. */
 	UPROPERTY(BlueprintReadOnly, Category = "Living World")
 	int32 LastDay = INDEX_NONE;
 
@@ -514,7 +516,11 @@ struct LIVINGWORLD_API FLivingWorldKnowledge
 {
 	GENERATED_BODY()
 
-	/** The game day, or -1 before the world has reached this player. */
+	/** Another number for another world, after StartWorld or a loaded save. 0 before the world has reached this player. */
+	UPROPERTY(BlueprintReadOnly, Category = "Living World")
+	int32 World = 0;
+
+	/** The game day. */
 	UPROPERTY(BlueprintReadOnly, Category = "Living World")
 	int32 Day = INDEX_NONE;
 

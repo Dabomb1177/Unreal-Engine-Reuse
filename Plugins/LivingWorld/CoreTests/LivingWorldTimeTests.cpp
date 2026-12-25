@@ -158,7 +158,7 @@ TEST(EveryCompilerGivesTheSameWorld)
 	// simulation is changed on purpose, print the new number and put it here.
 	const World Of = MakeWorld(2024, 400);
 	std::printf("  seed 2024 after 400 days: %llu\n", static_cast<unsigned long long>(Of.Hash()));
-	EXPECT_EQ(Of.Hash(), 8485847089240966005ull);
+	EXPECT_EQ(Of.Hash(), 119736948238006575ull);
 }
 
 TEST(CatchingUpAfterDaysOfflineIsBounded)

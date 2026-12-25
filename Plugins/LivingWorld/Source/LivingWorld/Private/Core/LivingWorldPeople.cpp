@@ -50,7 +50,7 @@ Id World::PickPerson(i32 InFaction, Role Job) const
 	return Any;
 }
 
-void World::Remember(Person& Who, Actor About, i32 Feeling, Id Because)
+void World::Remember(Person& Who, Actor About, i32 Feeling, Id Because, Tie Lost)
 {
 	if (!About || (About.Kind == ActorKind::Person && About.Ref == Who.Self))
 	{
@@ -59,11 +59,15 @@ void World::Remember(Person& Who, Actor About, i32 Feeling, Id Because)
 	const auto Known = std::find_if(Who.Memories.begin(), Who.Memories.end(), [About](const Memory& M) { return M.About == About; });
 	if (Known != Who.Memories.end())
 	{
-		Known->Event = std::abs(Feeling) >= std::abs(Known->Feeling) ? Because : Known->Event;
+		if (std::abs(Feeling) >= std::abs(Known->Feeling))
+		{
+			Known->Event = Because;
+			Known->Lost = Lost;
+		}
 		Known->Feeling = std::clamp(Known->Feeling + Feeling, -1000, 1000);
 		return;
 	}
-	const Memory New{About, std::clamp(Feeling, -1000, 1000), Because};
+	const Memory New{About, std::clamp(Feeling, -1000, 1000), Because, Lost};
 	if (Who.Memories.size() < kMostMemories)
 	{
 		Who.Memories.push_back(New);
@@ -121,12 +125,18 @@ void World::StepPerson(i32 Index)
 		return;
 	}
 	const i32 At = Victim->Region, Side = Victim->Faction;
+	const Event* Reason = FindEvent(Grudge.Event);
+	const i32 Hated = SideOf(S, Grudge.About);
+	const bool bMistaken = Reason && Reason->By && Reason->By != Grudge.About && Reason->Sides[0] != Hated;
 	if (Chance(0.4 - Victim->Nature.Caution * 0.001))
 	{
-		Kill(Target, EventKind::Murdered, Actor::OfPerson(Self), At, Grudge.Event, Chance(0.5));
+		const bool bSecret = Chance(0.5);
+		Kill(Target, EventKind::Murdered, Actor::OfPerson(Self), At, Grudge.Event, bSecret);
+		FindById(S.Events, PersonRef(Target)->Death)->Mistaken = bMistaken;
 		return;
 	}
 	const Id Failed = Record(EventKind::AttemptFailed, At, Actor::OfPerson(Self), Actor::OfPerson(Target), 0, Grudge.Event, 0, Self);
+	FindById(S.Events, Failed)->Mistaken = bMistaken;
 	Remember(*PersonRef(Target), Actor::OfPerson(Self), -500, Failed);
 	if (Chance(0.4))
 	{
@@ -145,18 +155,32 @@ void World::Kill(Id Who, EventKind How, Actor By, i32 At, Id Cause, bool Secret)
 	Victim->DiedDay = S.Day();
 	++S.Book.Died;
 	const i32 Side = Victim->Faction;
-	const Id Because = Record(How, At, By, Actor::OfPerson(Who), 1, Cause, 0, Who, Secret);
+	const bool bLed = Side != kNone && S.Factions[size_t(Side)].Alive && S.Factions[size_t(Side)].Leader == Who;
+	const i64 Years = How == EventKind::DiedOfAge ? (S.Day() - Victim->BornDay) / S.Tuning.DaysPerYear : 1;
+	const Id Because = Record(How, At, By, Actor::OfPerson(Who), Years, Cause, 0, Who, Secret);
 	Victim->Death = Because;
-	const Actor Blamed = Secret ? Suspect(At, *FindEvent(Because)) : By;
+	const Actor Blamed = FindEvent(Because)->Blamed;
 	for (Person& P : S.People)
 	{
-		const auto Tie = std::find_if(P.Bonds.begin(), P.Bonds.end(), [Who](const Bond& B) { return B.Person == Who; });
-		if (!P.Dead && Tie != P.Bonds.end() && Blamed)
+		if (P.Dead || !Blamed)
 		{
-			Remember(P, Blamed, Tie->Kind == BondKind::Kin ? -750 : Tie->Kind == BondKind::Friend ? -500 : 200, Because);
+			continue;
+		}
+		if (const auto Known = std::find_if(P.Bonds.begin(), P.Bonds.end(), [Who](const Bond& B) { return B.Person == Who; }); Known != P.Bonds.end())
+		{
+			const bool bKin = Known->Kind == BondKind::Kin, bRival = Known->Kind == BondKind::Rival;
+			Remember(P, Blamed, bKin ? -750 : bRival ? 200 : -500, Because, bKin ? Tie::Kin : bRival ? Tie::None : Tie::Friend);
+		}
+		// Whoever wanted this has it now, and is grateful to whoever did it.
+		const auto Grudge = std::find_if(P.Memories.begin(), P.Memories.end(),
+			[&](const Memory& M) { return M.Feeling < -350 && (M.About == Actor::OfPerson(Who) || (bLed && M.About == Actor::OfFaction(Side))); });
+		if (Grudge != P.Memories.end())
+		{
+			Grudge->Feeling /= 4;
+			Remember(P, Blamed, 300, Because);
 		}
 	}
-	if (Side != kNone && S.Factions[size_t(Side)].Alive && S.Factions[size_t(Side)].Leader == Who)
+	if (bLed)
 	{
 		Succeed(Side, Because);
 	}
@@ -189,6 +213,7 @@ void World::Succeed(i32 InFaction, Id Cause)
 		}
 	}
 	const i32 Capital = S.Factions[size_t(InFaction)].Capital;
+	const bool bLandless = std::none_of(S.Regions.begin(), S.Regions.end(), [InFaction](const Region& R) { return R.Owner == InFaction; });
 	if (!Heir)
 	{
 		Region& Home = S.Regions[size_t(Capital)];
@@ -203,7 +228,11 @@ void World::Succeed(i32 InFaction, Id Cause)
 	S.Factions[size_t(InFaction)].Leader = Heir;
 	Person& Chief = *PersonRef(Heir);
 	Chief.Job = Role::Leader;
-	Chief.Region = Capital;
+	Chief.Region = bLandless ? Chief.Region : Capital;
+	if (bLandless)
+	{
+		return; // there is nothing left to inherit, so nobody will tell of it
+	}
 	const Id Because = Record(EventKind::Succession, Capital, Actor::OfFaction(InFaction), {}, 0, Cause, 0, Heir);
 
 	i32 Held = 0, Base = kNone;

@@ -43,9 +43,13 @@ public:
 	UPROPERTY(Config, EditAnywhere, Category = "Time", meta = (ClampMin = "0", ClampMax = "3650"))
 	int32 MaxOfflineDays = 120;
 
-	/** The server spends no more than this on the simulation in one frame. */
+	/** The server spends about this on the simulation in one frame, and only if time is owed. */
 	UPROPERTY(Config, EditAnywhere, Category = "Performance", meta = (ClampMin = "0.05", ClampMax = "20", Units = "ms"))
 	float MaxMsPerFrame = 0.5f;
+
+	/** The same while the past of a new world is simulated. Until that is done there is no new world. */
+	UPROPERTY(Config, EditAnywhere, Category = "Performance", meta = (ClampMin = "0.05", ClampMax = "1000", Units = "ms"))
+	float StartMsPerFrame = 10.f;
 
 	/** How often what each player knows is brought up to date. */
 	UPROPERTY(Config, EditAnywhere, Category = "Performance", meta = (ClampMin = "0.1", ClampMax = "60", Units = "s"))

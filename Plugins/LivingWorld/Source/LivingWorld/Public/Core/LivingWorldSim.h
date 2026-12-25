@@ -12,6 +12,10 @@ struct Belief
 {
 	i32 Owner = kNone;
 	i64 Soldiers = 0;
+	i64 People = 0;
+	i64 Food = 0;
+	i32 Walls = 0;
+	i32 Hunger = 0;
 	i64 AgeDays = 0;
 };
 
@@ -36,6 +40,8 @@ public:
 
 	/** Builds a new world and simulates its past. Bad setup values are corrected. */
 	void Reset(const Setup& InSetup);
+	/** The same, but the past is owed like any other time: the world is ready once StepOne returns false. */
+	void Begin(const Setup& InSetup);
 
 	void AddHours(i64 Hours);
 	/** Returns false when no time is owed. */
@@ -56,6 +62,8 @@ public:
 	bool SetDanger(i32 Region, i32 PerMille);
 	/** All of history then speaks of it by that name. */
 	bool NameRegion(i32 Region, std::string_view Name);
+	/** The land closest to one of Near that is not in Taken, or kNone if there is none left. */
+	i32 ChooseLand(std::span<const i32> Near, std::span<const i32> Taken) const;
 
 	const State& Get() const { return S; }
 	double Price(i32 Region, Good What) const;
@@ -144,7 +152,8 @@ private:
 	void EndBattle(i32 Index, Outcome Result);
 	bool Sack(Party& Raiders);
 	void TakeRegion(i32 Index, i32 NewOwner);
-	void RiseUp(i32 Index);
+	/** Returns how many rise, and adds the call to arms to history if somebody made one. */
+	i64 RiseUp(i32 Index, Actor Rouser = {}, bool Secret = false, Id* Call = nullptr);
 	void CheckAlive(i32 Index, Id Cause, i32 Killer);
 	i32 AddFaction(i32 Parent, i32 At, Id Founder);
 	double Defence(const Region& Place) const;
@@ -154,6 +163,7 @@ private:
 	void Consider(Option& Best, const Option& New) const;
 	void Execute(i32 Index, const Option& Choice);
 	void Survey(i32 Index);
+	void AnswerAllies(i32 Index);
 	void Recruit(i32 Index);
 	void Garrison(i32 Index);
 	void ConsiderDiplomacy(i32 Index, Option& Best);
@@ -178,7 +188,7 @@ private:
 	Person& AddPerson(i32 InFaction, i32 At, Role Job, i32 Age);
 	void Kill(Id Who, EventKind How, Actor By, i32 At, Id Cause, bool Secret);
 	void Succeed(i32 InFaction, Id Cause);
-	void Remember(Person& Who, Actor About, i32 Feeling, Id Because);
+	void Remember(Person& Who, Actor About, i32 Feeling, Id Because, Tie Lost = Tie::None);
 	void KeepCourt(i32 InFaction);
 	void Exile(i32 InFaction, i32 Killer, Id Because);
 	Person* PersonRef(Id Wanted);
@@ -196,6 +206,12 @@ private:
 	void PruneEvents();
 	void PrunePeople();
 	void EndDay();
+
+	// Telling
+	std::string Tell(const Event& What, bool bShort = false) const;
+	std::string Tell(const Event& What, Actor Blamed, i64 Amount) const;
+	std::string TellActor(const Event& What, bool bDoer) const;
+	std::string TellReason(const Event& What, Id& Told) const;
 
 	i32 UnitCount() const;
 	bool DoUnit(i32 Index);

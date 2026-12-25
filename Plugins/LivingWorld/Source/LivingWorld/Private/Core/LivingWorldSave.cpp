@@ -9,7 +9,7 @@ namespace reuse::livingworld
 namespace
 {
 constexpr std::uint32_t kMagic = 0x444c574c; // LWLD
-constexpr std::uint32_t kVersion = 1;
+constexpr std::uint32_t kVersion = 2;
 constexpr size_t kHeader = 16;
 
 u64 Checksum(const std::uint8_t* Data, size_t Size)
@@ -149,10 +149,11 @@ template <class A> void Io(A& Ar, Rules& V)
 template <class A> void Io(A& Ar, Actor& V) { All(Ar, V.Kind, V.Ref); }
 template <class A> void Io(A& Ar, Event& V)
 {
-	All(Ar, V.Self, V.Hour, V.Kind, V.Region, V.By, V.To, V.Person, V.Amount, V.Causes, V.Force, V.Weight, V.HeardBy, V.Secret);
+	All(Ar, V.Self, V.Hour, V.Kind, V.Region, V.By, V.To, V.Sides, V.Blamed, V.Person, V.Amount, V.Causes, V.Force, V.Weight, V.HeardBy, V.Secret,
+		V.Mistaken);
 }
 template <class A> void Io(A& Ar, Rumour& V) { All(Ar, V.Event, V.Blamed, V.Amount, V.Strength, V.Hops, V.HeardDay); }
-template <class A> void Io(A& Ar, Sighting& V) { All(Ar, V.Owner, V.Soldiers); }
+template <class A> void Io(A& Ar, Sighting& V) { All(Ar, V.Owner, V.Soldiers, V.People, V.Food, V.Walls, V.Hunger); }
 template <class A> void Io(A& Ar, Region& V)
 {
 	All(Ar, V.Name, V.X, V.Y, V.Owner, V.Homeland, V.People, V.Soldiers, V.Goods, V.Yield, V.Labour, V.Land, V.Walls, V.Works, V.Stores, V.Hunger, V.Want,
@@ -163,10 +164,10 @@ template <class A> void Io(A& Ar, Pact& V) { All(Ar, V.Kind, V.Since, V.Until, V
 template <class A> void Io(A& Ar, View& V) { All(Ar, V.Deeds, V.GrievanceWeight, V.FavourWeight, V.Grievance, V.Favour, V.SeenSoldiers, V.SeenRegions); }
 template <class A> void Io(A& Ar, Faction& V)
 {
-	All(Ar, V.Name, V.Alive, V.Capital, V.Leader, V.Parent, V.Origin, V.FoundedDay, V.EndedDay, V.Regions, V.PeakRegions, V.PeakDay, V.Restless, V.Views, V.Pacts);
+	All(Ar, V.Name, V.Alive, V.Capital, V.Leader, V.Parent, V.Origin, V.FoundedDay, V.EndedDay, V.Regions, V.PeakRegions, V.PeakDay, V.Falls, V.Restless, V.Views, V.Pacts);
 }
 template <class A> void Io(A& Ar, Bond& V) { All(Ar, V.Person, V.Kind); }
-template <class A> void Io(A& Ar, Memory& V) { All(Ar, V.About, V.Feeling, V.Event); }
+template <class A> void Io(A& Ar, Memory& V) { All(Ar, V.About, V.Feeling, V.Event, V.Lost); }
 template <class A> void Io(A& Ar, Traits& V) { All(Ar, V.Aggression, V.Greed, V.Honour, V.Caution, V.Kindness); }
 template <class A> void Io(A& Ar, Person& V)
 {
@@ -183,7 +184,7 @@ template <class A> void Io(A& Ar, Battle& V)
 }
 template <class A> void Io(A& Ar, Courier& V) { All(Ar, V.Event, V.Faction, V.ArriveHour); }
 template <class A> void Io(A& Ar, Misbelief& V) { All(Ar, V.Faction, V.Event, V.Blamed, V.Effect, V.Day); }
-template <class A> void Io(A& Ar, Player& V) { All(Ar, V.Key, V.Name, V.Views, V.Standing, V.LastDeedDay); }
+template <class A> void Io(A& Ar, Player& V) { All(Ar, V.Key, V.Name, V.Views, V.Standing, V.LastSeenDay); }
 template <class A> void Io(A& Ar, Ledger& V) { All(Ar, V.StartGoods, V.Made, V.Used, V.Lost, V.FromPlayers, V.ToPlayers, V.StartPeople, V.Born, V.Died); }
 template <class A> void Io(A& Ar, State& V)
 {
@@ -399,7 +400,8 @@ bool World::Validate(std::string* Why) const
 		}
 		for (const Sighting& M : R.Seen)
 		{
-			Must(MaybeFaction(M.Owner) && Within(M.Soldiers, 0, kMostPeople), "wrong sighting");
+			Must(MaybeFaction(M.Owner) && Within(M.Soldiers, 0, kMostPeople) && Within(M.People, 0, kMostPeople) && Within(M.Food, 0, 2 * kMostGoods) &&
+					Within(M.Walls, 0, kMaxLevel) && Within(M.Hunger, 0, 1000), "wrong sighting");
 		}
 	}
 	for (i32 F = 0; F < Factions; ++F)
@@ -408,7 +410,7 @@ bool World::Validate(std::string* Why) const
 		Must(Power.Views.size() == S.Factions.size() && Power.Pacts.size() == S.Factions.size(), "wrong number of relations");
 		Must(IsRegion(Power.Capital) && MaybeFaction(Power.Parent) && MaybePerson(Power.Leader) && MaybeEvent(Power.Origin), "a faction points to something unknown");
 		Must(Within(Power.Regions, 0, Regions) && Within(Power.PeakRegions, 0, Regions) && Within(Power.Restless, 0, 1000) && Within(Power.FoundedDay, 0, kMostHours) &&
-				Within(Power.EndedDay, -1, kMostHours) && Within(Power.PeakDay, 0, kMostHours), "wrong value in a faction");
+				Within(Power.EndedDay, -1, kMostHours) && Within(Power.PeakDay, 0, kMostHours) && Power.Falls >= 0, "wrong value in a faction");
 		Must(std::all_of(Power.Views.begin(), Power.Views.end(), IsView), "wrong opinion");
 		for (size_t Other = 0; Other < Power.Pacts.size() && !Problem; ++Other)
 		{
@@ -432,7 +434,7 @@ bool World::Validate(std::string* Why) const
 		}
 		for (const Memory& M : P.Memories)
 		{
-			Must(M.About && IsActor(M.About) && Within(M.Feeling, -1000, 1000) && MaybeEvent(M.Event), "wrong memory");
+			Must(M.About && IsActor(M.About) && Within(M.Feeling, -1000, 1000) && MaybeEvent(M.Event) && M.Lost <= Tie::Friend, "wrong memory");
 		}
 	}
 	for (const Party& P : S.Parties)
@@ -451,7 +453,8 @@ bool World::Validate(std::string* Why) const
 	}
 	for (const Event& E : S.Events)
 	{
-		Must(E.Kind < EventKind::Count && MaybeRegion(E.Region) && IsActor(E.By) && IsActor(E.To) && MaybePerson(E.Person), "an event points to something unknown");
+		Must(E.Kind < EventKind::Count && MaybeRegion(E.Region) && IsActor(E.By) && IsActor(E.To) && IsActor(E.Blamed) && MaybeFaction(E.Sides[0]) &&
+				MaybeFaction(E.Sides[1]) && MaybePerson(E.Person), "an event points to something unknown");
 		Must(Within(E.Hour, 0, S.Now) && Within(E.Amount, 0, 2 * kMostGoods * kGoods * 12) && Within(E.Weight, 0, 1000) && Within(E.Force, 0, 2000), "wrong value in an event");
 		Must(E.Causes[0] || !E.Causes[1], "causes are not in order");
 		for (const Id Cause : E.Causes)
@@ -469,7 +472,7 @@ bool World::Validate(std::string* Why) const
 	}
 	for (const Player& P : S.Players)
 	{
-		Must(!P.Key.empty() && P.Views.size() == S.Factions.size() && P.Standing.size() == S.Factions.size() && Within(P.LastDeedDay, 0, S.Day()), "wrong player");
+		Must(!P.Key.empty() && P.Views.size() == S.Factions.size() && P.Standing.size() == S.Factions.size() && Within(P.LastSeenDay, 0, S.Day()), "wrong player");
 		Must(std::all_of(P.Views.begin(), P.Views.end(), IsView), "wrong opinion of a player");
 		Must(std::all_of(P.Standing.begin(), P.Standing.end(), [&](std::int8_t V) { return Within(V, -1, 1); }), "wrong standing of a player");
 	}

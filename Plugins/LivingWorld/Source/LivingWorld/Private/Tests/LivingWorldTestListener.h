@@ -14,6 +14,9 @@ class ULivingWorldTestListener : public UObject
 
 public:
 	UFUNCTION()
+	void HandleWorldStarted() { ++Worlds; }
+
+	UFUNCTION()
 	void HandleRegionEntered(APlayerController* Player, const FLivingWorldPlace& Place) { Entered.Add(Place.Name); }
 
 	UFUNCTION()
@@ -32,5 +35,6 @@ public:
 	TArray<FString> Heard;
 	TArray<int64> Open;
 	int32 Owner = INDEX_NONE;
+	int32 Worlds = 0;
 	bool bUnknownQuestGone = false;
 };

@@ -12,6 +12,7 @@ class APlayerController;
 class ULivingWorldRegionComponent;
 class ULivingWorldSetup;
 
+DECLARE_DYNAMIC_MULTICAST_DELEGATE(FLivingWorldStarted);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FLivingWorldEventNearPlayers, const FLivingWorldNews&, News);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FLivingWorldNewsHeard, APlayerController*, Player, const FLivingWorldNews&, News);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FLivingWorldQuestOffered, APlayerController*, Player, const FLivingWorldQuest&, Quest);
@@ -58,6 +59,10 @@ public:
 	/** Null outside a game world. */
 	static ULivingWorldSubsystem* Get(const UObject* InWorld);
 
+	/** Server: a new or loaded world is there, and everything about the one before is forgotten. */
+	UPROPERTY(BlueprintAssignable, Category = "Living World")
+	FLivingWorldStarted OnWorldStarted;
+
 	/** Server: an event close to a player, on the game day it happens. */
 	UPROPERTY(BlueprintAssignable, Category = "Living World")
 	FLivingWorldEventNearPlayers OnEventNearPlayers;
@@ -79,11 +84,16 @@ public:
 
 	// ---------------------------------------------------------------- running
 
-	/** Server only. Replaces the world with a new one. Both arguments may be left out: the project settings then decide. */
+	/**
+	 * Server only. Replaces the world with a new one. Both arguments may be left out: the project settings then decide.
+	 * Its past is simulated over the next frames, or at once if the setup has no HistoryDays. Until OnWorldStarted
+	 * the world before goes on, or there is none. Call it once the places on the map have begun play: those that
+	 * come later take over distant lands.
+	 */
 	UFUNCTION(BlueprintCallable, Category = "Living World")
 	void StartWorld(ULivingWorldSetup* Setup = nullptr, int32 Seed = 0);
 
-	/** On a client: whether the world has reached it. */
+	/** Whether there is a world. On a client: whether it has been told about it. */
 	UFUNCTION(BlueprintPure, Category = "Living World")
 	bool IsRunning() const;
 
@@ -214,13 +224,19 @@ private:
 		TWeakObjectPtr<APlayerController> Controller;
 		TWeakObjectPtr<ALivingWorldView> View;
 		FString Key;
+		FString Account; // the key it takes over as soon as nobody else uses it, or empty
 		int32 Index = INDEX_NONE; // in the simulation
 	};
 
 	bool IsServer() const;
 	void StartFromSettings();
-	/** Forgets everything that belonged to the world before. */
+	/** Puts the new world in the place of the old one, once its past is complete. */
+	void FinishStart();
+	/** Returns false when no time is owed. */
+	static bool Simulate(reuse::livingworld::World& World, float Milliseconds);
+	/** Forgets everything that belonged to the world before, and tells everybody. */
 	void WorldReplaced();
+	/** Leaves it without a region if there are more places than lands. */
 	void BindRegion(ULivingWorldRegionComponent& Component);
 	const ULivingWorldRegionComponent* FindComponent(int32 Region) const;
 	void UpdateOwners();
@@ -229,6 +245,7 @@ private:
 	void ReportEvents();
 	void RefreshPlayers();
 	const FConnectedPlayer* FindPlayer(const APlayerController* Player) const;
+	bool IsKeyInUse(const FString& Key) const;
 	/** Null while the player cannot be recognised yet. */
 	FConnectedPlayer* Connect(APlayerController& Player);
 	void UpdateKnowledge(const FConnectedPlayer& Player, FLivingWorldKnowledge& Known) const;
@@ -246,6 +263,9 @@ private:
 	FLivingWorldQuest MakeQuest(const reuse::livingworld::QuestSeed& Seed) const;
 
 	reuse::livingworld::World Sim;
+	/** The world that takes over once its past has been simulated, and the places in it. */
+	reuse::livingworld::World NextSim;
+	TMap<FString, int32> NextBindings;
 	std::vector<reuse::livingworld::QuestSeed> OpenQuests; // of QuestDay
 	int64 QuestDay = -1;
 	uint32 LastEvent = 0;
@@ -253,7 +273,9 @@ private:
 	double HoursPending = 0;
 	float SinceRefresh = 0.f;
 	float SinceSave = 0.f;
+	int32 WorldNumber = 0; // of this one, counted since the map was loaded
 	bool bRunning = false;
+	bool bStarting = false;
 	bool bSlotIsUnreadable = false;
 
 	TArray<TWeakObjectPtr<ULivingWorldRegionComponent>> Components;

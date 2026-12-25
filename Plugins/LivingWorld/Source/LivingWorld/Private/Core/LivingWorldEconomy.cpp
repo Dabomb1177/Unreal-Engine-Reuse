@@ -41,7 +41,7 @@ double TradeFreedom(PactKind Kind)
 
 void World::Make(Region& Place, i32 What, i64 Amount)
 {
-	Amount = std::clamp<i64>(Amount, 0, kMostGoods - Place.Goods[size_t(What)]);
+	Amount = std::clamp<i64>(Amount, 0, std::max<i64>(0, kMostGoods - Place.Goods[size_t(What)]));
 	Place.Goods[size_t(What)] += Amount;
 	S.Book.Made[size_t(What)] += Amount;
 }
@@ -140,7 +140,7 @@ void World::StepRegion(i32 Index)
 
 	// Lives.
 	const double Heads = double(Place.People);
-	const i64 Born = std::min(Round(Heads * 0.0015 * std::max(0.0, 1 - Place.Hunger / 400.0) * Days), kMostPeople - Place.People);
+	const i64 Born = std::clamp<i64>(Round(Heads * 0.0015 * std::max(0.0, 1 - Place.Hunger / 400.0) * Days), 0, std::max<i64>(0, kMostPeople - Place.People));
 	Die(Place.People, Round(Heads * (0.0007 + 0.0006 * Place.Want / 1000 + 0.012 * Place.Hunger / 1000 + 0.0012 * Place.Danger / 1000) * Days));
 	Place.People += Born;
 	S.Book.Born += Born;
@@ -312,10 +312,9 @@ void World::DailyRegion(i32 Index)
 	}
 
 	SpreadRumours(Index);
-	Region& Same = S.Regions[size_t(Index)];
 	if (Day % kSightingDays == 0)
 	{
-		Same.Seen[size_t(Day / kSightingDays % kSightings)] = {Same.Owner, Same.Soldiers};
+		Place.Seen[size_t(Day / kSightingDays % kSightings)] = LookAt(Place);
 	}
 }
 
@@ -553,6 +552,13 @@ bool World::Arrive(Party& Group)
 		else if (Group.Kind == PartyKind::Army)
 		{
 			return Assault(Group);
+		}
+		else if (const Pact* Deal = Place.Owner == kNone ? nullptr : &PactRef(Group.Owner, Place.Owner);
+				 !Deal || Deal->Kind == PactKind::Alliance || ((Deal->Kind == PactKind::Truce || Deal->Kind == PactKind::Trade) && Deal->Since * kHoursPerDay >= Group.DepartHour))
+		{
+			Group.Kind = PartyKind::Troops; // a treaty was made, the land has passed to a friend, or everybody has left
+			GoHome(Group);
+			return true;
 		}
 		else
 		{

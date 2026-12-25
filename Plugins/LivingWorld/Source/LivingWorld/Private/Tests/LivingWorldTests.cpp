@@ -29,6 +29,7 @@ struct FLivingWorldTestGame
 		ULivingWorldSettings* Settings = GetMutableDefault<ULivingWorldSettings>();
 		SlotBefore = Settings->SaveSlot;
 		SetupBefore = Settings->Setup;
+		StartMsBefore = Settings->StartMsPerFrame;
 		Settings->SaveSlot.Empty();
 		Settings->Setup = TSoftObjectPtr<ULivingWorldSetup>();
 
@@ -54,6 +55,7 @@ struct FLivingWorldTestGame
 		ULivingWorldSettings* Settings = GetMutableDefault<ULivingWorldSettings>();
 		Settings->SaveSlot = SlotBefore;
 		Settings->Setup = SetupBefore;
+		Settings->StartMsPerFrame = StartMsBefore;
 	}
 
 	ULivingWorldRegionComponent* AddPlace(const TCHAR* Name, const FVector& Location)
@@ -112,6 +114,7 @@ struct FLivingWorldTestGame
 	ULivingWorldSubsystem* Living = nullptr;
 	FString SlotBefore;
 	TSoftObjectPtr<ULivingWorldSetup> SetupBefore;
+	float StartMsBefore = 0.f;
 };
 }
 
@@ -122,9 +125,19 @@ bool FLivingWorldStartsTest::RunTest(const FString& Parameters)
 	FLivingWorldTestGame Game;
 	Game.Living->Tick(0.1f);
 	TestFalse(TEXT("a map without places has no world"), Game.Living->IsRunning());
+	ULivingWorldTestListener* Listener = NewObject<ULivingWorldTestListener>(Game.World);
+	Game.Living->OnWorldStarted.AddDynamic(Listener, &ULivingWorldTestListener::HandleWorldStarted);
 	const ULivingWorldRegionComponent* Harbour = Game.AddPlace(TEXT("Harbour"), FVector(5000, 0, 0));
+	GetMutableDefault<ULivingWorldSettings>()->StartMsPerFrame = 0.05f; // far too little for a past of 240 days
 	Game.Living->Tick(0.1f);
+	TestFalse(TEXT("nobody sees a world whose past is not complete"), Game.Living->IsRunning() || Harbour->GetRegion() != INDEX_NONE || Listener->Worlds > 0);
+	GetMutableDefault<ULivingWorldSettings>()->StartMsPerFrame = 10.f;
+	for (int32 Frame = 0; Frame < 1000 && !Game.Living->IsRunning(); ++Frame)
+	{
+		Game.Living->Tick(0.1f);
+	}
 	TestTrue(TEXT("one place starts it"), Game.Living->IsRunning());
+	TestEqual(TEXT("the game is told once"), Listener->Worlds, 1);
 	TestTrue(TEXT("the world has a past"), Game.Living->GetDay() > 0 && !Game.Living->TellHistory(10).IsEmpty());
 	TestTrue(TEXT("the place is a region"), Harbour->GetRegion() != INDEX_NONE);
 	TestEqual(TEXT("it is found by name"), Game.Living->FindRegion(TEXT("Harbour")), Harbour->GetRegion());
@@ -180,6 +193,13 @@ bool FLivingWorldKnowledgeTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("news arrived"), Listener->Heard.Num() > 0);
 	TestEqual(TEXT("every open quest was offered"), Listener->Open.Num(), View->GetKnowledge().Quests.Num());
 	TestFalse(TEXT("only offered quests go away"), Listener->bUnknownQuestGone);
+
+	const int32 News = Listener->Heard.Num();
+	Game.Living->StartWorld(FLivingWorldTestGame::MakeSetup());
+	Game.Living->Tick(0.1f);
+	TestEqual(TEXT("in another world the player arrives again"), Listener->Entered.Num(), 3);
+	TestEqual(TEXT("its past is no news"), Listener->Heard.Num(), News);
+	TestEqual(TEXT("the quests of the world before are gone"), Listener->Open.Num(), View->GetKnowledge().Quests.Num());
 
 	Player->Destroy();
 	Game.Living->Tick(100.f);
@@ -258,7 +278,20 @@ bool FLivingWorldSaveTest::RunTest(const FString& Parameters)
 		TestFalse(TEXT("nonsense is not loaded"), Game.Living->ApplySave(Broken));
 		TestTrue(TEXT("and does no harm"), Game.Living->IsRunning() && Game.Living->FindRegion(TEXT("Harbour")) == Region);
 	}
+	{
+		ULivingWorldSave* Broken = NewObject<ULivingWorldSave>();
+		Broken->World.SetNumZeroed(100);
+		TestTrue(TEXT("a slot can be damaged"), UGameplayStatics::SaveGameToSlot(Broken, Slot, 0));
+		FLivingWorldTestGame Game;
+		TestTrue(TEXT("its copy is loaded instead"), Game.Living->LoadFromSlot(Slot));
+		TestEqual(TEXT("with the same history"), Game.Living->TellHistory(50), History);
+	}
 	UGameplayStatics::DeleteGameInSlot(Slot, 0);
+	{
+		FLivingWorldTestGame Game;
+		TestFalse(TEXT("a deleted slot stays deleted"), Game.Living->LoadFromSlot(Slot));
+	}
+	UGameplayStatics::DeleteGameInSlot(Slot + TEXT("_Copy"), 0);
 	return true;
 }
 

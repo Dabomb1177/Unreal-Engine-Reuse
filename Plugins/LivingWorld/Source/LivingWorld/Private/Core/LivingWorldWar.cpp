@@ -117,7 +117,7 @@ void World::EndBattle(i32 Index, Outcome Result)
 	const i32 Defender = Place.Owner;
 	const Actor By = Actor::OfFaction(Fight.Attacker), To = Actor::OfFaction(Defender);
 	const bool bWon = Result == Outcome::Won;
-	const i64 Fallen = Fight.Brought - Fight.Soldiers;
+	const i64 Losses = Fight.Brought - Fight.Soldiers;
 
 	if (Result != Outcome::CalledOff && Defender != kNone && !Fight.Uprising)
 	{
@@ -165,15 +165,20 @@ void World::EndBattle(i32 Index, Outcome Result)
 			S.Factions[size_t(Fight.Attacker)].EndedDay = -1;
 		}
 		Place.Woe = Because;
-		// War takes notable lives on the losing side.
-		for (size_t P = 0; P < S.People.size(); ++P)
+		TakeRegion(Fight.Region, Fight.Attacker);
+		// War takes notable lives on the losing side. The leader dies last, so that nobody succeeds who dies here too.
+		std::vector<Id> Fallen;
+		for (const Person& P : S.People)
 		{
-			if (Defender != kNone && !S.People[P].Dead && S.People[P].Faction == Defender && S.People[P].Region == Fight.Region && Chance(0.3))
+			if (Defender != kNone && !P.Dead && P.Faction == Defender && P.Region == Fight.Region && Chance(0.3))
 			{
-				Kill(S.People[P].Self, EventKind::FellInBattle, By, Fight.Region, Because, false);
+				Fallen.insert(P.Self == S.Factions[size_t(Defender)].Leader ? Fallen.end() : Fallen.begin(), P.Self);
 			}
 		}
-		TakeRegion(Fight.Region, Fight.Attacker);
+		for (const Id Who : Fallen)
+		{
+			Kill(Who, EventKind::FellInBattle, By, Fight.Region, Because, false);
+		}
 		if (Defender != kNone)
 		{
 			CheckAlive(Defender, Because, Fight.Attacker);
@@ -191,7 +196,7 @@ void World::EndBattle(i32 Index, Outcome Result)
 			return;
 		}
 		Place.Unrest = std::min(Place.Unrest, 300);
-		const Id Because = Record(EventKind::RebellionCrushed, Fight.Region, To, By, Fallen, Fight.Cause);
+		const Id Because = Record(EventKind::RebellionCrushed, Fight.Region, To, By, Losses, Fight.Cause);
 		if (const Person* Leader = FindPerson(Fight.Commander); Leader && !Leader->Dead && Chance(0.5))
 		{
 			Kill(Fight.Commander, EventKind::FellInBattle, To, Fight.Region, Because, false);
@@ -208,7 +213,7 @@ void World::EndBattle(i32 Index, Outcome Result)
 	}
 	if (bAlive && Result == Outcome::Lost)
 	{
-		const Id Because = Record(EventKind::AssaultRepelled, Fight.Region, To, By, Fallen, Fight.Cause, 0, Fight.Commander);
+		const Id Because = Record(EventKind::AssaultRepelled, Fight.Region, To, By, Losses, Fight.Cause, 0, Fight.Commander);
 		if (const Person* Leader = FindPerson(Fight.Commander); Leader && !Leader->Dead && Chance(0.25))
 		{
 			Kill(Fight.Commander, EventKind::FellInBattle, To, Fight.Region, Because, false);
@@ -291,14 +296,14 @@ void World::TakeRegion(i32 Index, i32 NewOwner)
 }
 
 /** The people of a region fight for a new faction, or for the one they still feel part of. */
-void World::RiseUp(i32 Index)
+i64 World::RiseUp(i32 Index, Actor Rouser, bool Secret, Id* Call)
 {
 	Region& Place = S.Regions[size_t(Index)];
 	const i32 Rulers = Place.Owner;
 	const i64 Rebels = i64(double(Place.People) * 0.13 * Place.Unrest / 1000);
 	if (Rebels < 5)
 	{
-		return;
+		return 0;
 	}
 	// Someone with a grudge or a lost cause may lead them.
 	Id Leader = 0;
@@ -310,9 +315,9 @@ void World::RiseUp(i32 Index)
 		}
 	}
 	i32 Cause = Place.Homeland;
-	if (Leader && FindPerson(Leader)->Past != kNone && (Cause == Rulers || Cause == kNone))
+	if (const i32 Lost = Leader ? FindPerson(Leader)->Past : kNone; Lost != kNone && S.Factions[size_t(Lost)].Falls < kMostFalls && (Cause == Rulers || Cause == kNone))
 	{
-		Cause = FindPerson(Leader)->Past;
+		Cause = Lost;
 	}
 	if (Cause == kNone || Cause == Rulers)
 	{
@@ -324,7 +329,12 @@ void World::RiseUp(i32 Index)
 	}
 	if (Cause == kNone || Cause == Rulers)
 	{
-		return;
+		return 0;
+	}
+	Id Because = Place.Woe;
+	if (Rouser)
+	{
+		Because = *Call = Record(EventKind::PlayerRoused, Index, Rouser, Actor::OfFaction(Rulers), Rebels, Place.Woe, 0, 0, Secret);
 	}
 	Battle Fight;
 	Fight.Self = S.NextId++;
@@ -336,8 +346,9 @@ void World::RiseUp(i32 Index)
 	Fight.Commander = S.Factions[size_t(Cause)].PeakRegions == 0 ? S.Factions[size_t(Cause)].Leader : Leader;
 	Fight.Uprising = true;
 	Place.People -= Rebels;
-	Fight.Cause = Record(EventKind::Rebellion, Index, Actor::OfFaction(Cause), Actor::OfFaction(Rulers), Rebels, Place.Woe, 0, Fight.Commander);
+	Fight.Cause = Record(EventKind::Rebellion, Index, Actor::OfFaction(Cause), Actor::OfFaction(Rulers), Rebels, Because, 0, Fight.Commander);
 	S.Battles.push_back(Fight);
+	return Rebels;
 }
 
 /**
@@ -461,6 +472,13 @@ void World::CheckAlive(i32 Index, Id Cause, i32 Killer)
 	Id End = 0;
 	if (Power.PeakRegions > 0)
 	{
+		if (++Power.Falls >= kMostFalls)
+		{
+			for (Region& Place : S.Regions)
+			{
+				Place.Homeland = Place.Homeland == Index ? kNone : Place.Homeland;
+			}
+		}
 		End = Record(EventKind::Destroyed, Power.Capital, Actor::OfFaction(Killer), Actor::OfFaction(Index), Power.PeakRegions, Cause, 0, Power.Leader);
 	}
 	Exile(Index, Killer, End);

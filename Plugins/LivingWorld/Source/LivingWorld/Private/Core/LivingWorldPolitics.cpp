@@ -21,9 +21,14 @@ Belief World::Believes(i32 Who, i32 At) const
 		return {};
 	}
 	const Region& Place = S.Regions[size_t(At)];
+	const auto Tell = [](const Sighting& Then, double Error, i64 Age)
+	{
+		const auto About = [Error](i64 Number) { return i64(double(Number) * Error); };
+		return Belief{Then.Owner, About(Then.Soldiers), About(Then.People), About(Then.Food), Then.Walls, Then.Hunger, Age};
+	};
 	if (Place.Owner == Who)
 	{
-		return {Who, Place.Soldiers, 0};
+		return Tell(LookAt(Place), 1, 0);
 	}
 	i32 Closest = 1 << 20;
 	const i32* Row = Shortest.data() + At * RegionCount();
@@ -34,13 +39,12 @@ Belief World::Believes(i32 Who, i32 At) const
 	const i64 Newest = S.Day() / kSightingDays;
 	const i64 Travel = Closest * 3 / 2 / kHoursPerDay + 1;
 	const i64 Seen = std::max({(S.Day() - Travel) / kSightingDays, Newest - kSightings + 1, i64(0)});
-	const Sighting& Then = Place.Seen[size_t(Seen % kSightings)];
 	const i64 Age = S.Day() - Seen * kSightingDays;
 	// The error belongs to the report, so asking twice gives the same answer.
 	const double Vague = std::min(0.45, 0.04 + 0.02 * double(Age));
 	const u64 Dice = Mix(u64(Seen) * 1000003 + u64(Who) * 8191 + u64(At) + 77);
 	const double Error = 1 + Vague * (double(Dice % 2001) / 1000.0 - 1);
-	return {Then.Owner, i64(double(Then.Soldiers) * Error), Age};
+	return Tell(Place.Seen[size_t(Seen % kSightings)], Error, Age);
 }
 
 i32 World::Attitude(i32 Who, i32 Other) const
@@ -169,7 +173,11 @@ void World::Survey(i32 Index)
 	Reports.resize(S.Regions.size());
 	for (i32 R = 0; R < RegionCount(); ++R)
 	{
-		const Belief& Report = Reports[size_t(R)] = Believes(Index, R);
+		Belief& Report = Reports[size_t(R)] = Believes(Index, R);
+		if (Report.Owner == Index && S.Regions[size_t(R)].Owner != Index)
+		{
+			Report.Owner = S.Regions[size_t(R)].Owner; // it knows to whom it lost its own land
+		}
 		if (Report.Owner != kNone)
 		{
 			View& V = Me.Views[size_t(Report.Owner)];
@@ -182,6 +190,7 @@ void World::Survey(i32 Index)
 // ------------------------------------------------------------------ what a choice is worth
 // Utilities are points: 100 is about the value of an average region.
 
+/** As the faction in council sees it. The nature of the land is known to everybody. */
 double World::RegionValue(i32 Me, i32 Index) const
 {
 	const Region& Place = S.Regions[size_t(Index)];
@@ -191,7 +200,7 @@ double World::RegionValue(i32 Me, i32 Index) const
 	{
 		Output += Place.Yield[size_t(G)] / 1000.0 * std::min(PriceAt(Home, G), 3 * kBasePrice[G]);
 	}
-	return 35 + 1.4 * Output + (Place.Homeland == Me ? 45 : 0) + std::min(20.0, double(Place.People) / 60) - 0.4 * TravelHours(Index, S.Factions[size_t(Me)].Capital);
+	return 35 + 1.4 * Output + (Place.Homeland == Me ? 45 : 0) + std::min(20.0, double(Reports[size_t(Index)].People) / 60) - 0.4 * TravelHours(Index, S.Factions[size_t(Me)].Capital);
 }
 
 /** Soldiers next to a target who can be spared. */
@@ -205,6 +214,7 @@ double World::AttackStrength(i32 Me, i32 Target) const
 	return Sum;
 }
 
+/** Where they border on each other is what the faction in council has heard, for both sides. */
 double World::PactUtility(i32 Me, i32 Other, PactKind Kind) const
 {
 	const double Liking = Attitude(Me, Other) * 0.1;
@@ -215,7 +225,7 @@ double World::PactUtility(i32 Me, i32 Other, PactKind Kind) const
 		i32 Borders = 0;
 		for (const Road& R : S.Roads)
 		{
-			const i32 A = S.Regions[size_t(R.A)].Owner, B = S.Regions[size_t(R.B)].Owner;
+			const i32 A = Reports[size_t(R.A)].Owner, B = Reports[size_t(R.B)].Owner;
 			Borders += (A == Me && B == Other) || (A == Other && B == Me);
 		}
 		return Liking * 0.6 + std::min(24, Borders * 8) + Nature.Greed * 0.05 - 8;
@@ -272,6 +282,7 @@ void World::Council(i32 Index)
 	Survey(Index);
 	Recruit(Index);
 	Garrison(Index);
+	AnswerAllies(Index);
 	using Chooser = void (World::*)(i32, Option&);
 	for (const Chooser Choose : {&World::ConsiderDiplomacy, &World::ConsiderWar, &World::ConsiderHome})
 	{
@@ -312,19 +323,21 @@ void World::ConsiderDiplomacy(i32 Index, Option& Best)
 		}
 		if (Deal.Kind == PactKind::Trade && PactUtility(Other, Index, PactKind::Alliance) > 0)
 		{
-			// The reason is whoever they fear most.
-			Id Threat = Seen.Favour;
+			// The reason is whoever they fear most, or else what one of them has done for the other.
+			const auto IsKind = [this](Id Deed) { const Event* Done = FindEvent(Deed); return Done && MetaOf(Done->Kind).Feeling > 0; };
+			const Id Returned = S.Factions[size_t(Other)].Views[size_t(Index)].Favour;
+			Id Threat = IsKind(Seen.Favour) ? Seen.Favour : IsKind(Returned) ? Returned : 0;
 			i64 Worst = 0;
 			for (i32 Third = 0; Third < FactionCount(); ++Third)
 			{
 				const View& Feared = Me.Views[size_t(Third)];
-				if (Third != Index && Third != Other && Feared.GrievanceWeight > Worst)
+				if (Third != Index && Third != Other && S.Factions[size_t(Third)].Alive && Feared.GrievanceWeight > Worst)
 				{
 					Worst = Feared.GrievanceWeight;
 					Threat = Feared.Grievance;
 				}
 			}
-			Consider(Best, {.Kind = What::Ally, .Other = Other, .Utility = PactUtility(Index, Other, PactKind::Alliance) + Doubt(), .Cause = Threat, .Second = Seen.Favour});
+			Consider(Best, {.Kind = What::Ally, .Other = Other, .Utility = PactUtility(Index, Other, PactKind::Alliance) + Doubt(), .Cause = Threat, .Second = IsKind(Seen.Favour) ? Seen.Favour : 0});
 		}
 		if (Deal.Kind == PactKind::None && S.Day() - Deal.Since > 90)
 		{
@@ -333,7 +346,13 @@ void World::ConsiderDiplomacy(i32 Index, Option& Best)
 				.Utility = 40 * (Odds - 0.78) + Nature.Greed * 0.08 + Nature.Aggression * 0.05 - Attitude(Index, Other) * 0.03 - 14 + Doubt()});
 		}
 	}
-	// Allies who are attacked call for help.
+}
+
+/** Allies who are attacked call for help. */
+void World::AnswerAllies(i32 Index)
+{
+	const Traits Nature = NatureOf(Index);
+	const Faction& Me = S.Factions[size_t(Index)];
 	for (i32 Ally = 0; Ally < FactionCount(); ++Ally)
 	{
 		if (PactBetween(Index, Ally) != PactKind::Alliance)
@@ -399,12 +418,12 @@ void World::ConsiderWar(i32 Index, Option& Best)
 			continue;
 		}
 		const Belief& Report = Reports[size_t(R)];
-		const i32 Other = Report.Owner == Index ? Place.Owner : Report.Owner;
+		const i32 Other = Report.Owner;
 		if (Other != kNone && !S.Factions[size_t(Other)].Alive)
 		{
 			continue;
 		}
-		const double Defend = (double(Report.Soldiers) + double(Place.People) * 0.018) * (1.1 + 0.16 * Place.Walls);
+		const double Defend = (double(Report.Soldiers) + double(Report.People) * 0.018) * (1.1 + 0.16 * Report.Walls);
 		const double Odds = WinChance(Attack, Defend);
 		const double Value = RegionValue(Index, R);
 		const double Doubt = 12 * Unit() - 6;
@@ -431,7 +450,7 @@ void World::ConsiderWar(i32 Index, Option& Best)
 			{
 				Theirs += PactBetween(Other, Third) == PactKind::Alliance && Third != Index ? 0.6 * double(Me.Views[size_t(Third)].SeenSoldiers) : 0;
 			}
-			const double Grudge = double(Seen.GrievanceWeight) / 1000 * 0.11;
+			const double Grudge = double(Seen.GrievanceWeight) / 1000 * 0.11 * std::min(1.0, 0.25 + 1.5 * WinChance(Strength, Theirs)); // the weak bide their time
 			const double Ambition = Me.Restless * 0.065 * (1 + Nature.Aggression * 0.006);
 			const double Hungry = Home.Hunger * 0.05 * (Place.Yield[0] > 5000 ? 1 : 0.3);
 			const double Broken = Deal == PactKind::Alliance ? 105 + Nature.Honour * 0.5 : Deal == PactKind::Truce ? 90 + Nature.Honour * 0.4 : Deal == PactKind::Trade ? 22 + Nature.Honour * 0.1 : 0;
@@ -444,7 +463,7 @@ void World::ConsiderWar(i32 Index, Option& Best)
 		}
 		if (Deal != PactKind::Alliance)
 		{
-			const double Loot = std::min(35.0, double(Place.Goods[0]) / 400) * PriceAt(Home, 0) + 10;
+			const double Loot = std::min(35.0, double(Report.Food) / 400) * PriceAt(Home, 0) + 10;
 			const double Easy = WinChance(Attack * 0.4, Defend * 0.3);
 			const double Shame = (Deal == PactKind::War ? 0 : 22 + Nature.Honour * 0.2) + (Deal == PactKind::Trade || Deal == PactKind::Truce ? 25 : 0);
 			Consider(Best, {.Kind = What::Raid, .Other = Other, .Region = R,
@@ -468,7 +487,7 @@ void World::ConsiderHome(i32 Index, Option& Best)
 			double Threat = 0;
 			for (const i32 N : Neighbours(R))
 			{
-				const i32 Owner = S.Regions[size_t(N)].Owner;
+				const i32 Owner = Reports[size_t(N)].Owner;
 				if (Owner != kNone && Owner != Index && Attitude(Index, Owner) < 0)
 				{
 					Threat = std::max(Threat, double(Reports[size_t(N)].Soldiers) / double(Place.Soldiers + 10));
@@ -489,7 +508,8 @@ void World::ConsiderHome(i32 Index, Option& Best)
 			}
 			continue;
 		}
-		if (Place.Owner == kNone && Place.People * 3 < Place.Land)
+		const Belief& Report = Reports[size_t(R)];
+		if (Report.Owner == kNone && Report.People * 3 < Place.Land)
 		{
 			for (const i32 N : Neighbours(R))
 			{
@@ -497,20 +517,20 @@ void World::ConsiderHome(i32 Index, Option& Best)
 				if (Origin.Owner == Index && Origin.People > 250)
 				{
 					Consider(Best, {.Kind = What::Settle, .Region = R, .From = N,
-						.Utility = RegionValue(Index, R) * 0.35 + double(Origin.People) / Origin.Land * 12 - Place.Danger * 0.03 - 10 + Doubt, .Cause = Origin.Woe});
+						.Utility = RegionValue(Index, R) * 0.35 + double(Origin.People) / Origin.Land * 12 - Place.Wildness * 0.03 - 10 + Doubt, .Cause = Origin.Woe});
 				}
 			}
 		}
 		// Help for a hungry friend, once the news of the famine has come.
-		const Event* Famine = Place.Hunger > 200 && Place.Owner != kNone ? FindEvent(Place.Woe) : nullptr;
-		if (Famine && (Famine->HeardBy >> Index & 1) && PactBetween(Index, Place.Owner) != PactKind::War)
+		const Event* Famine = Report.Hunger > 200 && Report.Owner != kNone ? FindEvent(Place.Woe) : nullptr;
+		if (Famine && (Famine->HeardBy >> Index & 1) && PactBetween(Index, Report.Owner) != PactKind::War)
 		{
 			const Region& Home = S.Regions[size_t(Me.Capital)];
 			const double Spare = double(Home.Goods[0]) - DailyNeed(Home, 0) * 15;
 			if (Spare > 100)
 			{
-				Consider(Best, {.Kind = What::Aid, .Other = Place.Owner, .Region = R,
-					.Utility = Attitude(Index, Place.Owner) * 0.06 + Nature.Kindness * 0.22 + Place.Hunger * 0.015 - 14 + Doubt, .Cause = Place.Woe});
+				Consider(Best, {.Kind = What::Aid, .Other = Report.Owner, .Region = R,
+					.Utility = Attitude(Index, Report.Owner) * 0.06 + Nature.Kindness * 0.22 + Report.Hunger * 0.015 - 14 + Doubt, .Cause = Place.Woe});
 			}
 		}
 	}
@@ -613,7 +633,7 @@ void World::Execute(i32 Index, const Option& Choice)
 	case What::Aid:
 	{
 		Region& Home = S.Regions[size_t(S.Factions[size_t(Index)].Capital)];
-		const i64 Food = std::min(i64(double(Home.Goods[0]) - DailyNeed(Home, 0) * 15), Place->People * 6);
+		const i64 Food = std::min(i64(double(Home.Goods[0]) - DailyNeed(Home, 0) * 15), Reports[size_t(Choice.Region)].People * 6);
 		const i64 Crew = std::min<i64>(Home.People / 20, 12);
 		Party& Help = Send(PartyKind::Convoy, Index, S.Factions[size_t(Index)].Capital, Choice.Region);
 		Help.Cargo[0] = Food;
@@ -656,7 +676,7 @@ void World::DeclareWar(i32 By, i32 On, Id Cause, Id Second)
 	if (Before == PactKind::Truce || Before == PactKind::Alliance)
 	{
 		Second = Cause;
-		Cause = Record(EventKind::TreatyBroken, At, Actor::OfFaction(By), Actor::OfFaction(On), 0, PactRef(By, On).Cause, Cause);
+		Cause = Record(EventKind::TreatyBroken, At, Actor::OfFaction(By), Actor::OfFaction(On), 0, Cause, PactRef(By, On).Cause);
 	}
 	const Id Because = Record(EventKind::WarDeclared, At, Actor::OfFaction(By), Actor::OfFaction(On), 0, Cause, Second);
 	PactRef(By, On) = {PactKind::War, S.Day(), 0, Because, By < On, {}};
@@ -664,10 +684,18 @@ void World::DeclareWar(i32 By, i32 On, Id Cause, Id Second)
 
 void World::EndWar(i32 One, i32 Other, Id Cause)
 {
+	const Pact War = PactRef(One, Other);
 	MakePact(One, Other, PactKind::Truce, EventKind::PeaceMade, Cause);
-	for (const i32 F : {One, Other})
+	for (const auto& [F, Them] : {std::pair(One, Other), std::pair(Other, One)})
 	{
 		S.Factions[size_t(F)].Restless /= 2;
+		// The war has settled what it was about. What is still held against the other side is that it began.
+		if (View& Seen = S.Factions[size_t(F)].Views[size_t(Them)]; Seen.Grievance && Seen.Grievance < War.Cause)
+		{
+			const bool bTheyBegan = War.FirstStarted == (Them < F);
+			Seen.Grievance = bTheyBegan ? War.Cause : 0;
+			Seen.GrievanceWeight = bTheyBegan ? Seen.GrievanceWeight / 2 : 0;
+		}
 	}
 }
 
@@ -755,7 +783,7 @@ void World::Garrison(i32 Index)
 		W = 0.5 + (R == Me.Capital ? 0.5 : 0) + Place.Unrest / 600.0;
 		for (const i32 N : Neighbours(R))
 		{
-			const i32 Owner = S.Regions[size_t(N)].Owner;
+			const i32 Owner = Reports[size_t(N)].Owner;
 			if (Owner != Index && Owner != kNone)
 			{
 				const PactKind Deal = PactBetween(Index, Owner);

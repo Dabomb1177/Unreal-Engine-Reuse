@@ -44,6 +44,7 @@ Id World::Record(EventKind Kind, i32 At, Actor By, Actor To, i64 Amount, Id Caus
 	New.Region = At;
 	New.By = By;
 	New.To = To;
+	New.Sides = {SideOf(S, By), SideOf(S, To)};
 	New.Person = Person;
 	New.Amount = std::max<i64>(Amount, 0);
 	Region* Place = At == kNone ? nullptr : &S.Regions[size_t(At)];
@@ -58,11 +59,14 @@ Id World::Record(EventKind Kind, i32 At, Actor By, Actor To, i64 Amount, Id Caus
 			New.Causes[New.Causes[0] ? 1 : 0] = Because;
 		}
 	}
-	const i32 Doer = SideOf(S, By), Victim = SideOf(S, To);
-	if (Doer != kNone)
+	const i32 Doer = New.Sides[0], Victim = New.Sides[1];
+	if (Doer != kNone && !Meta.Mutual)
 	{
 		New.HeardBy |= u64(1) << Doer;
 	}
+	New.Blamed = New.Secret ? Suspect(At, New) : By;
+	New.Mistaken = std::any_of(S.Misbeliefs.begin(), S.Misbeliefs.end(), [&](const Misbelief& M)
+		{ return M.Faction == Doer && (M.Event == New.Causes[0] || M.Event == New.Causes[1]) && (Meta.Feeling >= 0 || SideOf(S, M.Blamed) == Victim); });
 	S.Events.push_back(New);
 	for (const i32 Concerned : {Victim, Meta.Mutual ? Doer : kNone})
 	{
@@ -74,7 +78,7 @@ Id World::Record(EventKind Kind, i32 At, Actor By, Actor To, i64 Amount, Id Caus
 	}
 	if (Place && Meta.Weight >= 100)
 	{
-		AddRumour(*Place, {New.Self, New.Secret ? Suspect(At, New) : By, New.Amount, std::min(1000, 300 + New.Weight), 0, S.Day()});
+		AddRumour(*Place, {New.Self, New.Blamed, New.Amount, std::min(1000, 300 + New.Weight), 0, S.Day()});
 	}
 	return New.Self;
 }
@@ -87,7 +91,7 @@ Actor World::Suspect(i32 At, const Event& What)
 		return What.By;
 	}
 	const i32 Judge = At == kNone ? kNone : S.Regions[size_t(At)].Owner;
-	const i32 Victim = SideOf(S, What.To);
+	const i32 Victim = What.Sides[1];
 	i32 Worst = kNone, Least = 1 << 20;
 	for (i32 F = 0; F < FactionCount(); ++F)
 	{
@@ -98,7 +102,7 @@ Actor World::Suspect(i32 At, const Event& What)
 			Worst = F;
 		}
 	}
-	return Worst == kNone ? What.By : Actor::OfFaction(Worst);
+	return Worst == kNone || Worst == What.Sides[0] ? What.By : Actor::OfFaction(Worst);
 }
 
 void World::AddRumour(Region& Place, const Rumour& New)
@@ -126,7 +130,9 @@ void World::AddRumour(Region& Place, const Rumour& New)
 		}
 		Weakest = New;
 	}
-	if (Listener != kNone && New.Hops > 0)
+	// Those directly concerned wait for the messenger, who knows better than the next town.
+	const bool bMessenger = std::any_of(S.Couriers.begin(), S.Couriers.end(), [&](const Courier& C) { return C.Event == New.Event && C.Faction == Listener; });
+	if (Listener != kNone && New.Hops > 0 && !bMessenger)
 	{
 		Hear(Listener, New.Event, New.Blamed, New.Amount);
 	}
@@ -157,8 +163,10 @@ void World::SpreadRumours(i32 Index)
 			++Next.Hops;
 			Next.HeardDay = S.Day();
 			Next.Strength = Story.Strength * 9 / 10;
-			Next.Amount = std::min(kMostGoods, i64(double(Story.Amount) * (1 + S.Tuning.RumourError * (0.35 * Unit() - 0.08)) + 0.5));
-			if (const Event* What = FindEvent(Story.Event); What && MetaOf(What->Kind).Feeling < 0 && What->By && Chance(0.03 * S.Tuning.RumourError))
+			const Event* What = FindEvent(Story.Event);
+			const i64 Told = i64(double(Story.Amount) * (1 + S.Tuning.RumourError * (0.35 * Unit() - 0.08)) + 0.5);
+			Next.Amount = !What || What->Kind == EventKind::DiedOfAge ? Story.Amount : std::min(Told, What->Amount * 5); // nobody would believe more
+			if (What && CanBeMistaken(What->Kind) && What->By && Chance(0.05 * S.Tuning.RumourError))
 			{
 				Next.Blamed = Suspect(Links[size_t(L)], *What);
 			}
@@ -185,43 +193,32 @@ void World::Hear(i32 Who, Id What, Actor Blamed, i64 Amount)
 			if (S.Misbeliefs[M].Faction == Who && S.Misbeliefs[M].Event == What && Chance(0.2))
 			{
 				Reveal(i32(M));
-				return;
+				break;
 			}
 		}
-		if (!MetaOf(Found->Kind).Mutual)
-		{
-			return;
-		}
+		return;
 	}
 	Found->HeardBy |= Bit;
 	const Event Truth = *Found;
 	const EventMeta& Meta = MetaOf(Truth.Kind);
-	i32 Doer = SideOf(S, Blamed);
-	const i32 Victim = SideOf(S, Truth.To);
-	if (Meta.Mutual && Doer == Who)
+	const i32 Victim = Truth.Sides[1], Doer = bRight ? Truth.Sides[0] : SideOf(S, Blamed);
+	const double Told = Truth.Amount > 0 ? std::clamp(double(Amount) / double(Truth.Amount), 0.5, 2.0) : 1;
+	const double Points = Meta.Feeling * Truth.Force / 1000.0 * Told;
+	// Whoever is not concerned judges a deed by what they think of the one it was done to.
+	const auto Judge = [&](i32 Other) { return std::clamp(Attitude(Who, Other) / 600.0, -0.4, 0.5); };
+	if (Meta.Mutual)
 	{
-		Blamed = Truth.To;
-		Doer = Victim;
+		const i64 ForOne = Who == Doer ? 0 : i64(Points * (Who == Victim ? 1 : Judge(Victim)));
+		const i64 ForOther = Who == Victim ? 0 : i64(Points * (Who == Doer ? 1 : Judge(Doer)));
+		Feel(Who, Actor::OfFaction(Doer), ForOne, What);
+		Feel(Who, Actor::OfFaction(Victim), ForOther, What);
+		return;
 	}
 	if (!Blamed || Doer == Who)
 	{
 		return;
 	}
-	const double Told = Truth.Amount > 0 ? std::clamp(double(Amount) / double(Truth.Amount), 0.5, 2.0) : 1;
-	const double Points = Meta.Feeling * Truth.Force / 1000.0 * Told;
-	double Felt = 0;
-	if (Victim == Who || Meta.Mutual)
-	{
-		Felt = Points;
-	}
-	else if (Victim != kNone)
-	{
-		Felt = Points * std::clamp(Attitude(Who, Victim) / 600.0, -0.4, 0.5);
-	}
-	else
-	{
-		Felt = Points * 0.15;
-	}
+	double Felt = Points * (Victim == Who ? 1 : Victim != kNone ? Judge(Victim) : 0.15);
 	if (Truth.Kind == EventKind::TreatyBroken || Truth.Kind == EventKind::AllyAbandoned)
 	{
 		Felt -= Victim == Who ? 0 : 90; // nobody trusts an oath breaker
@@ -235,11 +232,11 @@ void World::Hear(i32 Who, Id What, Actor Blamed, i64 Amount)
 	{
 		Remember(*Leader, Blamed, i32(Effect), What);
 	}
-	if (!bRight && Truth.By && !Meta.Mutual && S.Misbeliefs.size() < 256)
+	if (!bRight && Truth.By && S.Misbeliefs.size() < 256)
 	{
 		S.Misbeliefs.push_back({Who, What, Blamed, Effect, S.Day()});
 	}
-	Feel(Who, Blamed, Effect, What);
+	Feel(Who, Blamed.Kind == ActorKind::Person ? Actor::OfFaction(Doer) : Blamed, Effect, What);
 }
 
 /** The truth comes out: the wrongly blamed are forgiven and the right ones are not. */
@@ -275,7 +272,7 @@ void World::Reveal(i32 Which)
 	}
 	if (Truth)
 	{
-		Feel(Wrong.Faction, Truth, Wrong.Effect, Wrong.Event);
+		Feel(Wrong.Faction, Truth.Kind == ActorKind::Person ? Actor::OfFaction(What->Sides[0]) : Truth, Wrong.Effect, Wrong.Event);
 	}
 }
 
@@ -288,8 +285,7 @@ void World::DeliverCouriers()
 		{
 			if (const Event* What = FindEvent(News.Event))
 			{
-				const Event Truth = *What;
-				Hear(News.Faction, News.Event, Truth.Secret ? Suspect(Truth.Region, Truth) : Truth.By, Truth.Amount);
+				Hear(News.Faction, News.Event, What->Blamed, What->Amount);
 			}
 			S.Couriers[C].Event = 0;
 		}
@@ -355,6 +351,7 @@ void World::PruneEvents()
 				Causes[Causes[0] ? 1 : 0] = New;
 			}
 		}
+		One.Mistaken &= One.Causes == Causes; // a cause further back was not mistaken for anything
 		One.Causes = Causes;
 		Becomes[E] = Kept[E] ? One.Self : Causes[0];
 	}
@@ -413,6 +410,7 @@ void World::PrunePeople()
 	{
 		Name(E.By);
 		Name(E.To);
+		Name(E.Blamed);
 		Named.push_back(E.Person);
 	}
 	for (const Region& R : S.Regions)

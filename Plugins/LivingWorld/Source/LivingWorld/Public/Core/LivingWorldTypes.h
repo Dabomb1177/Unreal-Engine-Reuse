@@ -66,7 +66,7 @@ enum class EventKind : std::uint8_t
 	TreatyBroken, AllyAbandoned, WarDeclared, Raid, RaidRepelled, CaravanLost, Conquest, AssaultRepelled,
 	Succession, DiedOfAge, FellInBattle, Murdered, AttemptFailed, BountyPlaced,
 	PlayerGave, PlayerStole, PlayerKilled, PlayerKilledNotable, PlayerSaved, PlayerSecured, PlayerRevealed,
-	PlayerMediated, Outlawed, Honoured,
+	PlayerMediated, PlayerRoused, Outlawed, Honoured,
 	Count
 };
 
@@ -79,6 +79,8 @@ struct Event
 	i32 Region = kNone;
 	Actor By;
 	Actor To;
+	std::array<i32, 2> Sides{kNone, kNone}; // the factions of By and To on that day
+	Actor Blamed;                  // who people on the spot say did it: By, unless it is secret
 	Id Person = 0;                 // the notable most concerned, if any
 	i64 Amount = 0;                // people, soldiers or goods, by kind
 	std::array<Id, 2> Causes{};    // earlier events, most important first
@@ -86,6 +88,7 @@ struct Event
 	i32 Weight = 0;                // how much it matters to history
 	u64 HeardBy = 0;               // one bit for each faction
 	bool Secret = false;           // nobody saw who did it
+	bool Mistaken = false;         // By acted because it blamed the wrong side for the cause
 };
 
 /** What people in one region say about an event. */
@@ -104,6 +107,10 @@ struct Sighting
 {
 	i32 Owner = kNone;
 	i64 Soldiers = 0;
+	i64 People = 0;
+	i64 Food = 0;
+	i32 Walls = 0;
+	i32 Hunger = 0;
 };
 constexpr i32 kSightings = 16;
 constexpr i32 kSightingDays = 3;
@@ -176,6 +183,7 @@ struct Faction
 	i32 Regions = 0;              // counted once a day
 	i32 PeakRegions = 0;
 	i64 PeakDay = 0;
+	i32 Falls = 0;                // how often it has lost its last land
 	i32 Restless = 0;             // per mille; grows in peace
 	std::vector<View> Views;
 	std::vector<Pact> Pacts;
@@ -190,11 +198,15 @@ struct Bond
 	BondKind Kind = BondKind::Kin;
 };
 
+/** What somebody who died was to the one who remembers it. */
+enum class Tie : std::uint8_t { None, Kin, Friend };
+
 struct Memory
 {
 	Actor About;
 	i32 Feeling = 0; // -1000 to 1000; fades
 	Id Event = 0;
+	Tie Lost = Tie::None;
 };
 
 /** Each from -100 to 100. */
@@ -283,7 +295,7 @@ struct Player
 	std::string Name;        // what people call them
 	std::vector<View> Views; // what each faction thinks
 	std::vector<std::int8_t> Standing; // what each faction has declared: -1 outlaw, 1 honoured
-	i64 LastDeedDay = 0;
+	i64 LastSeenDay = 0;
 };
 
 /** Every way goods and people enter or leave the world. */
@@ -378,6 +390,7 @@ struct QuestSeed
 	i32 Faction = kNone;  // on whose behalf
 	i32 Region = kNone;
 	Actor Against{};
+	Id Target = 0;        // who must die, or who leads the army
 	Id Party = 0;
 	Id Motive = 0;        // the event behind it
 	i64 Amount = 0;
@@ -398,7 +411,8 @@ enum class DeedKind : std::uint8_t
 	SecureRegion, // Region, Amount: per mille of danger removed
 	DestroyParty, // Party; its cargo goes to the players
 	RevealTruth,  // Event, Faction: tell that faction who really did it
-	MakePeace     // Faction, OtherFaction
+	MakePeace,    // Faction, OtherFaction
+	RaiseRebellion // Region: call its people to arms against their rulers
 };
 
 struct Deed

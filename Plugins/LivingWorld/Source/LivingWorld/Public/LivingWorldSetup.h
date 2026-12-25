@@ -23,7 +23,7 @@ struct LIVINGWORLD_API FLivingWorldTuning
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Living World", meta = (ClampMin = "0", ClampMax = "4"))
 	float Calamities = 1.f;
 
-	/** Unrest, rebellion and fear of the strong. At 0 one power often takes most of the world. */
+	/** Unrest, rebellion and fear of the strong. At 0 nobody rebels, and one power often takes half of the world. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Living World", meta = (ClampMin = "0", ClampMax = "4"))
 	float Resistance = 1.f;
 
@@ -144,7 +144,7 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World", meta = (ClampMin = "50", ClampMax = "100000"))
 	int32 PeoplePerRegion = 800;
 
-	/** Simulated while the map loads, so that the world has a past: about 0.1 ms a day for 24 regions. */
+	/** Simulated before the world begins, so that it has a past. It takes about 0.1 ms a day for 24 regions, spread over frames. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World", meta = (ClampMin = "0", ClampMax = "3650"))
 	int32 HistoryDays = 240;
 

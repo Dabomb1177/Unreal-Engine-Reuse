@@ -14,7 +14,7 @@ ALivingWorldView::ALivingWorldView()
 void ALivingWorldView::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
 {
 	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
-	DOREPLIFETIME(ALivingWorldView, Known);
+	DOREPLIFETIME_CONDITION(ALivingWorldView, Known, COND_OwnerOnly);
 }
 
 bool ALivingWorldView::GetPlace(int32 Region, FLivingWorldPlace& Place) const

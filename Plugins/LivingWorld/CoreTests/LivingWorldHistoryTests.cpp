@@ -78,7 +78,8 @@ TEST(LongHistoriesStayBoundedAndCoverEveryKindOfEvent)
 	std::array<i32, size_t(EventKind::Count)> Kinds{};
 	i32 Dead = 0, Runaway = 0;
 	i64 LongestQuiet = 0;
-	size_t LargestSave = 0, MostPeople = 0;
+	size_t LargestSave = 0, MostPeople = 0, MostFactions = 0;
+	i32 MostFalls = 0;
 	const Stopwatch Clock;
 	for (i32 W = 0; W < Worlds; ++W)
 	{
@@ -86,12 +87,14 @@ TEST(LongHistoriesStayBoundedAndCoverEveryKindOfEvent)
 		const double Start = double(PeopleIn(Of));
 		Id Seen = 0;
 		i64 LastBig = 0;
+		std::map<std::uint32_t, i32> Falls;
 		for (i32 Day = 0; Day < Days; Day += 25)
 		{
 			Of.Run(25 * kHoursPerDay);
 			for (auto E = Of.Get().Events.rbegin(); E != Of.Get().Events.rend() && E->Self > Seen; ++E)
 			{
 				++Kinds[size_t(E->Kind)];
+				MostFalls = E->Kind == EventKind::Destroyed ? std::max(MostFalls, ++Falls[E->To.Ref]) : MostFalls;
 				LastBig = E->Weight >= 250 ? std::max(LastBig, E->Hour / kHoursPerDay) : LastBig;
 			}
 			LongestQuiet = std::max(LongestQuiet, Of.Get().Day() - LastBig);
@@ -101,11 +104,13 @@ TEST(LongHistoriesStayBoundedAndCoverEveryKindOfEvent)
 		}
 		LargestSave = std::max(LargestSave, Of.Save().size());
 		MostPeople = std::max(MostPeople, Of.Get().People.size());
+		MostFactions = std::max(MostFactions, Of.Get().Factions.size());
 		Dead += double(PeopleIn(Of)) / Start < 0.4 || AliveFactions(Of) < 2;
 		Runaway += LargestPower(Of) * 10 > i32(Of.Get().Regions.size()) * 7;
 	}
-	std::printf("  %d worlds of %d days: %.0f ms; dead %d, runaway %d, longest peace %lld days, largest save %zu bytes, most notables %zu\n", Worlds, Days, Clock.Ms(), Dead, Runaway,
-		static_cast<long long>(LongestQuiet), LargestSave, MostPeople);
+	std::printf("  %d worlds of %d days: %.0f ms; dead %d, runaway %d, longest peace %lld days, largest save %zu bytes, most notables %zu, factions %zu, falls of one of them %d\n", Worlds, Days, Clock.Ms(), Dead, Runaway,
+		static_cast<long long>(LongestQuiet), LargestSave, MostPeople, MostFactions, MostFalls);
+	EXPECT(MostFalls > 0 && MostFalls <= 2); // nobody rises and falls again without end
 	EXPECT(Dead <= 1);
 	EXPECT(Runaway <= 1);
 	EXPECT(LongestQuiet < 600);
@@ -224,7 +229,7 @@ TEST(StoriesAreMadeOfEventsThatHappened)
 			{
 				REQUIRE(Story.Hero.Kind == ActorKind::Faction);
 				const Faction& Power = S.Factions[Story.Hero.Ref];
-				EXPECT(Power.PeakRegions >= 3 && (!Power.Alive || Power.Regions * 2 <= Power.PeakRegions));
+				EXPECT(Power.PeakRegions >= 4 && (!Power.Alive || Power.Regions * 2 <= Power.PeakRegions));
 			}
 			if (Story.Kind == ArcKind::Revenge)
 			{
@@ -273,12 +278,17 @@ TEST(QuestsAreGroundedInTheWorld)
 			const Event* Motive = Of.FindEvent(Q.Motive);
 			REQUIRE(Motive);
 			EXPECT(!Q.Title.empty() && !Q.Consequence.empty());
-			EXPECT(Q.Motivation.find(Of.Describe(*Motive)) != std::string::npos);
+			EXPECT(Q.Motivation.rfind(Giver->Name, 0) == 0);
+			EXPECT(Q.Motivation.find("day " + std::to_string(Motive->Hour / kHoursPerDay)) != std::string::npos);
+			// Told as it happened, unless somebody else is blamed for it. What is told then has a test of its own.
+			const bool bWrong = Q.Kind == QuestKind::RevealTruth || (Q.Kind == QuestKind::Avenge && Q.Against != Motive->By) || Motive->Blamed != Motive->By ||
+				std::any_of(S.Misbeliefs.begin(), S.Misbeliefs.end(), [&](const Misbelief& M) { return M.Event == Q.Motive && M.Faction == Giver->Faction; });
+			EXPECT(bWrong || Q.Motivation.find(Of.Describe(*Motive).substr(1)) != std::string::npos);
 			REQUIRE(Q.Region >= 0 && Q.Region < i32(S.Regions.size()));
 			const Region& Place = S.Regions[size_t(Q.Region)];
 			switch (Q.Kind)
 			{
-			case QuestKind::FeedTheHungry: EXPECT(Place.Owner == Q.Faction && Giver->Faction == Q.Faction && Q.Amount > 0 && Q.DeadlineHour > S.Now); break;
+			case QuestKind::FeedTheHungry: EXPECT(Place.Owner == Q.Faction && Giver->Faction == Q.Faction && Q.Amount > 0 && Q.DeadlineHour == 0); break;
 			case QuestKind::TurnTheArmy:
 				REQUIRE(Of.FindParty(Q.Party));
 				EXPECT(Of.FindParty(Q.Party)->Kind == PartyKind::Army && Of.FindParty(Q.Party)->Soldiers == Q.Amount && Q.DeadlineHour > S.Now);
@@ -289,6 +299,7 @@ TEST(QuestsAreGroundedInTheWorld)
 				break;
 			case QuestKind::Avenge:
 				EXPECT(std::any_of(Giver->Memories.begin(), Giver->Memories.end(), [&](const Memory& M) { return M.Event == Q.Motive && M.About == Q.Against && M.Feeling < 0; }));
+				EXPECT(Q.Against.Kind == ActorKind::Player ? Q.Target == 0 : Of.FindPerson(Q.Target) && !Of.FindPerson(Q.Target)->Dead && Q.Target != Q.Giver);
 				break;
 			case QuestKind::MakePeace: EXPECT(Of.PactBetween(Q.Faction, i32(Q.Against.Ref)) == PactKind::War); break;
 			case QuestKind::RestoreExile: EXPECT(!S.Factions[size_t(Q.Faction)].Alive && Place.Homeland == Q.Faction && Giver->Past == Q.Faction); break;

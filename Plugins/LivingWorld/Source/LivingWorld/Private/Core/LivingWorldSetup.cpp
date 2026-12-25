@@ -15,9 +15,14 @@ constexpr const char* kPowerStart[] = {"Free", "Iron", "Silent", "Red", "Broken"
 constexpr const char* kPowerEnd[] = {"Compact", "Hand", "Company", "League", "Watch", "Covenant", "Union", "Banner", "Circle",
 	"Guard", "Assembly", "Brotherhood", "Chain", "Order", "Lanterns", "Wardens"};
 constexpr const char* kFirst[] = {"Ada", "Bram", "Cora", "Dov", "Edda", "Finn", "Greta", "Hale", "Ines", "Joss", "Kira", "Lev",
-	"Mara", "Nils", "Orla", "Pike", "Quinn", "Rhea", "Sten", "Tamsin", "Ulric", "Vera", "Wren", "Yara", "Zane", "Iver", "Odile", "Tobin"};
+	"Mara", "Nils", "Orla", "Pike", "Quinn", "Rhea", "Sten", "Tamsin", "Ulric", "Vera", "Wren", "Yara", "Zane", "Iver", "Odile", "Tobin",
+	"Anselm", "Brea", "Caleb", "Dagny", "Emrik", "Freya", "Gideon", "Hester", "Isak", "Juno", "Konrad", "Liesl", "Milo", "Noor", "Oswin", "Petra",
+	"Rasmus", "Sunniva", "Theo", "Willa"};
 constexpr const char* kLast[] = {"Ashdown", "Barrow", "Crane", "Dask", "Ember", "Falk", "Garrick", "Holt", "Ilves", "Kane",
-	"Lorne", "Marrow", "Nettle", "Osgood", "Pell", "Rook", "Sable", "Thorne", "Varga", "Wick", "Yates", "Calder", "Doyle", "Stroud"};
+	"Lorne", "Marrow", "Nettle", "Osgood", "Pell", "Rook", "Sable", "Thorne", "Varga", "Wick", "Yates", "Calder", "Doyle", "Stroud",
+	"Alder", "Birch", "Copper", "Drake", "Eller", "Finch", "Grange", "Hawke", "Irons", "Jarrow", "Kestrel", "Lund", "Moss", "North", "Oakes", "Pryce",
+	"Quill", "Reed", "Slate", "Tanner", "Underhill", "Vance", "Weller", "York", "Aldous", "Brand", "Corrie", "Dunmore", "Esker", "Fallow", "Gale", "Harrow",
+	"Inch", "Joyce", "Kerr", "Lomax", "Mercer", "Nash", "Orme", "Poole"};
 
 struct Terrain
 {
@@ -46,10 +51,14 @@ std::string World::NewName(i32 Which)
 			: Which == 1  ? std::any_of(S.Factions.begin(), S.Factions.end(), Same)
 						  : std::any_of(S.People.begin(), S.People.end(), Same);
 	};
-	// Two factions should not share a word either, while there are enough of them.
+	// Two factions should not share a word either, nor two living strangers a family name, while there are enough of them.
 	const auto TooClose = [&](const std::string& Name)
 	{
 		const std::string First = Name.substr(0, Name.rfind(' ')), Last = Name.substr(Name.rfind(' ') + 1);
+		if (Which == 2)
+		{
+			return std::any_of(S.People.begin(), S.People.end(), [&Last](const Person& P) { return !P.Dead && P.Name.ends_with(" " + Last); });
+		}
 		return Which == 1 && std::any_of(S.Factions.begin(), S.Factions.end(),
 			[&](const Faction& F) { return F.Name.rfind(First + " ", 0) == 0 || (F.Name.size() > Last.size() && F.Name.ends_with(" " + Last)); });
 	};
@@ -76,6 +85,12 @@ World::World() { S.Phase = i32(Work::Count); }
 
 void World::Reset(const Setup& InSetup)
 {
+	Begin(InSetup);
+	Run(0);
+}
+
+void World::Begin(const Setup& InSetup)
+{
 	S = {};
 	S.Random = Mix(InSetup.Seed + 0x51ed270b);
 	S.Phase = i32(Work::Count);
@@ -95,7 +110,7 @@ void World::Reset(const Setup& InSetup)
 	BuildDerived();
 	BuildFactions(InSetup);
 	CountAll(S.Book.StartGoods, S.Book.StartPeople);
-	Run(i64(std::clamp(InSetup.HistoryDays, 0, 5000)) * kHoursPerDay);
+	AddHours(i64(std::clamp(InSetup.HistoryDays, 0, 5000)) * kHoursPerDay);
 }
 
 void World::BuildMap(const Setup& InSetup)
@@ -451,7 +466,7 @@ void World::BuildFactions(const Setup& InSetup)
 	for (Region& Place : S.Regions)
 	{
 		Place.Unrest = Between(50, 200);
-		Place.Seen.fill({Place.Owner, Place.Soldiers});
+		Place.Seen.fill(LookAt(Place));
 	}
 }
 }

@@ -13,11 +13,11 @@
 #include "LivingWorldSettings.h"
 #include "LivingWorldSetup.h"
 #include "LivingWorldView.h"
-#include "Misc/Crc.h"
 #include "Misc/DateTime.h"
 #include "Misc/Guid.h"
 
 #include <algorithm>
+#include <utility>
 
 namespace core = reuse::livingworld;
 
@@ -29,13 +29,16 @@ static_assert(int32(ELivingWorldQuestKind::ClearRoad) == int32(core::QuestKind::
 static_assert(int32(ELivingWorldPartyKind::Troops) == int32(core::PartyKind::Troops));
 static_assert(int32(ELivingWorldRole::Steward) == int32(core::Role::Steward));
 static_assert(int32(ELivingWorldStoryKind::Betrayal) == int32(core::ArcKind::Betrayal));
-static_assert(int32(ELivingWorldDeedKind::MakePeace) == int32(core::DeedKind::MakePeace));
+static_assert(int32(ELivingWorldDeedKind::RaiseRebellion) == int32(core::DeedKind::RaiseRebellion));
 static_assert(int32(ELivingWorldDeedResult::Refused) == int32(core::DeedResult::Refused));
 
 namespace
 {
 constexpr int32 MostNews = 40;
 constexpr int32 MostQuests = 32;
+
+/** Every slot has a copy with this added to its name. */
+const TCHAR* const CopyOfSlot = TEXT("_Copy");
 
 FAutoConsoleCommandWithWorldAndArgs TellHistoryCommand(TEXT("LivingWorld.History"), TEXT("Server: writes the history of the world to the log. Optional: how many events."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
@@ -91,24 +94,25 @@ void ULivingWorldSubsystem::Tick(float DeltaTime)
 		return;
 	}
 	const ULivingWorldSettings* Settings = GetDefault<ULivingWorldSettings>();
-	if (!bRunning)
+	// By now every region component that came with the map has registered.
+	if (!bRunning && !bStarting && GetWorld()->HasBegunPlay() && (!Components.IsEmpty() || Settings->bStartWithoutRegions))
 	{
-		// By now every region component that came with the map has registered.
-		if (!GetWorld()->HasBegunPlay() || (Components.IsEmpty() && !Settings->bStartWithoutRegions))
-		{
-			return;
-		}
 		StartFromSettings();
 	}
+	if (bStarting && !Simulate(NextSim, Settings->StartMsPerFrame))
+	{
+		FinishStart();
+	}
+	if (!bRunning)
+	{
+		return;
+	}
 
-	HoursPending += DeltaTime * double(Settings->DaysPerHour) * core::kHoursPerDay / 3600.0;
+	HoursPending += DeltaTime * double(FMath::Max(Settings->DaysPerHour, 0.f)) * core::kHoursPerDay / 3600.0;
 	const int64 Whole = int64(HoursPending);
 	HoursPending -= double(Whole);
 	Sim.AddHours(Whole);
-	const double End = FPlatformTime::Seconds() + Settings->MaxMsPerFrame / 1000.0;
-	while (Sim.StepOne() && FPlatformTime::Seconds() < End)
-	{
-	}
+	Simulate(Sim, Settings->MaxMsPerFrame);
 	ReportEvents();
 	if (OwnersDay != Sim.Get().Day())
 	{
@@ -128,6 +132,20 @@ void ULivingWorldSubsystem::Tick(float DeltaTime)
 	}
 }
 
+bool ULivingWorldSubsystem::Simulate(core::World& World, float Milliseconds)
+{
+	const double End = FPlatformTime::Seconds() + Milliseconds / 1000.0;
+	while (World.StepOne())
+	{
+		if (FPlatformTime::Seconds() >= End)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+/** The end of the map, of the game, or of playing in the editor. The places are gone by now, but nothing here needs them. */
 void ULivingWorldSubsystem::Deinitialize()
 {
 	const FString& Slot = GetDefault<ULivingWorldSettings>()->SaveSlot;
@@ -135,7 +153,7 @@ void ULivingWorldSubsystem::Deinitialize()
 	{
 		SaveToSlot(Slot);
 	}
-	bRunning = false;
+	bRunning = bStarting = false;
 	Super::Deinitialize();
 }
 
@@ -181,12 +199,13 @@ void ULivingWorldSubsystem::StartWorld(ULivingWorldSetup* Setup, int32 Seed)
 		}
 	}
 	Sorted.Sort([](const ULivingWorldRegionComponent& L, const ULivingWorldRegionComponent& R) { return L.GetKey() < R.GetKey(); });
-	Bindings.Reset();
+	NextBindings.Reset();
 	for (const ULivingWorldRegionComponent* Place : Sorted)
 	{
 		const FString Key = Place->GetKey();
 		const std::string Name = LivingWorld::FromText(Place->RegionName);
-		int32 Region = Bindings.Contains(Key) ? Bindings.FindRef(Key) : INDEX_NONE;
+		const int32* Same = NextBindings.Find(Key);
+		int32 Region = Same ? *Same : INDEX_NONE;
 		for (int32 R = 0; Region == INDEX_NONE && !Name.empty() && R < int32(Wanted.Regions.size()); ++R)
 		{
 			Region = Wanted.Regions[size_t(R)].Name == Name ? R : INDEX_NONE;
@@ -201,18 +220,31 @@ void ULivingWorldSubsystem::StartWorld(ULivingWorldSetup* Setup, int32 Seed)
 		New.X = int32(FMath::Clamp(Location.X, -1.e8, 1.e8));
 		New.Y = int32(FMath::Clamp(Location.Y, -1.e8, 1.e8));
 		New.People = Place->People > 0 ? Place->People : New.People;
-		Bindings.Add(Key, Region);
+		NextBindings.Add(Key, Region);
 	}
-	Sim.Reset(Wanted);
+	UE_LOG(LogLivingWorld, Log, TEXT("Making a world with seed %d."), Seed);
+	NextSim.Begin(Wanted);
+	bStarting = true;
+	if (NextSim.HoursOwed() == 0)
+	{
+		FinishStart();
+	}
+}
+
+void ULivingWorldSubsystem::FinishStart()
+{
+	Sim = std::exchange(NextSim, core::World());
+	Bindings = MoveTemp(NextBindings);
 	Memory.Reset();
+	UE_LOG(LogLivingWorld, Log, TEXT("The world begins on day %d, with %d regions and %d factions."), GetDay(), int32(Sim.Get().Regions.size()), int32(Sim.Get().Factions.size()));
 	WorldReplaced();
-	UE_LOG(LogLivingWorld, Log, TEXT("A world with seed %d begins on day %d, with %d regions and %d factions."), Seed, GetDay(), int32(Sim.Get().Regions.size()),
-		int32(Sim.Get().Factions.size()));
 }
 
 void ULivingWorldSubsystem::WorldReplaced()
 {
 	bRunning = true;
+	bStarting = false;
+	++WorldNumber;
 	HoursPending = 0;
 	OpenQuests.clear();
 	QuestDay = OwnersDay = -1;
@@ -226,9 +258,23 @@ void ULivingWorldSubsystem::WorldReplaced()
 			BindRegion(*Place);
 		}
 	}
+	for (FConnectedPlayer& Player : Players)
+	{
+		Player.Index = INDEX_NONE; // was somebody of the world before
+	}
+	UpdateOwners();
+	OnWorldStarted.Broadcast();
 }
 
-bool ULivingWorldSubsystem::IsRunning() const { return IsServer() ? bRunning : GetView(nullptr) != nullptr; }
+bool ULivingWorldSubsystem::IsRunning() const
+{
+	if (IsServer())
+	{
+		return bRunning;
+	}
+	const ALivingWorldView* Local = GetView(nullptr);
+	return Local && Local->GetKnowledge().World != 0;
+}
 
 void ULivingWorldSubsystem::SkipTime(float Days)
 {
@@ -272,19 +318,32 @@ void ULivingWorldSubsystem::BindRegion(ULivingWorldRegionComponent& Component)
 	int32 Region = Known && *Known >= 0 && *Known < Count ? *Known : FindRegion(Key);
 	if (Region == INDEX_NONE)
 	{
-		// Its level came later, or it is on another map than those played so far. It becomes one of the distant lands.
-		TSet<int32> Taken;
+		// Its level came later, or it is on another map than those played so far. It takes over the nearest
+		// distant land, so that the places of one map stay neighbours, and next to the maps before.
+		std::vector<int32> Near, Taken;
 		for (const auto& [Other, Used] : Bindings)
 		{
-			Taken.Add(Used);
+			Taken.push_back(Used);
 		}
-		const int32 First = int32(FCrc::StrCrc32(*Key) % uint32(Count));
-		Region = First;
-		for (int32 Step = 0; Step < Count && Taken.Contains(Region); ++Step)
+		for (const TWeakObjectPtr<ULivingWorldRegionComponent>& Other : Components)
 		{
-			Region = (First + Step) % Count;
+			const int32* Land = Other.IsValid() ? Bindings.Find(Other->GetKey()) : nullptr;
+			if (Land)
+			{
+				Near.push_back(*Land);
+			}
 		}
+		Region = Sim.ChooseLand(Near.empty() ? Taken : Near, Taken);
+		if (Region == INDEX_NONE)
+		{
+			UE_LOG(LogLivingWorld, Warning, TEXT("%s is no part of the world, because there are more places than lands. New worlds need more DistantRegions."), *Key);
+			Component.Bind(INDEX_NONE);
+			Component.SetOwnerFaction(INDEX_NONE);
+			return;
+		}
+		const FString Before = LivingWorld::ToText(Sim.Get().Regions[size_t(Region)].Name);
 		Sim.NameRegion(Region, LivingWorld::FromText(Component.RegionName));
+		UE_LOG(LogLivingWorld, Log, TEXT("The distant land %s is the place %s on this map from now on."), *Before, *Key);
 	}
 	Bindings.Add(Key, Region);
 	Component.Bind(Region);
@@ -486,7 +545,7 @@ FLivingWorldQuest ULivingWorldSubsystem::MakeQuest(const core::QuestSeed& Seed) 
 	Quest.Region = Seed.Region;
 	Quest.Against = Seed.Against ? LivingWorld::ToText(Sim.NameOf(Seed.Against)) : FString();
 	Quest.AgainstFaction = Seed.Against.Kind == core::ActorKind::Faction ? int32(Seed.Against.Ref) : INDEX_NONE;
-	Quest.AgainstPerson = Seed.Against.Kind == core::ActorKind::Person ? int64(Seed.Against.Ref) : 0;
+	Quest.AgainstPerson = Seed.Target;
 	Quest.Party = Seed.Party;
 	Quest.Event = Seed.Motive;
 	Quest.Amount = Seed.Amount;
@@ -736,6 +795,11 @@ const ULivingWorldSubsystem::FConnectedPlayer* ULivingWorldSubsystem::FindPlayer
 	return Player ? Players.FindByPredicate([Player](const FConnectedPlayer& One) { return One.Controller.Get() == Player; }) : nullptr;
 }
 
+bool ULivingWorldSubsystem::IsKeyInUse(const FString& Key) const
+{
+	return Players.ContainsByPredicate([&Key](const FConnectedPlayer& One) { return One.Key == Key && One.Controller.IsValid(); });
+}
+
 ULivingWorldSubsystem::FConnectedPlayer* ULivingWorldSubsystem::Connect(APlayerController& Controller)
 {
 	const APlayerState* State = Controller.PlayerState;
@@ -747,13 +811,19 @@ ULivingWorldSubsystem::FConnectedPlayer* ULivingWorldSubsystem::Connect(APlayerC
 			return nullptr;
 		}
 		FString Key = State->GetUniqueId().IsValid() ? State->GetUniqueId().ToString() : FString(TEXT("name:")) + State->GetPlayerName();
-		while (Players.ContainsByPredicate([&Key](const FConnectedPlayer& One) { return One.Key == Key && One.Controller.IsValid(); }))
+		const FString Account = State->GetUniqueId().IsValid() ? Key : FString();
+		while (IsKeyInUse(Key))
 		{
-			Key += TEXT("+"); // two players without an account and with the same name
+			Key += TEXT("+"); // the connection before has not timed out yet, or two without an account have the same name
 		}
 		Player = &Players.AddDefaulted_GetRef();
 		Player->Controller = &Controller;
 		Player->Key = Key;
+		Player->Account = Account;
+	}
+	else if (!Player->Account.IsEmpty() && Player->Key != Player->Account && !IsKeyInUse(Player->Account))
+	{
+		Player->Key = Player->Account;
 	}
 	Player->Index = Sim.FindOrAddPlayer(LivingWorld::FromText(Player->Key), State ? LivingWorld::FromText(State->GetPlayerName()) : std::string());
 	if (!Player->View.IsValid())
@@ -779,6 +849,8 @@ void ULivingWorldSubsystem::SetPlayerKey(APlayerController* Player, const FStrin
 		Known->Controller = Player;
 	}
 	Known->Key = Key;
+	Known->Account.Empty();
+	Known->Index = INDEX_NONE;
 }
 
 int32 ULivingWorldSubsystem::RegionOf(const APlayerController& Player, int32 Last) const
@@ -843,6 +915,7 @@ void ULivingWorldSubsystem::RefreshPlayers()
 
 void ULivingWorldSubsystem::UpdateKnowledge(const FConnectedPlayer& Player, FLivingWorldKnowledge& Known) const
 {
+	Known.World = WorldNumber;
 	Known.Day = int32(Sim.Get().Day());
 	const TArray<int32> Close = Around(Known.Region);
 	for (const int32 Region : Close)
@@ -940,7 +1013,9 @@ void ULivingWorldSubsystem::Announce(APlayerController* Player, const FLivingWor
 		Player = Player ? Player : GetWorld()->GetFirstPlayerController();
 		UpdateLocalRegions();
 	}
-	if (New.Region != Old.Region)
+	// Nothing in another world is the same, even if it has the same number.
+	const bool bSame = New.World == Old.World;
+	if (New.Region != Old.Region || !bSame)
 	{
 		if (const FLivingWorldPlace* Place = New.Places.FindByPredicate([&New](const FLivingWorldPlace& One) { return One.Region == New.Region; }))
 		{
@@ -950,7 +1025,7 @@ void ULivingWorldSubsystem::Announce(APlayerController* Player, const FLivingWor
 	for (const FLivingWorldNews& News : New.News)
 	{
 		// Somebody who has just joined is not told everything they already knew.
-		if (Old.Day != INDEX_NONE && !Old.News.Contains(News))
+		if (bSame && !Old.News.Contains(News))
 		{
 			OnNewsHeard.Broadcast(Player, News);
 		}
@@ -958,14 +1033,14 @@ void ULivingWorldSubsystem::Announce(APlayerController* Player, const FLivingWor
 	const auto Has = [](const TArray<FLivingWorldQuest>& Quests, int64 Key) { return Quests.ContainsByPredicate([Key](const FLivingWorldQuest& One) { return One.Key == Key; }); };
 	for (const FLivingWorldQuest& Quest : Old.Quests)
 	{
-		if (!Has(New.Quests, Quest.Key))
+		if (!bSame || !Has(New.Quests, Quest.Key))
 		{
 			OnQuestGone.Broadcast(Player, Quest.Key);
 		}
 	}
 	for (const FLivingWorldQuest& Quest : New.Quests)
 	{
-		if (!Has(Old.Quests, Quest.Key))
+		if (!bSame || !Has(Old.Quests, Quest.Key))
 		{
 			OnQuestOffered.Broadcast(Player, Quest);
 		}
@@ -1082,21 +1157,23 @@ bool ULivingWorldSubsystem::ApplySave(const ULivingWorldSave* Save)
 	{
 		return false;
 	}
+	NextSim = core::World(); // in case one was being made
 	Bindings = Save->Bindings;
 	Memory = Save->Players;
-	WorldReplaced();
 	const ULivingWorldSettings* Settings = GetDefault<ULivingWorldSettings>();
 	const double Away = FMath::Max(0.0, double(FDateTime::UtcNow().ToUnixTimestamp() - Save->SavedAt)) / 3600.0;
 	const double Hours = Away * Settings->DaysPerHour * core::kHoursPerDay * Settings->OfflineSpeed;
 	const core::CatchUpResult Passed = Sim.CatchUp(int64(FMath::Min(Hours, 1.e9)), Settings->MaxOfflineDays);
 	UE_LOG(LogLivingWorld, Log, TEXT("Loaded the world of day %d. It catches up on %.1f days."), GetDay(), double(Passed.SimulatedHours) / core::kHoursPerDay);
+	WorldReplaced();
 	return true;
 }
 
 bool ULivingWorldSubsystem::SaveToSlot(const FString& Slot)
 {
 	ULivingWorldSave* Save = MakeSave();
-	const bool bSaved = Save && !Slot.IsEmpty() && UGameplayStatics::SaveGameToSlot(Save, Slot, 0);
+	// Twice, so that one of the two is whole even if the server dies while it writes.
+	const bool bSaved = Save && !Slot.IsEmpty() && UGameplayStatics::SaveGameToSlot(Save, Slot + CopyOfSlot, 0) && UGameplayStatics::SaveGameToSlot(Save, Slot, 0);
 	if (!bSaved)
 	{
 		UE_LOG(LogLivingWorld, Warning, TEXT("The world could not be saved to the slot %s."), *Slot);
@@ -1106,5 +1183,19 @@ bool ULivingWorldSubsystem::SaveToSlot(const FString& Slot)
 
 bool ULivingWorldSubsystem::LoadFromSlot(const FString& Slot)
 {
-	return IsServer() && UGameplayStatics::DoesSaveGameExist(Slot, 0) && ApplySave(Cast<ULivingWorldSave>(UGameplayStatics::LoadGameFromSlot(Slot, 0)));
+	// Without the slot itself the copy does not count: somebody has deleted it to begin again.
+	if (!IsServer() || !UGameplayStatics::DoesSaveGameExist(Slot, 0))
+	{
+		return false;
+	}
+	if (ApplySave(Cast<ULivingWorldSave>(UGameplayStatics::LoadGameFromSlot(Slot, 0))))
+	{
+		return true;
+	}
+	const bool bCopy = UGameplayStatics::DoesSaveGameExist(Slot + CopyOfSlot, 0) && ApplySave(Cast<ULivingWorldSave>(UGameplayStatics::LoadGameFromSlot(Slot + CopyOfSlot, 0)));
+	if (bCopy)
+	{
+		UE_LOG(LogLivingWorld, Warning, TEXT("The slot %s was damaged. Its copy has been loaded."), *Slot);
+	}
+	return bCopy;
 }
