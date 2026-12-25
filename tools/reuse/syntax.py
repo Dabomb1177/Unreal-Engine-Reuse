@@ -105,6 +105,27 @@ def _known(repo, plugin: str):
     return headers, owner
 
 
+def check_modules(repo, folder: Path, includes_of):
+    """A header from a module that Build.cs does not list fails to compile or link."""
+    owners = []
+    for raw in (repo.root / "tools/ue_stubs/modules.txt").read_text(encoding="utf-8").splitlines():
+        module, *headers = raw.split("#")[0].split() or [None]
+        owners += [(header, module) for header in headers]
+    problems, reported = [], set()
+    for path, includes in includes_of.items():
+        module_dir = folder / "Source" / path.relative_to(folder / "Source").parts[0]
+        rules = module_dir / f"{module_dir.name}.Build.cs"
+        listed = set(re.findall(r'"(\w+)"', rules.read_text(encoding="utf-8-sig"))) if rules.is_file() else set()
+        for header in includes:
+            for prefix, needed in owners:
+                matches = header.startswith(prefix) if prefix.endswith("/") else header == prefix
+                if matches and needed not in listed and (rules, needed) not in reported:
+                    reported.add((rules, needed))
+                    problems.append(problem(f"includes {header} but {rules.name} does not list {needed}",
+                                            file=repo.show(path), code="UE003"))
+    return problems
+
+
 def syntax_plugin(repo, name: str):
     folder = repo.plugin(name)
     known, owner = _known(repo, name)
@@ -147,6 +168,8 @@ def syntax_plugin(repo, name: str):
         extra = stubs / "extra" / f"{name}.h"
         prelude = temp / "prelude.h"
         prelude.write_text('#include "UEStub.h"\n' + (f'#include "{extra}"\n' if extra.is_file() else ""))
+
+        problems += check_modules(repo, folder, includes_of)
 
         # Unreal only sees the types a file includes, so a missing include breaks the real build.
         def reachable(path, seen):

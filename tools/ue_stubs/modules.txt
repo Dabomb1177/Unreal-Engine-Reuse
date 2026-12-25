@@ -1,0 +1,12 @@
+# Unreal modules a Build.cs must list, each followed by the headers that live in it.
+# Core, CoreUObject and Engine are in the template and are not listed here.
+AIModule AIController.h BrainComponent.h DetourCrowdAIController.h BehaviorTree/ Navigation/CrowdFollowingComponent.h Navigation/PathFollowingComponent.h Perception/ GenericTeamAgentInterface.h EnvironmentQuery/
+DeveloperSettings Engine/DeveloperSettings.h
+EnhancedInput EnhancedInputComponent.h EnhancedInputSubsystems.h InputAction.h InputMappingContext.h
+GameplayTags GameplayTagContainer.h GameplayTagsManager.h NativeGameplayTags.h
+InputCore InputCoreTypes.h
+Json Dom/ Serialization/JsonReader.h Serialization/JsonSerializer.h Serialization/JsonWriter.h
+NavigationSystem NavFilters/ NavMesh/ NavigationData.h NavigationPath.h NavigationSystem.h NavLinkCustomComponent.h
+NetCore Net/Core/ Net/Serialization/FastArraySerializer.h
+PhysicsCore Chaos/ PhysicalMaterials/
+UMG Blueprint/ Components/TextBlock.h Components/Widget.h

@@ -114,6 +114,13 @@ def test_names_that_collide_in_a_unity_build_are_reported(cmd, demo):
     assert code == 1 and "redefinition of 'Limit'" in messages(out)
 
 
+def test_unlisted_modules_are_reported(cmd, demo):
+    edit(demo / SOURCE, '#include "GameFramework/Actor.h"', '#include "AIController.h"\n#include "GameFramework/Actor.h"')
+    assert "does not list AIModule" in messages(cmd("syntax")[1])
+    edit(demo / "Source/Demo/Demo.Build.cs", '"Engine"', '"Engine", "AIModule"')
+    assert cmd("syntax")[0] == 0
+
+
 def test_mixed_integer_types_are_reported(cmd, demo):
     edit(demo / SOURCE, "OnRep_Value(OldValue); //", "FMath::Max(uint32(1), OldValue); //")
     assert "Max" in messages(cmd("syntax")[1])

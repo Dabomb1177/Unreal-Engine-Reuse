@@ -1,0 +1,10 @@
+# Reflection.
+UObject/UnrealType.h FProperty FNumericProperty FBoolProperty FStructProperty
+# Movement.
+GameFramework/PawnMovementComponent.h UPawnMovementComponent
+# Loading the level around bots.
+Components/WorldPartitionStreamingSourceComponent.h UWorldPartitionStreamingSourceComponent
+# Process.
+Containers/Ticker.h FTSTicker FTickerDelegate
+HAL/PlatformMemory.h FPlatformMemory
+HAL/PlatformMisc.h FPlatformMisc
