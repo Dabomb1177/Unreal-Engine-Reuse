@@ -265,6 +265,64 @@ TEST(SharedPurchasesReturnWhatIsNotUsed)
 	EXPECT(N.E.GetLedger().IsBalanced() && M.E.GetLedger().IsBalanced());
 }
 
+/** Whatever makes a shared offer pointless returns the parts at once, not only another purchase. */
+TEST(PointlessSharedPaymentsAreReturned)
+{
+	Definition D = Contested();
+	Offer(D, "generator", "3000", {Set("power", 1)}).bShared = true;
+	Offer(D, "disarm", "3000", {Set("trap", 0)}).bShared = true;
+	Offer(D, "badge", "3000", {Give("badge")}).bShared = true;
+	Offer(D, "team_ray", "9000", {Give("ray_gun")}).bShared = true;
+	for (BoxEntryDef& E : D.Boxes[0].Entries)
+	{
+		E.Weight = E.Item == "ray_gun" ? 1 : 0;
+	}
+	std::find_if(D.Items.begin(), D.Items.end(), [](const ItemDef& I) { return I.Id == "ray_gun"; })->bRefill = false;
+	Match M(D);
+	const std::int32_t A = M.Join("a", 50'000), B = M.Join("b", 5000);
+	const auto Variable = [&M](const char* Name) { return M.E.GetRules().Find(Reading::Variable, Name); };
+	const auto Held = [&M](std::int32_t Who) { return M.E.GetLedger().Held(Who); };
+
+	EXPECT_EQ(M.Buy(B, "generator", 0, 1000), Refusal::None);
+	EXPECT(M.E.SetVariable(Variable("power"), 1, 1)); // the game turned it on by itself
+	EXPECT_EQ(Held(B), 0);
+
+	EXPECT_EQ(M.Buy(A, "trap_yard", 2), Refusal::None); // for 30 seconds
+	EXPECT_EQ(M.Buy(B, "disarm", 3, 1000), Refusal::None);
+	M.E.Advance(31);
+	EXPECT_EQ(Held(B), 1000);
+	M.E.Advance(32);
+	EXPECT_EQ(Held(B), 0);
+
+	EXPECT_EQ(M.Buy(A, "badge", 40, 1000), Refusal::None);
+	EXPECT_EQ(M.Buy(B, "badge", 40, 1000), Refusal::None);
+	EXPECT_EQ(M.E.GiveItem(A, M.Item("badge"), 1, 41), Refusal::None);
+	EXPECT_EQ(Held(A), 1000); // it still helps the other one
+	M.E.RemovePlayer(B, 42);
+	EXPECT_EQ(Held(A) + Held(B), 0);
+
+	EXPECT_EQ(M.Buy(A, "team_ray", 50, 1000), Refusal::None);
+	EXPECT_EQ(M.Buy(A, "box", 50), Refusal::None);
+	EXPECT_EQ(M.E.PickUp(A, 0, 0, 55).Why, Refusal::None);
+	EXPECT_EQ(Held(A), 0);
+
+	// Nothing sells it any more, which only the game knows.
+	EXPECT_EQ(M.Buy(A, "disarm", 60, 1000), Refusal::NothingToGain);
+	EXPECT_EQ(M.Buy(A, "gate", 60, 700), Refusal::None);
+	EXPECT_EQ(M.Buy(B, "gate", 60, 300), Refusal::UnknownPlayer);
+	const std::int32_t C = M.Join("c", 2000);
+	EXPECT_EQ(M.Buy(C, "gate", 60, 300), Refusal::None);
+	const Points Before = M.Balance(A);
+	M.E.ReturnShared(M.Offer("vault"), 61);
+	M.E.ReturnShared(-1, 61);
+	EXPECT_EQ(Held(A) + Held(C), 1000);
+	M.E.ReturnShared(M.Offer("gate"), 61);
+	EXPECT_EQ(Held(A) + Held(C), 0);
+	EXPECT_EQ(M.Balance(A), Before + 700);
+	EXPECT_EQ(M.Balance(C), 2000);
+	EXPECT(M.E.GetLedger().IsBalanced());
+}
+
 TEST(PointsAreConservedThroughRandomPlay)
 {
 	const auto Began = std::chrono::steady_clock::now();
@@ -400,6 +458,56 @@ TEST(SlotsReplaceRefuseAndShrink)
 	EXPECT_EQ(M.Count(A, "carbine") + M.Count(A, "smg"), 2);
 	EXPECT_EQ(M.E.GetBuyer(A).Held, M.Item("smg"));
 	EXPECT(!M.E.SetHeld(A, M.Item("rifle")));
+}
+
+/** A new item can cost the place it needs. Nobody may pay for something they lose at the same moment. */
+TEST(NobodyPaysForAnItemThatHasNoPlaceToStay)
+{
+	Definition D;
+	D.Stats = {{"places", 1, 0, 5}, {"perk_places", 1, 0, 5}};
+	Slot(D, "weapon", 1, true).PlacesStat = "places";
+	Slot(D, "perk", 1, false).PlacesStat = "perk_places";
+	Item(D, "holster_gun", "weapon").Modifiers = {{"places", Stacking::Add, 1, 0, ""}};
+	Item(D, "belt_gun", "weapon").Modifiers = {{"perk_places", Stacking::Add, 1, 0, ""}};
+	Item(D, "strong_arm", "perk").Modifiers = {{"places", Stacking::Add, 1, 0, ""}};
+	Item(D, "calm", "perk");
+	Item(D, "cannon", "weapon").Modifiers = {{"places", Stacking::Add, -1, 0, ""}};
+	Item(D, "rifle", "weapon");
+	Item(D, "shotgun", "weapon");
+	for (const char* Name : {"rifle", "shotgun", "cannon"})
+	{
+		Offer(D, Name, "100", {Give(Name)});
+	}
+	const auto With = [&D](std::initializer_list<const char*> Names, const char* Hold)
+	{
+		Match M(D);
+		M.Join("a", 1000);
+		for (const char* Name : Names)
+		{
+			EXPECT_EQ(M.E.GiveItem(0, M.Item(Name), 1, 0), Refusal::None);
+		}
+		EXPECT(M.E.SetHeld(0, M.Item(Hold)));
+		return M;
+	};
+	const auto IsRefused = [](Match& M, const char* Name)
+	{
+		const std::vector<std::uint8_t> Before = M.E.Save();
+		EXPECT_EQ(M.E.GetQuote(0, M.Offer(Name), 0).Why, Refusal::SlotsFull);
+		EXPECT_EQ(M.Buy(0, Name), Refusal::SlotsFull);
+		EXPECT_EQ(M.E.GiveItem(0, M.Item(Name), 1, 0), Refusal::SlotsFull);
+		EXPECT(M.E.Save() == Before);
+	};
+	Match Holster = With({"holster_gun", "rifle"}, "holster_gun");
+	IsRefused(Holster, "shotgun"); // replaces what makes room for two
+	EXPECT(Holster.E.SetHeld(0, Holster.Item("rifle")));
+	EXPECT_EQ(Holster.Buy(0, "shotgun"), Refusal::None);
+	EXPECT_EQ(Holster.Count(0, "shotgun") + Holster.Count(0, "holster_gun"), 2);
+
+	Match Cannon = With({"rifle"}, "rifle");
+	IsRefused(Cannon, "cannon"); // takes the only place away
+	// The gun gives the place for the perk that gives the second place for a gun.
+	Match Chain = With({"belt_gun", "calm", "strong_arm", "rifle"}, "belt_gun");
+	IsRefused(Chain, "shotgun");
 }
 
 TEST(PlayersStartWithTheirItems)
@@ -596,6 +704,48 @@ TEST(PlayersComeBackToWhatTheyHad)
 	EXPECT(M.E.GetLedger().IsBalanced());
 }
 
+TEST(NobodyGetsWhatAForgottenPlayerHad)
+{
+	Definition D = Classic();
+	D.Settings.RememberedPlayers = 3;
+	Match M(D);
+	const std::int32_t A = M.Join("a", 3000), Guest = M.Join("guest-1", 9000);
+	EXPECT_EQ(M.Buy(Guest, "wall_carbine", 1), Refusal::None);
+	EXPECT_EQ(M.Buy(A, "door_lobby", 1), Refusal::None);
+	const Outcome Rolled = M.E.Purchase(Guest, M.Offer("box"), 0, 77, 1);
+	EXPECT_EQ(Rolled.Why, Refusal::None);
+	M.E.RemovePlayer(A, 2);
+	M.E.RemovePlayer(Guest, 3, true);
+
+	// The next stranger gets the free place before anyone who may come back loses theirs.
+	const std::int32_t Next = M.E.AddPlayer("guest-2", 4);
+	EXPECT_EQ(Next, Guest);
+	EXPECT_EQ(M.Balance(Next), 500);
+	EXPECT_EQ(M.Count(Next, "carbine"), 0);
+	EXPECT_EQ(M.E.LastRequest(Next), 0u);
+	EXPECT_EQ(M.E.Refund(Rolled.Purchase, 4), 0);
+	EXPECT_EQ(M.E.PickUp(Next, 0, 0, 5.5).Why, Refusal::NothingThere);
+	M.E.RemovePlayer(Next, 6, true);
+	for (int N = 0; N < 20; ++N)
+	{
+		const std::int32_t Same = M.E.AddPlayer("guest-2", 7 + N);
+		EXPECT_EQ(M.Balance(Same), 500); // the old key opens nothing
+		M.E.GivePoints(Same, 1000, "test", 7 + N);
+		M.E.RemovePlayer(Same, 7 + N, true);
+	}
+	EXPECT_EQ(M.E.NumPlayers(), std::size_t(2));
+
+	std::vector<std::string> Notes;
+	Match Later(D);
+	EXPECT(Later.E.Restore(M.E.Save(), 0, Notes));
+	EXPECT(Notes.empty());
+	EXPECT_EQ(Later.E.NumPlayers(), std::size_t(1));
+	EXPECT_EQ(Later.Balance(Later.E.AddPlayer("a", 0)), 2250);
+	EXPECT_EQ(M.E.AddPlayer("a", 40), A);
+	EXPECT_EQ(M.Balance(A), 2250);
+	EXPECT(M.E.GetLedger().IsBalanced() && Later.E.GetLedger().IsBalanced());
+}
+
 TEST(TooManyRequestsAreSlowedDown)
 {
 	Match M(Classic());
@@ -655,6 +805,16 @@ TEST(NamesIgnoreCaseLikeUnreal)
 	EXPECT_EQ(M.Buy(A, "WALL GUN"), Refusal::None);
 	EXPECT_EQ(M.E.GetQuote(A, M.Offer("wall gun"), 0).Price, 1);
 	EXPECT_EQ(M.Count(A, "ray gun"), 1);
+}
+
+TEST(NamesCanBeAsLongAsUnrealMakesThem)
+{
+	Definition D;
+	const std::string Id = std::string(150, 'x') + ".Door_12";
+	Door(D, Id, "start", "end", "10");
+	Match M(D);
+	EXPECT_EQ(M.Buy(M.Join("a", 10), Id), Refusal::None);
+	EXPECT(M.IsOpen(Id));
 }
 
 TEST(MoreOfTheMapCanBeAddedWhilePlaying)

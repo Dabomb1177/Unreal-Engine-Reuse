@@ -103,13 +103,149 @@ TEST(ASaveSurvivesAChangedDefinition)
 	Match N(D);
 	std::vector<std::string> Notes;
 	EXPECT(N.E.Restore(M.E.Save(), 0, Notes));
-	EXPECT(Notes.size() >= 3);
+	EXPECT_EQ(Notes.size(), std::size_t(3));
+	for (const char* Text : {"item 'smg'", "offer 'wall_smg'", "offer 'gate'"})
+	{
+		EXPECT(std::any_of(Notes.begin(), Notes.end(), [Text](const std::string& Note) { return Note.find(Text) != std::string::npos; }));
+	}
 	const std::int32_t A = N.E.AddPlayer("a", 0), B = N.E.AddPlayer("b", 0);
 	EXPECT_EQ(N.Balance(A), 2500);
 	EXPECT_EQ(N.Balance(B), 2500); // the shared offer is gone, so the 700 came back, up to the new limit
 	EXPECT_EQ(N.Level(A, "rifle"), 2);
 	EXPECT_EQ(N.Count(A, "health"), 1);
 	EXPECT(N.E.GetLedger().IsBalanced());
+}
+
+namespace
+{
+/** A piece of the map that is loaded while playing. */
+Definition Annex()
+{
+	Definition More;
+	Door(More, "door_annex", "lobby", "annex", "500");
+	Offer(More, "wall_annex", "100", {Give("annex_gun")}, {"annex"}).PlayerCooldown = 60;
+	OfferDef& Rare = Offer(More, "relic", "100", {Give("relic")}, {"annex"});
+	Rare.Stock = 5;
+	Rare.LimitPerPlayer = 2;
+	Item(More, "relic", "", 9);
+	More.Variables = {Variable("annex_power")};
+	Offer(More, "annex_switch", "0", {Set("annex_power", 1)});
+	Offer(More, "annex_trap", "0", {Set("annex_trap", 1, 100)});
+	BoxDef Box;
+	Box.Id = "annex_box";
+	Box.Entries = {{"annex_gun", 1, "", false}, {"annex_star", 0, "", true}};
+	Box.Places = {{"one", ""}, {"two", ""}};
+	Box.MoveAfter = 1;
+	Box.MoveChance = 1;
+	More.Boxes = {Box};
+	Offer(More, "annex_box", "100", {RollBox("annex_box")});
+	return More;
+}
+}
+
+TEST(TheStateOfThingsThatAreLoadedLaterIsKept)
+{
+	std::vector<std::string> Problems;
+	Match M(Classic());
+	const std::int32_t A = M.Join("a", 10'000);
+	EXPECT(M.E.Extend(Annex(), Problems));
+	const std::int32_t Box = M.E.GetRules().FindBox("annex_box");
+	EXPECT_EQ(M.Buy(A, "annex_box", 0), Refusal::None);
+	M.E.Advance(50); // nobody took the item
+	EXPECT(M.E.Purchase(A, M.Offer("annex_box"), 0, 0, 50).bBoxLeft);
+	M.E.Advance(100);
+	EXPECT_EQ(M.E.GetBox(Box).Place, 1);
+	for (const char* Name : {"door_lobby", "door_annex", "wall_annex", "relic", "relic", "annex_switch", "annex_trap"})
+	{
+		EXPECT_EQ(M.Buy(A, Name, 100), Refusal::None);
+	}
+	EXPECT_EQ(M.E.GetBuyer(A).Held, -1);
+	EXPECT_EQ(M.Buy(A, "wall_annex", 110), Refusal::CoolingDown);
+
+	// The save is loaded before that piece of the map is there, and saved again in between.
+	Match Later(Classic());
+	EXPECT(Later.E.Restore(M.E.Save(), 1000, Problems));
+	Later.E.Advance(1020);
+	Match N(Classic());
+	EXPECT(N.E.Restore(Later.E.Save(), 0, Problems));
+	EXPECT_EQ(N.E.AddPlayer("a", 0), A);
+	EXPECT_EQ(N.Balance(A), M.Balance(A));
+	N.E.Advance(10);
+	Problems.clear();
+	EXPECT(N.E.Extend(Annex(), Problems));
+	EXPECT(N.IsOpen("door_annex"));
+	EXPECT(N.E.GetState().Reached[std::size_t(N.E.GetRules().Find(Reading::Reachable, "annex"))]);
+	EXPECT_EQ(N.Count(A, "relic"), 2);
+	EXPECT_EQ(N.Count(A, "annex_gun"), 1);
+	EXPECT_EQ(N.Buy(A, "relic", 10), Refusal::PlayerLimit);
+	EXPECT_EQ(N.E.GetState().Stock[std::size_t(N.Offer("relic"))], 3);
+	EXPECT_EQ(N.Buy(A, "annex_switch", 10), Refusal::NothingToGain);
+	EXPECT_EQ(N.E.GetBox(N.E.GetRules().FindBox("annex_box")).Place, 1);
+	// 50 of the 60 and 90 of the 100 seconds were left, and 30 have passed since.
+	EXPECT_NEAR(N.E.GetQuote(A, N.Offer("wall_annex"), 10).ReadyAt, 30, 1e-6);
+	const std::size_t Trap = std::size_t(N.E.GetRules().Find(Reading::Variable, "annex_trap"));
+	N.E.Advance(69);
+	EXPECT_EQ(N.E.GetState().Variables[Trap], 1);
+	N.E.Advance(71);
+	EXPECT_EQ(N.E.GetState().Variables[Trap], 0);
+
+	// Someone new who gets the place of the player who left gets none of it.
+	Definition Small = Classic();
+	Small.Settings.RememberedPlayers = 1;
+	Match One(Small);
+	EXPECT(One.E.Restore(M.E.Save(), 0, Problems));
+	EXPECT_EQ(One.E.AddPlayer("z", 1), 0);
+	EXPECT(One.E.Extend(Annex(), Problems));
+	EXPECT_EQ(One.Count(0, "relic"), 0);
+	EXPECT_EQ(One.Buy(0, "relic", 1), Refusal::None);
+	EXPECT(One.IsOpen("door_annex"));
+}
+
+TEST(WhatWasSoldStaysSoldWhenTheStockChanges)
+{
+	Definition D;
+	OfferDef& Rare = Offer(D, "rare", "0", {Give("rare")});
+	Rare.Stock = 3;
+	Item(D, "rare", "", 100);
+	Match M(D);
+	const std::int32_t A = M.Join("a", 0);
+	const auto CanBuy = [&](std::int32_t Stock)
+	{
+		D.Offers[0].Stock = Stock;
+		Match N(D);
+		std::vector<std::string> Problems;
+		EXPECT(N.E.Restore(M.E.Save(), 0, Problems));
+		EXPECT(M.E.Configure(D, Problems));
+		EXPECT_EQ(N.E.GetState().Stock[0], M.E.GetState().Stock[0]);
+		int Sold = 0;
+		for (N.E.AddPlayer("a", 0); Sold < 50 && N.Buy(0, "rare") == Refusal::None; ++Sold)
+		{
+		}
+		return Sold;
+	};
+	EXPECT_EQ(M.Buy(A, "rare") == Refusal::None && M.Buy(A, "rare") == Refusal::None, true);
+	EXPECT_EQ(CanBuy(3), 1);
+	EXPECT_EQ(CanBuy(5), 3);
+	EXPECT_EQ(CanBuy(1), 0);
+	EXPECT_EQ(CanBuy(0), 50); // unlimited
+	EXPECT_EQ(CanBuy(6), 4);
+}
+
+TEST(LoadingDoesNotDecideWhoIsForgottenFirst)
+{
+	Definition D = Classic();
+	D.Settings.RememberedPlayers = 3;
+	Match M(D);
+	M.Join("a", 1000);
+	M.Join("b", 2000);
+	M.E.RemovePlayer(1, 100); // left just now
+	const std::vector<std::uint8_t> Bytes = M.E.Save();
+	M.Join("c", 3000, 101);
+	M.E.RemovePlayer(2, 102);
+	std::vector<std::string> Notes;
+	EXPECT(M.E.Restore(Bytes, 200, Notes));
+	EXPECT_EQ(M.E.AddPlayer("d", 201), 2); // c is not in the save, so nothing of theirs is lost
+	EXPECT_EQ(M.Balance(M.E.AddPlayer("b", 202)), 2000);
 }
 
 TEST(DamagedSavesAreRefusedAndForgedOnesAreHarmless)

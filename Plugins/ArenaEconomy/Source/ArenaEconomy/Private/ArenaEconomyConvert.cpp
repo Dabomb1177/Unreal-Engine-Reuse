@@ -3,6 +3,8 @@
 #include "ArenaEconomyData.h"
 #include "Core/Balance.h"
 #include "Core/Planner.h"
+#include "Engine/World.h"
+#include "Misc/PackageName.h"
 
 DEFINE_LOG_CATEGORY(LogArenaEconomy);
 
@@ -33,6 +35,19 @@ FString FromCore(const std::string& Text)
 FName NameFromCore(const std::string& Text)
 {
 	return Text.empty() ? FName() : FName(UTF8_TO_TCHAR(Text.c_str()));
+}
+
+FName NameOfActor(const FString& Path, bool bMainLevel)
+{
+	int32 LastDot = INDEX_NONE;
+	Path.FindLastChar(TEXT('.'), LastDot);
+	const FString Actor = Path.RightChop(LastDot + 1);
+	const FString Package = UWorld::RemovePIEPrefix(FPackageName::ObjectPathToPackageName(Path));
+	if (bMainLevel || Package.Contains(TEXT("/_Generated_/"))) // the cells of World Partition, whose actors have unique names
+	{
+		return FName(*Actor);
+	}
+	return FName(*(FPackageName::GetShortName(Package) + TEXT(".") + Actor));
 }
 
 OfferDef ToCore(const FArenaOffer& Offer)
@@ -155,16 +170,7 @@ FString MakeReport(const Definition& Definition, int32 Players, int32 Rounds)
 	PlannerSettings Plan;
 	Plan.Players = FMath::Clamp(Players, 1, 32);
 	Plan.LastRound = FMath::Clamp(Rounds, 1, 200);
-	const std::vector<MapFinding> Findings = CheckMap(Compiled, Plan, {}, Problems);
-	for (const MapFinding& Finding : Findings)
-	{
-		const TCHAR* Meaning = !Finding.bProven ? TEXT("could not be proven either way") : Finding.bNever ? TEXT("can never happen") : TEXT("is lost for ever by: ");
-		Text += FString::Printf(TEXT("%s %s%s\n"), *FromCore(Finding.Goal), Meaning, *FromCore(ToText(Compiled, Finding.Steps)));
-	}
-	if (Findings.empty())
-	{
-		Text += TEXT("Every zone and every offer can be reached, whatever is bought first.\n");
-	}
+	Text += FromCore(ToText(Compiled, Plan, CheckMap(Compiled, Plan, {}, Problems)));
 
 	Text += TEXT("\nBALANCE\n");
 	BalanceSettings Settings;

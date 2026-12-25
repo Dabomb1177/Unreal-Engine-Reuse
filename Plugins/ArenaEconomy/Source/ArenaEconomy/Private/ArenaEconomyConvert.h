@@ -22,6 +22,12 @@ reuse::arenaeconomy::Definition ToCore(const UArenaEconomyData& Data);
 FString FromCore(const std::string& Text);
 FName NameFromCore(const std::string& Text);
 
+/**
+ * A name for an actor from its path that is the same on every machine and in the editor, and differs for actors of
+ * different levels: those often have the same name. In the main level it is just the name of the actor.
+ */
+FName NameOfActor(const FString& Path, bool bMainLevel);
+
 /** The map check and the balance simulation, as text. */
 FString MakeReport(const reuse::arenaeconomy::Definition& Definition, int32 Players, int32 Rounds);
 }

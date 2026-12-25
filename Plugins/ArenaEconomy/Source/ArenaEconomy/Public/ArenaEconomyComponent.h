@@ -108,11 +108,11 @@ public:
 	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category = "Arena Economy")
 	bool SetVariable(FName Variable, double Value);
 
-	/** The arena finds everyone in the game state by itself. */
+	/** The arena finds everyone in the game state by itself. Null when the player cannot take part. */
 	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category = "Arena Economy")
 	UArenaPlayerComponent* AddPlayer(APlayerState* Player);
 
-	/** Everything, including players who left. */
+	/** Everything, including players who left, except guests. */
 	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category = "Arena Economy")
 	TArray<uint8> Save();
 
@@ -133,8 +133,11 @@ public:
 	bool MayBuy(APlayerState* Player, FName OfferOrBox, AActor* Seller);
 
 	/**
-	 * Who a player is, by default their online id. Someone with the same key gets the same points and items, also
-	 * when the old connection has not timed out yet. Without a key it goes by the order in which players join.
+	 * Who a player is. Whoever comes back with the same key has the same points and items, also when their old
+	 * connection has not timed out yet. Without a key a player is a guest: what they have is gone when they leave, and
+	 * nobody else gets it. By default the online id, else "local-0" and so on for players on the machine of the server.
+	 * Never return something that a client can choose, such as the player name: it would hand over what another has.
+	 * It is asked once, right after the login, so the answer must be known by then.
 	 */
 	UFUNCTION(BlueprintNativeEvent, Category = "Arena Economy")
 	FString GetPlayerKey(APlayerState* Player);
@@ -198,12 +201,15 @@ protected:
 private:
 	friend UArenaPlayerComponent;
 	friend class UArenaPurchasableComponent;
+	friend class UArenaEconomySubsystem;
+
+	/** Each player gets a list with a quote for every offer, and Unreal cannot send one of any size. */
+	static constexpr int32 MostQuotes = 1000;
 
 	struct FNewOffer
 	{
 		reuse::arenaeconomy::OfferDef Offer;
 		FString From;
-		bool bAnywhere = false;
 	};
 
 	/** False with a warning on a client or before BeginPlay. Otherwise everything that is sold is known. */
@@ -214,20 +220,24 @@ private:
 	uint64 TargetOf(const AActor* Actor);
 	void FindPlayers();
 	void RemovePlayer(UArenaPlayerComponent& Player);
+	bool IsOwnPlayerMissing(float DeltaTime);
 
 	const FArenaOffer* FindOffer(FName Offer) const;
 	void AddOffer(const FArenaOffer& Offer, const AActor* From);
 	void UseNewOffers();
+	void SellerLeft(FName Offer);
+	void ReturnUnsoldParts();
 	void RefreshNames();
 
 	FArenaResult Answer(UArenaPlayerComponent& Player, EArenaAsk Ask, FName What, int32 Offered, int32 Request);
-	bool FindSeller(const AActor* Pawn, EArenaAsk Ask, int32 Index, AActor*& Seller) const;
+	bool FindSeller(const AActor* Pawn, EArenaAsk Ask, FName What, AActor*& Seller) const;
 	FArenaResult ToResult(const reuse::arenaeconomy::Outcome& Outcome) const;
 
 	/** Copies the state of the economy to the replicated properties and tells everyone what changed. */
 	void Publish();
 	void PublishArena();
 	void PublishPlayer(int32 Number);
+	void Show(UArenaPlayerComponent& Player, int32 Points, const TArray<FArenaItemState>& Items, const TArray<FArenaStatState>& Stats, const TArray<FArenaQuote>& Quotes);
 	void TellClient();
 	void TellItemChanges(APlayerState* Player, const TArray<FArenaItemState>& Before, const TArray<FArenaItemState>& After);
 
@@ -268,8 +278,10 @@ private:
 	TArray<FName> ItemNames, DoorNames, ZoneNames, VariableNames, StatNames, OfferNames, BoxNames;
 
 	TArray<FNewOffer> NewOffers; // collected and added together, because each addition rebuilds the economy
+	TArray<FNewOffer> BadOffers; // cannot be added. They are tried again with new ones, which can be what they need
 	TMap<FName, reuse::arenaeconomy::OfferDef> OffersOfActors;
 	TSet<FName> SoldAnywhere;
+	TSet<FName> LostSellers; // offers whose actor went away since the last tick
 	TArray<TWeakObjectPtr<UArenaPlayerComponent>> Players; // by number
 	TMap<TObjectKey<AActor>, uint64> Targets;
 	uint64 LastTarget = 0;
@@ -281,4 +293,6 @@ private:
 	bool bStarted = false;
 	bool bTelling = false; // whether anyone is told about changes
 	bool bToldFull = false;
+	bool bToldTooMany = false;
+	float Waited = 0; // seconds on a client, for the component of its own player
 };

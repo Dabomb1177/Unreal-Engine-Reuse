@@ -64,7 +64,7 @@ TEST(PlantedBalanceMistakesAreFound)
 	Door(D, "door_nowhere", "island", "beach", "100");
 	const BalanceReport Weak = Report(D);
 	EXPECT_EQ(Line(Weak, "wall_stick").WorseThan, "wall_carbine");
-	EXPECT(Finds(Weak, "'wall_stick' is never worth it"));
+	EXPECT(Finds(Weak, "'wall_stick' is never the better buy"));
 	EXPECT(Finds(Weak, "'door_nowhere' cannot be reached"));
 
 	// Something so good that saving for it beats everything else.
@@ -105,7 +105,7 @@ TEST(TheExampleArenaHasASensibleReport)
 	const double Time = Milliseconds(Began);
 	for (const BalanceReport::OfferLine& L : R.Offers)
 	{
-		EXPECT(L.bReachable && L.AffordableRound > 0);
+		EXPECT(L.Reachable == Verdict::Yes && L.AffordableRound > 0);
 	}
 	EXPECT(Line(R, "door_lobby").AffordableRound <= Line(R, "door_lab").AffordableRound);
 	EXPECT_EQ(Line(R, "perk_health").RouteCost, 750 + 1000 + 1250 + 2500);
@@ -120,6 +120,30 @@ TEST(TheExampleArenaHasASensibleReport)
 	const BalanceReport Again = Report(Classic(), Settings);
 	EXPECT(ToText(R) == ToText(Again));
 	std::printf("%d matches of %d rounds with 4 players: %.0f ms\n%s", int(Settings.Strategies.size() + 1) * Settings.Runs, Settings.Rounds, Time, ToText(R).c_str());
+}
+
+/** A search that gave up, or that only covers the simulated rounds, proves nothing. */
+TEST(TheReportDoesNotCallTheUnknownImpossible)
+{
+	Definition D;
+	Offer(D, "late", "10", {Give("late")}).Condition = "round >= 40";
+	Offer(D, "never", "10", {Give("never")}).Condition = "owned(never)";
+	// Any of 14 switches can be used up, and only one combination of them opens this.
+	std::string Condition = "1";
+	for (int N = 0; N < 14; ++N)
+	{
+		const std::string Id = "s" + std::to_string(N);
+		D.Variables.push_back(Variable(Id));
+		Offer(D, Id, "10", {Add(Id, 1)});
+		Condition += " && " + Id + " == 7";
+	}
+	Offer(D, "puzzle", "10", {Give("puzzle")}).Condition = Condition;
+	const BalanceReport R = Report(D);
+	EXPECT(Finds(R, "'late' cannot be bought in 30 rounds"));
+	EXPECT(Finds(R, "'never' cannot be reached"));
+	EXPECT(Finds(R, "it is not known whether 'puzzle' can be reached"));
+	EXPECT(!Finds(R, "'puzzle' cannot") && !Finds(R, "'late' cannot be reached"));
+	EXPECT(ToText(R).find("puzzle	?") != std::string::npos);
 }
 
 TEST(BadBalanceSettingsAreRefused)

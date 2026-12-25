@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -11,18 +12,27 @@
  * Plans purchases and proves what purchases can do. One player buys everything, points are never a
  * problem unless a price is above the most anyone can have, and rounds pass when that helps.
  *
- * A goal is a formula, such as "reachable(lab) && owned(key)". Every answer is either proven or says
- * that it is not: a search that was cut short never claims that something is impossible.
+ * A goal is a formula, such as "reachable(lab) && owned(key)". Every answer is either proven or
+ * Unknown with the reason: nothing that was not looked at is called impossible or safe.
  */
 namespace reuse::arenaeconomy
 {
 enum class Verdict : std::uint8_t { Yes, No, Unknown };
 
+enum class Doubt : std::uint8_t
+{
+	None,
+	CutShort,       // there were more than MostStates
+	LaterRounds,    // true until LastRound, but something it depends on still changes after that
+	SeveralPlayers, // true for one player alone, but limits for each player let a team do more
+};
+
 struct PlannerSettings
 {
-	std::int32_t Players = 1; // for formulas that ask how many there are
+	std::int32_t Players = 1; // when there are several, what only holds for one of them is not called proven
 	std::int32_t FirstRound = 1;
-	std::int32_t LastRound = 50; // every round after it is like this one
+	std::int32_t LastRound = 50; // that is searched
+	std::int32_t LongestMatch = 1000; // rounds. What only changes after this does not matter
 	std::size_t MostStates = 20'000; // for each question
 	std::int32_t MostRepeats = 10;   // purchases of one offer whose number matters and has no limit
 	bool bUseShortcuts = true;       // false searches every order of purchases. Only for tests
@@ -41,6 +51,7 @@ struct PlanStep
 struct Route
 {
 	Verdict Possible = Verdict::Unknown;
+	Doubt Why = Doubt::CutShort; // when it is unknown
 	bool bCheapest = false; // proven
 	bool bNeedsLuck = false;
 	Points Cost = 0;
@@ -52,6 +63,7 @@ struct Route
 struct Trap
 {
 	Verdict Exists = Verdict::Unknown;
+	Doubt Why = Doubt::CutShort; // when it is unknown. SeveralPlayers also when it is only certain for one player alone
 	std::vector<PlanStep> Steps; // after these purchases the goal can never be reached
 	std::size_t States = 0;
 };
@@ -79,10 +91,14 @@ private:
 		std::vector<Push> CountNeeds; // what leaves something for it to do
 		double LeastCost = 0;
 		bool bPriceCanPrevent = true;
+		bool bSettled = true; // whether it is available does not change any more only because of the round
 	};
 	struct Slice;
 	struct Bounds;
 	struct Nodes;
+
+	/** SettledFrom is the round from which on About::bSettled counts. */
+	Planner(const Rules& InRules, const PlannerSettings& InSettings, std::int32_t SettledFrom);
 
 	std::int32_t CountFact(std::int32_t I) const { return I; }
 	std::int32_t LevelFact(std::int32_t I) const { return NumItems + I; }
@@ -94,13 +110,18 @@ private:
 
 	/** The choice is the one the formula belongs to, or null for a goal. */
 	void AddNeeds(const Expression& Formula, const Choice* C, bool bForTruth, bool bWantLow, std::vector<Push>& Needs) const;
-	void AddItemNeeds(std::int32_t Item, bool bOnlyEffect, std::vector<Push>& Needs, std::vector<Push>& ForTraps) const;
+	void AddItemNeeds(std::int32_t Item, bool bOnlyEffect, bool bWithOthers, std::vector<Push>& Needs, std::vector<Push>& ForTraps) const;
 	void AddItemPushes(std::int32_t Item, Slope Way, std::vector<Push>& Result) const;
 	void AddInputs(const Expression& Formula, const Choice& C, std::vector<std::int32_t>& Facts) const;
 	void FindWays();
-	void Describe();
+	void Describe(std::int32_t SettledFrom);
+	bool IsSettled(const Expression& Formula, const Choice* C, std::int32_t From, bool bPrice) const;
 	Points CostOf(const Choice& C, Points Price) const;
+	/** Finds the members of a slice. Cut adds everything else about it. */
+	Slice Collect(const Expression& Goal, bool bForRoute, std::vector<Push>& Needs) const;
 	Slice Cut(const Expression& Goal, bool bForRoute) const;
+	/** Whether what is true until LastRound may be over after it, and what matters then. */
+	bool ChangesLater(const Expression& Goal, bool bForRoute, Slice& S) const;
 	void FindHarmless(Slice& S, const std::vector<Push>& GoalNeeds) const;
 
 	Bounds BoundsOf(const World& W, const Slice* S) const;
@@ -133,13 +154,14 @@ private:
 	std::vector<std::vector<std::int32_t>> Readers; // for each fact, the choices whose availability can depend on it
 	std::vector<Range> Widest;                      // every value each fact can ever take
 	std::vector<std::uint8_t> WidestReach;
+	std::unique_ptr<Planner> LongMatch; // the same for the longest match. It never searches
 };
 
 struct MapFinding
 {
 	std::string Goal;
-	bool bNever = false;         // it can never be reached. Otherwise Steps make it impossible
-	bool bProven = true;         // false when the search was cut short and nothing is known
+	bool bNever = false;         // it can never be reached. Otherwise it can, but Steps make it impossible
+	Doubt Why = Doubt::None;     // when this is not certain. Without Steps nothing is known then
 	std::vector<PlanStep> Steps;
 };
 
@@ -148,6 +170,9 @@ struct MapFinding
  * both for every extra goal. An empty result means that all of it is proven.
  */
 std::vector<MapFinding> CheckMap(const Rules& R, const PlannerSettings& Settings, const std::vector<std::string>& Goals, std::vector<std::string>& Problems);
+
+/** The findings in words, with what was checked and what was not. */
+std::string ToText(const Rules& R, const PlannerSettings& Settings, const std::vector<MapFinding>& Findings);
 
 /** Such as "door_lab (750), round 5, box -> ray_gun (9500)". */
 std::string ToText(const Rules& R, const std::vector<PlanStep>& Steps);

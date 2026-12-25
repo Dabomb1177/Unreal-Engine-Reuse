@@ -13,7 +13,7 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FArenaPurchasableDoorChanged, bool, 
 /**
  * Makes an actor sell one offer: a door, a weapon on a wall, a perk machine, one place of a box. The
  * offer comes from a data table, from Offer, or from the data of the arena when only Offer.Id is set.
- * The actor must exist on the server and on clients. It does not have to replicate when it is part of the level.
+ * An actor that is part of the level does not have to replicate. One that the server spawns while playing does.
  */
 UCLASS(ClassGroup = (Reuse), meta = (BlueprintSpawnableComponent))
 class ARENAECONOMY_API UArenaPurchasableComponent : public UActorComponent
@@ -28,9 +28,9 @@ public:
 	FDataTableRowHandle Row;
 
 	/**
-	 * Without an Id it is named after the actor, so many doors can share one Blueprint. Set the Id for an actor that
-	 * is spawned while playing, and when the same level is loaded several times. Actors that sell the same offer
-	 * must agree about it.
+	 * Without an Id it is named after the actor, so many doors can share one Blueprint. In a level other than the
+	 * main one, the name of that level comes first: "Cellar.BP_Door_2". Set the Id to mention it in the data or in a
+	 * formula. Actors that sell the same offer must agree about it.
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Arena Economy")
 	FArenaOffer Offer;
@@ -80,6 +80,8 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Arena Economy")
 	FName GetTarget(EArenaEffect Kind) const;
 
+	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+
 protected:
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type Reason) override;
@@ -88,10 +90,16 @@ private:
 	friend class UArenaEconomySubsystem;
 	friend UArenaEconomyComponent;
 
+	FArenaOffer FindSold() const;
+	void Announce();
 	void Connect(UArenaEconomyComponent& InArena);
 	void Refresh();
 
-	UPROPERTY(Transient)
+	UFUNCTION()
+	void OnRep_Sold();
+
+	/** Actors that are spawned while playing need it from the server: their names differ between machines. */
+	UPROPERTY(Transient, ReplicatedUsing = OnRep_Sold)
 	FArenaOffer Sold;
 
 	TWeakObjectPtr<UArenaEconomyComponent> Arena;

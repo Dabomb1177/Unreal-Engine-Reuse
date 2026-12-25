@@ -36,19 +36,24 @@ Points SharedPayment::Paid() const
 
 std::int32_t Economy::NewSlot()
 {
+	std::int32_t Oldest = -1;
+	for (std::int32_t N = 0; N < std::int32_t(Players.size()); ++N)
+	{
+		if (IsActive(N))
+		{
+			continue;
+		}
+		if (Players[std::size_t(N)].Key.empty())
+		{
+			return N;
+		}
+		Oldest = Oldest < 0 || Players[std::size_t(N)].LeftAt < Players[std::size_t(Oldest)].LeftAt ? N : Oldest;
+	}
 	if (Players.size() < std::size_t(R.Source().Settings.RememberedPlayers))
 	{
 		Players.emplace_back();
 		Live.Buyers.emplace_back();
 		return Money.Open();
-	}
-	std::int32_t Oldest = -1;
-	for (std::int32_t N = 0; N < std::int32_t(Players.size()); ++N)
-	{
-		if (!IsActive(N) && (Oldest < 0 || Players[std::size_t(N)].LeftAt < Players[std::size_t(Oldest)].LeftAt))
-		{
-			Oldest = N;
-		}
 	}
 	return Oldest;
 }
@@ -107,7 +112,7 @@ std::int32_t Economy::AddPlayer(std::string_view Key, double Now)
 	return Who;
 }
 
-void Economy::RemovePlayer(std::int32_t Who, double Now)
+void Economy::RemovePlayer(std::int32_t Who, double Now, bool bForGood)
 {
 	Advance(Now);
 	if (!IsActive(Who))
@@ -127,8 +132,13 @@ void Economy::RemovePlayer(std::int32_t Who, double Now)
 	}
 	Live.Buyers[std::size_t(Who)].bActive = false;
 	Players[std::size_t(Who)].LeftAt = Clock;
+	if (bForGood)
+	{
+		Players[std::size_t(Who)].Key.clear(); // the rest goes when someone gets this place, see Reset
+	}
 	--Live.Players;
 	++Changes;
+	ReturnUnsellable();
 }
 
 void Economy::Tell(const Event& What)
@@ -149,6 +159,7 @@ void Economy::TakeEvents(Events& Result)
 void Economy::Advance(double Now)
 {
 	Clock = std::isfinite(Now) ? std::max(Clock, Now) : Clock;
+	bool bEnded = false;
 	for (std::size_t N = 0; N < Live.Variables.size(); ++N)
 	{
 		if (Live.VariableUntil[N] > 0 && Clock >= Live.VariableUntil[N])
@@ -157,7 +168,12 @@ void Economy::Advance(double Now)
 			R.SetVariable(Live, std::int32_t(N), R.Source().Variables[N].Start, 0, ScratchEvents);
 			std::for_each(ScratchEvents.begin(), ScratchEvents.end(), [this](const Event& E) { Tell(E); });
 			++Changes;
+			bEnded = true;
 		}
+	}
+	if (bEnded)
+	{
+		ReturnUnsellable();
 	}
 	for (std::int32_t N = 0; N < std::int32_t(Boxes.size()); ++N)
 	{
@@ -477,7 +493,24 @@ void Economy::ReturnPart(std::int32_t OfferIndex, std::int32_t Who)
 	}
 }
 
-/** Another purchase can make a shared offer pointless. Then everyone gets their part back at once. */
+void Economy::ReturnParts(std::int32_t OfferIndex)
+{
+	while (!Shared[std::size_t(OfferIndex)].Parts.empty())
+	{
+		ReturnPart(OfferIndex, Shared[std::size_t(OfferIndex)].Parts.front().Player);
+	}
+}
+
+void Economy::ReturnShared(std::int32_t OfferIndex, double Now)
+{
+	Advance(Now);
+	if (IsIndex(Shared, OfferIndex))
+	{
+		ReturnParts(OfferIndex);
+	}
+}
+
+/** Whatever happens can make a shared offer pointless. Then everyone gets their part back at once. */
 void Economy::ReturnUnsellable()
 {
 	for (std::int32_t N = 0; N < std::int32_t(Shared.size()); ++N)
@@ -489,10 +522,7 @@ void Economy::ReturnUnsellable()
 		const Refusal Why = Evaluate(Shared[std::size_t(N)].Parts.front().Player, N, false).Why;
 		if (Why == Refusal::SoldOut || Why == Refusal::TeamLimit || Why == Refusal::AlreadyOpen || Why == Refusal::NothingToGain || Why == Refusal::AlreadyOwned)
 		{
-			while (!Shared[std::size_t(N)].Parts.empty())
-			{
-				ReturnPart(N, Shared[std::size_t(N)].Parts.front().Player);
-			}
+			ReturnParts(N);
 		}
 	}
 }
@@ -592,6 +622,7 @@ Outcome Economy::PickUp(std::int32_t Who, std::int32_t BoxIndex, std::uint32_t R
 			Result.BoxItem = B.Item;
 			Tell({EventKind::BoxTaken, Who, BoxIndex, B.Item});
 			B = {BoxPhase::Ready, B.Place, B.Place, -1, -1, B.RollsHere, 0, 0, 0};
+			ReturnUnsellable();
 		}
 		return Result;
 	});
@@ -706,7 +737,9 @@ Refusal Economy::TakeItem(std::int32_t Who, std::int32_t ItemIndex, std::int32_t
 	{
 		return IsActive(Who) ? Refusal::BadRequest : Refusal::UnknownPlayer;
 	}
-	return Change([&] { return R.Take(Scratch, Who, ItemIndex, Count, ScratchEvents); });
+	const Refusal Why = Change([&] { return R.Take(Scratch, Who, ItemIndex, Count, ScratchEvents); });
+	ReturnUnsellable();
+	return Why;
 }
 
 bool Economy::SetHeld(std::int32_t Who, std::int32_t ItemIndex)
@@ -732,8 +765,10 @@ bool Economy::OpenDoor(std::int32_t DoorIndex, double Now)
 bool Economy::SetVariable(std::int32_t VariableIndex, double Value, double Now)
 {
 	Advance(Now);
-	return IsIndex(Live.Variables, VariableIndex) && std::isfinite(Value) &&
+	const bool bChanged = IsIndex(Live.Variables, VariableIndex) && std::isfinite(Value) &&
 		Change([&] { return R.SetVariable(Scratch, VariableIndex, Value, 0, ScratchEvents) ? Refusal::None : Refusal::NothingToGain; }) == Refusal::None;
+	ReturnUnsellable();
+	return bChanged;
 }
 
 // ---------------------------------------------------------------- earning

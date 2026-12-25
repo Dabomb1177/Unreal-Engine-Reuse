@@ -1,7 +1,6 @@
 #include "Core/Balance.h"
 
 #include "Core/Economy.h"
-#include "Core/Planner.h"
 
 #include <algorithm>
 #include <cmath>
@@ -360,8 +359,18 @@ bool Simulate(const Definition& Def, const BalanceSettings& Settings, BalanceRep
 		const Route Found = Routes.FindRoute(Goal);
 		BalanceReport::OfferLine Line;
 		Line.Id = Id;
-		Line.bReachable = Found.Possible == Verdict::Yes;
+		Line.Reachable = Found.Possible;
 		Line.RouteCost = Found.Cost;
+		Line.bCheapest = Found.bCheapest;
+		if (Found.Possible == Verdict::No)
+		{
+			Report.Findings.push_back("'" + Id + "' cannot be reached");
+		}
+		else if (Found.Possible == Verdict::Unknown)
+		{
+			Report.Findings.push_back(Found.Why == Doubt::LaterRounds ? "'" + Id + "' cannot be bought in " + std::to_string(Settings.Rounds) + " rounds" :
+				Found.Why == Doubt::SeveralPlayers ? "'" + Id + "' cannot be reached by one player alone" : "it is not known whether '" + Id + "' can be reached: there are too many possibilities");
+		}
 		World Ready = Fresh;
 		for (const PlanStep& S : Found.Steps)
 		{
@@ -409,7 +418,7 @@ bool Simulate(const Definition& Def, const BalanceSettings& Settings, BalanceRep
 				Cost += double(std::max<Points>(R.Price(Fresh, 0, Step), 0));
 			}
 			BalanceReport::OfferLine& Line = Report.Offers[N];
-			if (Line.bReachable && Line.AffordableRound == 0 && Saved >= Cost)
+			if (Line.Reachable == Verdict::Yes && Line.AffordableRound == 0 && Saved >= Cost)
 			{
 				Line.AffordableRound = Round;
 			}
@@ -426,7 +435,7 @@ bool Simulate(const Definition& Def, const BalanceSettings& Settings, BalanceRep
 		{
 			const BalanceReport::OfferLine& Other = Report.Offers[B];
 			const std::int32_t Slot = SlotOf(R, std::int32_t(A));
-			bool bNeverDearer = A != B && Slot >= 0 && Slot == SlotOf(R, std::int32_t(B)) && Line.bReachable && Other.bReachable && Other.Power >= Line.Power;
+			bool bNeverDearer = A != B && Slot >= 0 && Slot == SlotOf(R, std::int32_t(B)) && Line.Reachable == Verdict::Yes && Other.Reachable == Verdict::Yes && Other.Power >= Line.Power;
 			bool bBetter = Other.Power > Line.Power;
 			for (std::size_t N = 0; N < CostIn[A].size() && bNeverDearer; ++N)
 			{
@@ -435,17 +444,13 @@ bool Simulate(const Definition& Def, const BalanceSettings& Settings, BalanceRep
 			}
 			Line.WorseThan = bNeverDearer && bBetter ? Other.Id : "";
 		}
-		if (!Line.bReachable)
-		{
-			Report.Findings.push_back("'" + Line.Id + "' cannot be reached");
-		}
-		else if (Line.AffordableRound == 0)
+		if (Line.Reachable == Verdict::Yes && Line.AffordableRound == 0)
 		{
 			Report.Findings.push_back("'" + Line.Id + "' is not affordable within " + std::to_string(Settings.Rounds) + " rounds");
 		}
 		if (!Line.WorseThan.empty())
 		{
-			Report.Findings.push_back("'" + Line.Id + "' is never worth it: '" + Line.WorseThan + "' is at least as strong and never costs more");
+			Report.Findings.push_back("'" + Line.Id + "' is never the better buy: '" + Line.WorseThan + "' is at least as strong and never costs more");
 		}
 	}
 
@@ -507,7 +512,8 @@ std::string ToText(const BalanceReport& Report)
 	for (std::size_t N = 0; N < Report.Offers.size(); ++N)
 	{
 		const BalanceReport::OfferLine& Line = Report.Offers[N];
-		Text += "  " + Line.Id + "\t" + std::to_string(Line.RouteCost) + "\t" + (Line.AffordableRound > 0 ? std::to_string(Line.AffordableRound) : "never") + "\t" + Shown("%.1f", Line.Power);
+		Text += "  " + Line.Id + "\t" + (Line.Reachable != Verdict::Yes ? "?" : (Line.bCheapest ? "" : "at most ") + std::to_string(Line.RouteCost)) + "\t" +
+			(Line.AffordableRound > 0 ? std::to_string(Line.AffordableRound) : Line.Reachable == Verdict::Unknown ? "?" : "never") + "\t" + Shown("%.1f", Line.Power);
 		for (const BalanceReport::Played& P : Report.Strategies)
 		{
 			Text += "\t" + (P.BoughtShare[N] > 0 ? Shown("%.1f", P.BoughtRound[N]) : std::string("-"));

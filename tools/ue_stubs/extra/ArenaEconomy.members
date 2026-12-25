@@ -1,1 +1,3 @@
 UWorld: double TimeSeconds;
+UGameInstance: const TArray<class ULocalPlayer*>& GetLocalPlayers() const;
+FString: bool FindLastChar(TCHAR InChar, int32& Index) const;

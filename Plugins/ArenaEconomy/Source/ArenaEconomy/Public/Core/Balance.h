@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Core/Rules.h"
+#include "Core/Planner.h"
 
 #include <cstdint>
 #include <string>
@@ -64,8 +64,9 @@ struct BalanceReport
 	struct OfferLine
 	{
 		std::string Id;
-		bool bReachable = false;
+		Verdict Reachable = Verdict::Unknown; // for one player alone, within the simulated rounds
 		Points RouteCost = 0;            // with everything needed first, when it is cheapest
+		bool bCheapest = false;          // otherwise RouteCost is the cheapest way that was found
 		std::int32_t AffordableRound = 0; // for someone who saves for it alone. 0 is never
 		double Power = 0;
 		std::string WorseThan;           // an offer for the same slot that is at least as strong and never costs more

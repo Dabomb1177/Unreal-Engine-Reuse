@@ -38,7 +38,7 @@ void UArenaEconomySubsystem::RemoveArena(const UArenaEconomyComponent& InArena)
 
 void UArenaEconomySubsystem::Add(UArenaPurchasableComponent& Purchasable)
 {
-	Purchasables.Add(&Purchasable);
+	Purchasables.AddUnique(&Purchasable);
 	if (UArenaEconomyComponent* Found = Arena.Get())
 	{
 		Purchasable.Connect(*Found);
@@ -47,5 +47,9 @@ void UArenaEconomySubsystem::Add(UArenaPurchasableComponent& Purchasable)
 
 void UArenaEconomySubsystem::Remove(UArenaPurchasableComponent& Purchasable)
 {
-	Purchasables.RemoveSwap(&Purchasable);
+	Purchasables.Remove(&Purchasable);
+	if (UArenaEconomyComponent* Found = Arena.Get())
+	{
+		Found->SellerLeft(Purchasable.GetOffer().Id);
+	}
 }

@@ -24,6 +24,11 @@ Slope TruthSlope(const Range& Value)
 	return Value.Moves == Slope::None || Value.Low >= 0 ? Value.Moves : Value.High <= 0 ? Opposite(Value.Moves) : Slope::Mixed;
 }
 
+bool AsksForHeld(const Expression& Formula)
+{
+	return std::any_of(Formula.Inputs().begin(), Formula.Inputs().end(), [](Symbol S) { return S.Kind == Reading::HeldLevel; });
+}
+
 void Include(Range& Known, double Value)
 {
 	Known.Low = std::min(Known.Low, Value);
@@ -45,6 +50,7 @@ struct Planner::Slice
 	bool bRounds = false;
 	bool bRoundsHarmless = false;
 	bool bForRoute = true;
+	bool bPersonal = false; // something is different for each player, so a team can do more than one of them alone
 };
 
 /** For each fact, all values it can take as far as we know. */
@@ -67,6 +73,17 @@ struct Planner::Bounds
 };
 
 Planner::Planner(const Rules& InRules, const PlannerSettings& InSettings)
+	: Planner(InRules, InSettings, InSettings.LastRound)
+{
+	if (Settings.LongestMatch > Settings.LastRound)
+	{
+		PlannerSettings Long = Settings;
+		Long.LastRound = Settings.LongestMatch;
+		LongMatch.reset(new Planner(R, Long, Settings.LastRound));
+	}
+}
+
+Planner::Planner(const Rules& InRules, const PlannerSettings& InSettings, std::int32_t SettledFrom)
 	: R(InRules), Settings(InSettings), First(InRules.Start()),
 	NumItems(std::int32_t(InRules.Items.size())), NumVariables(std::int32_t(First.Variables.size())),
 	NumDoors(std::int32_t(InRules.Doors.size())), NumOffers(std::int32_t(InRules.Offers.size()))
@@ -74,6 +91,7 @@ Planner::Planner(const Rules& InRules, const PlannerSettings& InSettings)
 	Settings.FirstRound = std::max(Settings.FirstRound, 1);
 	Settings.FirstRound = std::min(Settings.FirstRound, 100'000);
 	Settings.LastRound = std::clamp(Settings.LastRound, Settings.FirstRound, 100'000);
+	Settings.LongestMatch = std::min(Settings.LongestMatch, 100'000);
 	Settings.MostStates = std::clamp<std::size_t>(Settings.MostStates, 1, 10'000'000);
 	First.Round = Settings.FirstRound;
 	First.Players = std::max(Settings.Players, 1);
@@ -116,7 +134,7 @@ Planner::Planner(const Rules& InRules, const PlannerSettings& InSettings)
 			}
 		}
 	}
-	Describe();
+	Describe(SettledFrom);
 }
 
 // ---------------------------------------------------------------- what depends on what
@@ -146,8 +164,12 @@ Range Planner::RangeFor(const Bounds& B, const Choice* C, Symbol What) const
 		}
 		return Any;
 	}
-	case Reading::Owned:
-	case Reading::TeamOwned: return Of(B.Facts, CountFact(What.Index));
+	case Reading::TeamOwned:
+	{
+		const Range& Mine = Of(B.Facts, CountFact(What.Index));
+		return {Mine.Low, Mine.High * First.Players};
+	}
+	case Reading::Owned: return Of(B.Facts, CountFact(What.Index));
 	case Reading::Level: return Of(B.Facts, LevelFact(What.Index));
 	case Reading::Bought:
 	case Reading::TeamBought: return Of(B.Facts, BoughtFact(What.Index));
@@ -242,7 +264,7 @@ void Planner::AddNeeds(const Expression& Formula, const Choice* C, bool bForTrut
 	}
 }
 
-void Planner::AddItemNeeds(std::int32_t Item, bool bOnlyEffect, std::vector<Push>& Needs, std::vector<Push>& ForTraps) const
+void Planner::AddItemNeeds(std::int32_t Item, bool bOnlyEffect, bool bWithOthers, std::vector<Push>& Needs, std::vector<Push>& ForTraps) const
 {
 	const std::int32_t Slot = Of(R.Items, Item).Slot;
 	// Owning the only thing an offer gives prevents nothing that matters. Otherwise it blocks the rest.
@@ -253,6 +275,14 @@ void Planner::AddItemNeeds(std::int32_t Item, bool bOnlyEffect, std::vector<Push
 	if (Slot < 0)
 	{
 		return;
+	}
+	if (bWithOthers && Of(R.Source().Slots, Slot).bReplace)
+	{
+		// What the same offer gives before can be replaced by this, and what is owned already takes no place.
+		for (const std::int32_t Each : Of(R.Slots, Slot).Items)
+		{
+			Needs.push_back({CountFact(Each), Slope::Mixed});
+		}
 	}
 	// In a slot that replaces, the buyer can always give up something nobody needs, but may not.
 	std::vector<Push>& Places = Of(R.Source().Slots, Slot).bReplace ? ForTraps : Needs;
@@ -415,7 +445,7 @@ void Planner::AddInputs(const Expression& Formula, const Choice& C, std::vector<
 	}
 }
 
-void Planner::Describe()
+void Planner::Describe(std::int32_t SettledFrom)
 {
 	// Let everything happen that could possibly happen, to learn the range of every fact.
 	Bounds All = BoundsOf(First, nullptr);
@@ -454,7 +484,7 @@ void Planner::Describe()
 			case EffectKind::GiveItem:
 			case EffectKind::GiveItemToTeam:
 				AddItemPushes(E.Target, Slope::Rising, A.Pushes);
-				AddItemNeeds(E.Target, Offer.Effects.size() == 1, A.RouteNeeds, A.TrapNeeds);
+				AddItemNeeds(E.Target, Offer.Effects.size() == 1, Offer.Effects.size() > 1, A.RouteNeeds, A.TrapNeeds);
 				A.CountNeeds.push_back({CountFact(E.Target), Slope::Falling});
 				break;
 			case EffectKind::TakeItem:
@@ -500,7 +530,7 @@ void Planner::Describe()
 				{
 					const Expression& Condition = Of(Of(R.Boxes, E.Target).Conditions, Mine.Entry);
 					AddItemPushes(Mine.Item, Slope::Rising, A.Pushes);
-					AddItemNeeds(Mine.Item, false, A.RouteNeeds, A.TrapNeeds);
+					AddItemNeeds(Mine.Item, false, Offer.Effects.size() > 1, A.RouteNeeds, A.TrapNeeds);
 					AddNeeds(Condition, &Mine, true, false, A.RouteNeeds);
 					AddInputs(Condition, Mine, Inputs);
 				}
@@ -545,6 +575,9 @@ void Planner::Describe()
 			A.TrapNeeds.insert(A.TrapNeeds.end(), PriceNeeds.begin(), PriceNeeds.end());
 		}
 
+		A.bSettled = IsSettled(Offer.Condition, &Mine, SettledFrom, false) && IsSettled(Offer.Price, &Mine, SettledFrom, true) &&
+			(Mine.Item < 0 || IsSettled(Of(Of(R.Boxes, Offer.Box).Conditions, Mine.Entry), &Mine, SettledFrom, false));
+
 		AddInputs(Offer.Condition, Mine, Inputs);
 		AddInputs(Offer.Price, Mine, Inputs);
 		for (const std::int32_t Z : Offer.Zones)
@@ -565,13 +598,60 @@ Points Planner::CostOf(const Choice& C, Points Price) const
 	return Points(std::min(std::ceil(double(Price) * C.Rolls - 1e-6), 1e15));
 }
 
-Planner::Slice Planner::Cut(const Expression& Goal, bool bForRoute) const
+/** Whether a formula keeps its answer from this round on, as long as nothing but the round changes. */
+bool Planner::IsSettled(const Expression& Formula, const Choice* C, std::int32_t From, bool bPrice) const
+{
+	const std::vector<Symbol>& Inputs = Formula.Inputs();
+	if (std::none_of(Inputs.begin(), Inputs.end(), [](Symbol S) { return S.Kind == Reading::Round; }))
+	{
+		return true;
+	}
+	Bounds All;
+	All.Facts = Widest;
+	All.CanReach = WidestReach;
+	All.From = &First;
+	Of(All.Facts, RoundFact()) = {double(From), double(std::max(From, Settings.LastRound))};
+	const Range After = Formula.Study([&](Symbol S) { return RangeFor(All, C, S); }, {Reading::Round, -1});
+	const double Most = double(R.Source().Settings.MostPoints);
+	if (After.Moves == Slope::None || (bPrice ? After.Low >= 0 && After.High <= Most : !After.CanBeTrue()))
+	{
+		return true;
+	}
+	if (Inputs.size() > 1)
+	{
+		return false;
+	}
+	const auto Answer = [&](std::int32_t Round)
+	{
+		const double Value = Formula.Evaluate([Round](Symbol) { return double(Round); });
+		return bPrice ? Value >= 0 && Value <= Most : Value != 0 && !std::isnan(Value);
+	};
+	std::int32_t Round = From;
+	while (Round < Settings.LastRound && Answer(Round) == Answer(From))
+	{
+		++Round;
+	}
+	return Answer(Round) == Answer(From);
+}
+
+bool Planner::ChangesLater(const Expression& Goal, bool bForRoute, Slice& S) const
+{
+	std::vector<Push> Needs;
+	if (!LongMatch)
+	{
+		return false;
+	}
+	S = LongMatch->Collect(Goal, bForRoute, Needs);
+	return !LongMatch->IsSettled(Goal, nullptr, Settings.LastRound, false) ||
+		std::any_of(S.Members.begin(), S.Members.end(), [this](std::int32_t C) { return !Of(LongMatch->Known, C).bSettled; });
+}
+
+Planner::Slice Planner::Collect(const Expression& Goal, bool bForRoute, std::vector<Push>& Needs) const
 {
 	Slice S;
 	S.bForRoute = bForRoute;
 	S.Wanted.assign(std::size_t(RoundFact()) + 1, Slope::None);
 	S.bIn.assign(Choices.size(), 0);
-	std::vector<Push> Needs;
 	AddNeeds(Goal, nullptr, true, false, Needs);
 	std::vector<std::uint8_t> bCounted(Choices.size(), 0);
 	const auto Want = [&](const std::vector<Push>& All)
@@ -585,6 +665,18 @@ Planner::Slice Planner::Cut(const Expression& Goal, bool bForRoute) const
 	for (bool bChanged = true; bChanged;)
 	{
 		bChanged = false;
+		// Where new items replace old ones, something is only lost once the other places are taken.
+		for (std::int32_t I = 0; I < NumItems; ++I)
+		{
+			const std::int32_t Slot = Of(R.Items, I).Slot;
+			const bool bLose = Slot >= 0 && Of(R.Source().Slots, Slot).bReplace && Overlaps(Of(S.Wanted, CountFact(I)) | Of(S.Wanted, LevelFact(I)), Slope::Falling);
+			for (const std::int32_t Mate : bLose ? Of(R.Slots, Slot).Items : std::vector<std::int32_t>())
+			{
+				Slope& Way = Of(S.Wanted, CountFact(Mate));
+				bChanged |= Mate != I && !Overlaps(Way, Slope::Rising);
+				Way = Mate != I ? Way | Slope::Rising : Way;
+			}
+		}
 		for (std::size_t C = 0; C < Choices.size(); ++C)
 		{
 			const About& A = Known[C];
@@ -610,6 +702,26 @@ Planner::Slice Planner::Cut(const Expression& Goal, bool bForRoute) const
 	}
 	const Slope Round = Of(S.Wanted, RoundFact());
 	S.bRounds = bForRoute ? Overlaps(Round, Slope::Rising) : Round != Slope::None;
+	const auto bCountsBuyer = [](const Expression& Formula)
+	{
+		const std::vector<Symbol>& Inputs = Formula.Inputs();
+		return std::any_of(Inputs.begin(), Inputs.end(), [](Symbol Each) { return Each.Kind == Reading::Bought || Each.Kind == Reading::Count; });
+	};
+	S.bPersonal = bCountsBuyer(Goal) || std::any_of(S.Wanted.begin(), S.Wanted.begin() + 2 * NumItems, [](Slope Way) { return Way != Slope::None; }) ||
+		std::any_of(S.Members.begin(), S.Members.end(), [&](std::int32_t C)
+		{
+			const Choice& Mine = Of(Choices, C);
+			const Rules::Offer& Offer = Of(R.Offers, Mine.Offer);
+			return Of(R.Source().Offers, Mine.Offer).LimitPerPlayer > 0 || bCountsBuyer(Offer.Condition) || (Of(Known, C).bPriceCanPrevent && bCountsBuyer(Offer.Price)) ||
+				(Mine.Item >= 0 && bCountsBuyer(Of(Of(R.Boxes, Offer.Box).Conditions, Mine.Entry)));
+		});
+	return S;
+}
+
+Planner::Slice Planner::Cut(const Expression& Goal, bool bForRoute) const
+{
+	std::vector<Push> Needs;
+	Slice S = Collect(Goal, bForRoute, Needs);
 	S.Turns.assign(std::size_t(Settings.LastRound) + 1, 0);
 	const auto FindTurns = [&](const Expression& Formula)
 	{
@@ -675,12 +787,24 @@ Planner::Slice Planner::Cut(const Expression& Goal, bool bForRoute) const
 			S.Tracked.push_back(F);
 		}
 	}
-	// A slot that can lose places gives up its newest item.
+	// A slot that can lose places gives up its newest item. So does one that something else than the item in hand is bought for.
+	const auto bPicksNewest = [&](std::int32_t C, const Rules::Slot& Slot)
+	{
+		const Rules::Offer& Offer = Of(R.Offers, Of(Choices, C).Offer);
+		bool bTouches = false;
+		for (const Rules::Effect& E : Offer.Effects)
+		{
+			const bool bItem = E.Kind == EffectKind::GiveItem || E.Kind == EffectKind::GiveItemToTeam || E.Kind == EffectKind::TakeItem;
+			bTouches |= bItem && std::find(Slot.Items.begin(), Slot.Items.end(), E.Target) != Slot.Items.end();
+		}
+		return bTouches && (Offer.Effects.size() > 1 || AsksForHeld(Offer.Price) || AsksForHeld(Offer.Condition));
+	};
 	for (const Rules::Slot& Slot : R.Slots)
 	{
 		const bool bShrinks = Slot.PlacesStat >= 0 && std::any_of(Of(R.Modifiers, Slot.PlacesStat).begin(), Of(R.Modifiers, Slot.PlacesStat).end(),
 			[&](const Rules::Modifier& M) { return Of(bCanChange, CountFact(M.Item)) || Of(bCanChange, LevelFact(M.Item)); });
-		for (const std::int32_t I : bShrinks ? Slot.Items : std::vector<std::int32_t>())
+		const bool bOrdered = bShrinks || std::any_of(S.Members.begin(), S.Members.end(), [&](std::int32_t C) { return bPicksNewest(C, Slot); });
+		for (const std::int32_t I : bOrdered ? Slot.Items : std::vector<std::int32_t>())
 		{
 			if (Of(bCanChange, CountFact(I)) && bCounts(I))
 			{
@@ -883,9 +1007,9 @@ void Planner::Widen(Bounds& B, const Choice& C) const
 	}
 	const OfferDef& Def = Of(R.Source().Offers, Offer);
 	double Most = ManyTimes;
-	for (const std::int32_t Limit : {Def.LimitPerPlayer, Def.LimitPerTeam, Def.bRestockEachRound ? 0 : Def.Stock})
+	for (const double Limit : {double(Def.LimitPerPlayer) * First.Players, double(Def.LimitPerTeam), Def.bRestockEachRound ? 0.0 : double(Def.Stock)})
 	{
-		Most = Limit > 0 ? std::min(Most, double(Limit)) : Most;
+		Most = Limit > 0 ? std::min(Most, Limit) : Most;
 	}
 	B.Include(BoughtFact(Offer), Most);
 	for (const Rules::Effect& E : O.Effects)
@@ -1246,10 +1370,6 @@ template <class TVisit> void Planner::VisitChoice(const World& W, std::int32_t I
 	{
 		return;
 	}
-	const auto AsksForHeld = [](const Expression& E)
-	{
-		return std::any_of(E.Inputs().begin(), E.Inputs().end(), [](Symbol S) { return S.Kind == Reading::HeldLevel; });
-	};
 	const bool bAsks = AsksForHeld(O.Price) || AsksForHeld(O.Condition);
 	if (C.Held >= 0 && (Of(W.Buyers[0].Items, C.Held).Count <= 0 || (C.Level > 0 && Of(W.Buyers[0].Items, C.Held).Level != C.Level)))
 	{
@@ -1535,6 +1655,20 @@ Route Planner::FindRoute(const Expression& Goal)
 			Search(Goal, S, Musts, Eagerness, Result);
 		}
 	}
+	Result.Why = Result.Possible == Verdict::Unknown ? Doubt::CutShort : Doubt::None;
+	if (Result.Possible == Verdict::No)
+	{
+		Slice Long;
+		if (ChangesLater(Goal, true, Long) && LongMatch->LeastCost(First, Long, Goal) < Never)
+		{
+			Result.Why = Doubt::LaterRounds;
+		}
+		else if (First.Players > 1 && S.bPersonal && LeastCost(First, S, Goal) < Never)
+		{
+			Result.Why = Doubt::SeveralPlayers;
+		}
+		Result.Possible = Result.Why == Doubt::None ? Verdict::No : Verdict::Unknown;
+	}
 	if (Result.Possible != Verdict::Yes)
 	{
 		return Result;
@@ -1560,6 +1694,7 @@ Route Planner::FindRoute(const Expression& Goal)
 	if (!IsMet(Goal, End))
 	{
 		Result.Possible = Verdict::Unknown;
+		Result.Why = Doubt::CutShort;
 		Result.bCheapest = false;
 	}
 	return Result;
@@ -1655,22 +1790,31 @@ Trap Planner::FindTrap(const Expression& Goal)
 	};
 	const std::vector<std::uint8_t> bCan = LeadingTo(Met), bMay = LeadingTo(Open);
 	Result.States = Worlds.All.size();
-	std::int32_t Stuck = 0;
-	while (std::size_t(Stuck) < bCan.size() && (Of(bCan, Stuck) || Of(bMay, Stuck)))
+	Slice Long;
+	const bool bLater = ChangesLater(Goal, false, Long), bTeam = First.Players > 1 && S.bPersonal;
+	bool bMayBeStuck = false;
+	for (std::int32_t N = 0, Tried = 0; std::size_t(N) < bCan.size() && bCan[0] && Tried < 200; ++N)
 	{
-		++Stuck;
+		if (Of(bCan, N) || Of(bMay, N))
+		{
+			continue;
+		}
+		++Tried;
+		Result.Steps = Worlds.StepsTo(N);
+		const World Real = Repeat(Result.Steps);
+		if (!bLater || LongMatch->LeastCost(Real, Long, Goal) == Never) // otherwise a later round may bring a way out
+		{
+			Result.Exists = Verdict::Yes;
+			Result.Why = bTeam ? Doubt::SeveralPlayers : Doubt::None;
+			return Result;
+		}
+		bMayBeStuck = true;
 	}
-	if (bCan[0] && std::size_t(Stuck) < bCan.size())
-	{
-		Result.Exists = Verdict::Yes;
-		Result.Steps = Worlds.StepsTo(Stuck);
-		Repeat(Result.Steps);
-	}
-	else
-	{
-		// When the goal is out of reach from the start, no purchase is to blame.
-		Result.Exists = Open.empty() || !(bCan[0] || bMay[0]) ? Verdict::No : Verdict::Unknown;
-	}
+	Result.Steps.clear();
+	// When the goal is out of reach from the start, no purchase is to blame.
+	const bool bCutShort = !Open.empty() && (bCan[0] || bMay[0]);
+	Result.Why = bLater || bMayBeStuck ? Doubt::LaterRounds : bCutShort ? Doubt::CutShort : bTeam ? Doubt::SeveralPlayers : Doubt::None;
+	Result.Exists = Result.Why == Doubt::None ? Verdict::No : Verdict::Unknown;
 	return Result;
 }
 
@@ -1689,12 +1833,12 @@ std::vector<MapFinding> CheckMap(const Rules& R, const PlannerSettings& Settings
 		}
 		if (const Route Found = P.FindRoute(Goal); Found.Possible != Verdict::Yes)
 		{
-			Findings.push_back({Text, true, Found.Possible == Verdict::No, {}});
+			Findings.push_back({Text, true, Found.Why, {}});
 			return;
 		}
-		if (const Trap Found = bTraps ? P.FindTrap(Goal) : Trap{Verdict::No, {}, 0}; Found.Exists != Verdict::No)
+		if (const Trap Found = bTraps ? P.FindTrap(Goal) : Trap{Verdict::No, Doubt::None, {}, 0}; Found.Exists != Verdict::No)
 		{
-			Findings.push_back({Text, false, Found.Exists == Verdict::Yes, Found.Steps});
+			Findings.push_back({Text, false, Found.Why, Found.Steps});
 		}
 	};
 	for (const ZoneDef& Z : R.Source().Zones)
@@ -1710,6 +1854,47 @@ std::vector<MapFinding> CheckMap(const Rules& R, const PlannerSettings& Settings
 		Ask(Goal, true);
 	}
 	return Findings;
+}
+
+std::string ToText(const Rules& R, const PlannerSettings& Settings, const std::vector<MapFinding>& Findings)
+{
+	const std::string Last = std::to_string(Settings.LastRound);
+	std::string Text = "Checked for one player who buys everything alone" + (Settings.Players > 1 ? ", in a team of " + std::to_string(Settings.Players) : std::string()) +
+		", in rounds " + std::to_string(Settings.FirstRound) + " to " + Last + ".\n";
+	for (const MapFinding& F : Findings)
+	{
+		const bool bAlone = F.Why == Doubt::SeveralPlayers;
+		Text += F.Goal + ": ";
+		if (F.Why == Doubt::None || (bAlone && !F.Steps.empty()))
+		{
+			Text += (F.bNever ? "can never happen" : "is lost for ever by: " + ToText(R, F.Steps)) + (bAlone ? ". Several players may still have a way" : "");
+		}
+		else
+		{
+			Text += std::string("not known, because ") + (F.Why == Doubt::CutShort ? "there are too many possibilities" :
+				bAlone ? "a team can do more than one player alone, who can " + std::string(F.bNever ? "never do it" : "always do it") :
+				"something it depends on changes after round " + Last + ". Until then it " + (F.bNever ? "cannot happen" : "can"));
+		}
+		Text += "\n";
+	}
+	const bool bZones = !R.Source().Zones.empty();
+	Text += Findings.empty() ? "Nothing is wrong: " : "Nothing else is wrong: ";
+	Text += bZones ? "every zone can be reached whatever is bought first, and every offer can be bought.\n" :
+		"every offer can be bought. There are no zones, so nothing is known about the way there.\n";
+	std::string Names;
+	std::size_t Number = 0;
+	for (std::size_t N = 0; N < R.Offers.size() && bZones; ++N)
+	{
+		if (R.Offers[N].Zones.empty() && ++Number <= 20)
+		{
+			Names += (Names.empty() ? "" : ", ") + R.Source().Offers[N].Id;
+		}
+	}
+	if (Number > 0)
+	{
+		Text += "These name no zone, so they count as within reach from the start: " + Names + (Number > 20 ? " and " + std::to_string(Number - 20) + " more" : "") + "\n";
+	}
+	return Text;
 }
 
 std::string ToText(const Rules& R, const std::vector<PlanStep>& Steps)

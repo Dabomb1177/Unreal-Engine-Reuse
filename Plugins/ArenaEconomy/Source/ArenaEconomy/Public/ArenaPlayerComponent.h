@@ -140,4 +140,5 @@ private:
 
 	int32 Number = INDEX_NONE; // of this player in the economy, on the server
 	bool bReplaced = false;    // by a newer connection of the same player
+	bool bGuest = false;       // nobody knows who this is, so nobody can come back as them
 };

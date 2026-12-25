@@ -2,6 +2,7 @@
 
 #include "Core/Random.h"
 #include "Core/Rules.h"
+#include "Core/SavedMatch.h"
 #include "Core/Targets.h"
 
 #include <array>
@@ -90,8 +91,11 @@ public:
 
 	/** Returns the player's number, or -1 when there is no room. The same key gets the same number and state back. */
 	std::int32_t AddPlayer(std::string_view Key, double Now);
-	/** Returns what the player paid towards shared purchases. The rest waits for the same key. */
-	void RemovePlayer(std::int32_t Who, double Now);
+	/**
+	 * Returns what the player paid towards shared purchases. The rest waits for the same key, unless
+	 * bForGood: then the key is worth nothing any more, and nobody can ever get what this player had.
+	 */
+	void RemovePlayer(std::int32_t Who, double Now, bool bForGood = false);
 	bool IsActive(std::int32_t Who) const { return Who >= 0 && std::size_t(Who) < Players.size() && Live.Buyers[std::size_t(Who)].bActive; }
 
 	/** Ends what is due. Every other call that takes the time does this too. */
@@ -125,6 +129,8 @@ public:
 	Points TakePoints(std::int32_t Who, Points Amount, std::string_view Source, double Now);
 	/** Gives back the price of a purchase, once, to everyone who paid. The effects stay. */
 	Points Refund(std::uint64_t Purchase, double Now);
+	/** Gives back what was paid towards a shared offer so far, such as when nothing sells it any more. */
+	void ReturnShared(std::int32_t OfferIndex, double Now);
 	Refusal GiveItem(std::int32_t Who, std::int32_t ItemIndex, std::int32_t Count, double Now);
 	Refusal TakeItem(std::int32_t Who, std::int32_t ItemIndex, std::int32_t Count, double Now);
 	bool SetHeld(std::int32_t Who, std::int32_t ItemIndex);
@@ -141,7 +147,11 @@ public:
 	void ForgetTarget(std::uint64_t Target) { Targets.Forget(Target); }
 
 	std::vector<std::uint8_t> Save() const;
-	/** On failure nothing changes. Players who are connected keep their numbers. Notes list what no longer exists. */
+	/**
+	 * On failure nothing changes. Players who are connected keep their numbers. What belongs to a name
+	 * that is not defined is kept, saved again and applied when Extend or Configure defines it. Notes
+	 * list those names.
+	 */
 	bool Restore(const std::vector<std::uint8_t>& Bytes, double Now, std::vector<std::string>& Notes);
 
 	const Rules& GetRules() const { return R; }
@@ -165,7 +175,7 @@ private:
 
 	struct Player
 	{
-		std::string Key;
+		std::string Key; // empty when this player was forgotten
 		double LeftAt = 0;
 		std::uint32_t LastRequest = 0;
 		double Tokens = 0;
@@ -175,9 +185,8 @@ private:
 		std::vector<double> EarnReadyAt;
 		std::vector<std::int32_t> Dry; // rolls since a rare item, for each box
 		std::array<Answered, RememberedRequests> Answers;
+		SavedMatch::Player Waiting; // see Economy::Waiting
 	};
-
-	struct Saved;
 
 	template <class TAction> Outcome Once(std::int32_t Who, std::uint32_t Request, std::uint64_t Content, TAction&& Action);
 	template <class TChange> Refusal Change(TChange&& Body);
@@ -187,6 +196,7 @@ private:
 	std::int32_t Roll(std::int32_t Who, std::int32_t BoxIndex);
 	double MoveChance(std::int32_t BoxIndex) const;
 	void ReturnPart(std::int32_t OfferIndex, std::int32_t Who);
+	void ReturnParts(std::int32_t OfferIndex);
 	void ReturnUnsellable();
 	void Commit();
 	void Tell(const Event& What);
@@ -194,8 +204,8 @@ private:
 	Points Pay(std::int32_t Who, std::int32_t Rule, TargetBook::Target* Target);
 	void Reset(std::int32_t Who);
 	std::int32_t NewSlot();
-	Saved Collect() const;
-	void Install(const Saved& From, bool bSameMatch, std::vector<std::string>& Notes);
+	SavedMatch Collect() const;
+	void Install(const SavedMatch& From, bool bSameMatch, std::vector<std::string>& Notes);
 	void PrepareTables();
 
 	Definition Original; // as it was passed in, without what effects declared
@@ -214,6 +224,7 @@ private:
 	std::vector<double> TeamReadyAt;
 	std::vector<std::int32_t> OfferSource;
 	std::vector<std::int32_t> EarnSource;
+	SavedMatch Waiting; // what was saved about names that nothing defines yet, with the times at which something ends
 	Events Pending;
 	double Clock = 0;
 	std::uint64_t Changes = 0;

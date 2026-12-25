@@ -97,6 +97,8 @@ public:
 	{
 		std::int32_t Slot = -1;
 		std::int32_t Most = 1; // for one player, with the team limit applied
+		bool bGivesPlaces = false;   // changes how many items a slot can hold
+		bool bCanTakePlaces = false; // and possibly to fewer
 	};
 	struct Slot { std::int32_t PlacesStat = -1; std::vector<std::int32_t> Items; };
 	struct Door { std::int32_t From = -1; std::int32_t To = -1; };
@@ -143,7 +145,7 @@ public:
 	Refusal Give(World& W, std::int32_t Who, std::int32_t ItemIndex, std::int32_t Count, Events& Happened) const;
 	Refusal Take(World& W, std::int32_t Who, std::int32_t ItemIndex, std::int32_t Count, Events& Happened) const;
 	/** Losing an item that granted a place also loses the newest item that needed the place. */
-	void Refit(World& W, std::int32_t Who, Events& Happened) const;
+	void Refit(Buyer& B, std::int32_t Who, Events& Happened) const;
 	bool OpenDoor(World& W, std::int32_t DoorIndex, Events& Happened) const;
 	bool SetVariable(World& W, std::int32_t VariableIndex, double Value, double Until, Events& Happened) const;
 	void StartRound(World& W, std::int32_t Round) const;
@@ -167,7 +169,9 @@ private:
 
 	static Table TableOf(Reading Kind);
 	std::int32_t FindIn(Table In, std::string_view Name) const;
-	void RemoveItem(World& W, std::int32_t Who, std::int32_t ItemIndex, Events& Happened) const;
+	void RemoveItem(Buyer& B, std::int32_t Who, std::int32_t ItemIndex, Events& Happened) const;
+	/** Gives the item without asking, and takes away what has no place any more. */
+	void Put(Buyer& B, std::int32_t Who, std::int32_t ItemIndex, std::int32_t Count, std::uint32_t Order, Events& Happened) const;
 	std::int32_t Newest(const Buyer& B, std::int32_t SlotIndex) const;
 	double NewValue(const World& W, const Effect& E) const;
 

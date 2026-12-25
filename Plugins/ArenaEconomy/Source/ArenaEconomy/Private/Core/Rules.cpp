@@ -244,13 +244,24 @@ Refusal Rules::CanHold(const World& W, std::int32_t Who, std::int32_t ItemIndex,
 			return Refusal::TeamLimit;
 		}
 	}
+	bool bReplaces = false;
 	if (H.Count == 0 && I.Slot >= 0)
 	{
 		const std::int32_t Most = Places(B, I.Slot);
-		if (Most <= 0 || (!AtIndex(Def.Slots, I.Slot).bReplace && UsedPlaces(B, AtIndex(Slots, I.Slot)) >= Most))
+		bReplaces = UsedPlaces(B, AtIndex(Slots, I.Slot)) >= Most;
+		if (Most <= 0 || (bReplaces && !AtIndex(Def.Slots, I.Slot).bReplace))
 		{
 			return Refusal::SlotsFull;
 		}
+	}
+	// What it replaces may be what gave it a place, so only trying it tells whether it would stay.
+	if (I.bCanTakePlaces || (bReplaces && std::any_of(B.Items.begin(), B.Items.end(), [&](const Holding& Other)
+		{ return Other.Count > 0 && Items[std::size_t(&Other - B.Items.data())].bGivesPlaces; })))
+	{
+		Buyer After = B;
+		Events Ignored;
+		Put(After, Who, ItemIndex, Count, W.LastOrder + 1, Ignored);
+		return AtIndex(After.Items, ItemIndex).Count > 0 ? Refusal::None : Refusal::SlotsFull;
 	}
 	return Refusal::None;
 }
@@ -276,29 +287,35 @@ Refusal Rules::Give(World& W, std::int32_t Who, std::int32_t ItemIndex, std::int
 		Happened.push_back({EventKind::ItemRefilled, Who, ItemIndex, H.Count});
 		return Refusal::None;
 	}
+	Put(B, Who, ItemIndex, Count, H.Count == 0 ? ++W.LastOrder : H.Order, Happened);
+	return Refusal::None;
+}
+
+void Rules::Put(Buyer& B, std::int32_t Who, std::int32_t ItemIndex, std::int32_t Count, std::uint32_t Order, Events& Happened) const
+{
+	Holding& H = AtIndex(B.Items, ItemIndex);
+	const std::int32_t InSlot = AtIndex(Items, ItemIndex).Slot;
 	if (H.Count == 0)
 	{
-		if (I.Slot >= 0 && UsedPlaces(B, AtIndex(Slots, I.Slot)) >= Places(B, I.Slot))
+		if (InSlot >= 0 && UsedPlaces(B, AtIndex(Slots, InSlot)) >= Places(B, InSlot))
 		{
-			const bool bHeldIsHere = B.Held >= 0 && AtIndex(Items, B.Held).Slot == I.Slot && AtIndex(B.Items, B.Held).Count > 0;
-			RemoveItem(W, Who, bHeldIsHere ? B.Held : Newest(B, I.Slot), Happened);
+			const bool bHeldIsHere = B.Held >= 0 && AtIndex(Items, B.Held).Slot == InSlot && AtIndex(B.Items, B.Held).Count > 0;
+			RemoveItem(B, Who, bHeldIsHere ? B.Held : Newest(B, InSlot), Happened);
 		}
-		H.Order = ++W.LastOrder;
+		H.Order = Order;
 		H.Level = 1;
 	}
 	H.Count += Count;
-	if (I.Slot >= 0 && AtIndex(Def.Slots, I.Slot).bReplace)
+	if (InSlot >= 0 && AtIndex(Def.Slots, InSlot).bReplace)
 	{
 		B.Held = ItemIndex;
 	}
 	Happened.push_back({EventKind::ItemGiven, Who, ItemIndex, H.Count});
-	Refit(W, Who, Happened);
-	return Refusal::None;
+	Refit(B, Who, Happened);
 }
 
-void Rules::RemoveItem(World& W, std::int32_t Who, std::int32_t ItemIndex, Events& Happened) const
+void Rules::RemoveItem(Buyer& B, std::int32_t Who, std::int32_t ItemIndex, Events& Happened) const
 {
-	Buyer& B = AtIndex(W.Buyers, Who);
 	Holding& H = AtIndex(B.Items, ItemIndex);
 	H = {0, 0, H.Reserved, 0};
 	Happened.push_back({EventKind::ItemRemoved, Who, ItemIndex, 0});
@@ -308,9 +325,8 @@ void Rules::RemoveItem(World& W, std::int32_t Who, std::int32_t ItemIndex, Event
 	}
 }
 
-void Rules::Refit(World& W, std::int32_t Who, Events& Happened) const
+void Rules::Refit(Buyer& B, std::int32_t Who, Events& Happened) const
 {
-	const Buyer& B = AtIndex(W.Buyers, Who);
 	for (bool bRemoved = true; bRemoved;)
 	{
 		bRemoved = false;
@@ -318,7 +334,7 @@ void Rules::Refit(World& W, std::int32_t Who, Events& Happened) const
 		{
 			if (UsedPlaces(B, AtIndex(Slots, S)) > Places(B, S))
 			{
-				RemoveItem(W, Who, Newest(B, S), Happened);
+				RemoveItem(B, Who, Newest(B, S), Happened);
 				bRemoved = true;
 			}
 		}
@@ -334,14 +350,14 @@ Refusal Rules::Take(World& W, std::int32_t Who, std::int32_t ItemIndex, std::int
 	}
 	if (H.Count == Count)
 	{
-		RemoveItem(W, Who, ItemIndex, Happened);
+		RemoveItem(AtIndex(W.Buyers, Who), Who, ItemIndex, Happened);
 	}
 	else
 	{
 		H.Count -= Count;
 		Happened.push_back({EventKind::ItemRemoved, Who, ItemIndex, H.Count});
 	}
-	Refit(W, Who, Happened);
+	Refit(AtIndex(W.Buyers, Who), Who, Happened);
 	return Refusal::None;
 }
 
@@ -489,7 +505,7 @@ Refusal Rules::Apply(World& W, std::span<const std::int32_t> Who, std::int32_t O
 			const std::int32_t Held = AtIndex(W.Buyers, Who.front()).Held;
 			const std::int32_t NewLevel = ++AtIndex(AtIndex(W.Buyers, Who.front()).Items, Held).Level;
 			Happened.push_back({EventKind::ItemUpgraded, Who.front(), Held, NewLevel});
-			Refit(W, Who.front(), Happened);
+			Refit(AtIndex(W.Buyers, Who.front()), Who.front(), Happened);
 			break;
 		}
 		case EffectKind::OpenDoor: OpenDoor(W, E.Target, Happened); break;

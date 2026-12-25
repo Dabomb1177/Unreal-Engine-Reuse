@@ -5,10 +5,13 @@
 #include "ArenaEconomySubsystem.h"
 #include "ArenaPlayerComponent.h"
 #include "ArenaPurchasableComponent.h"
+#include "Engine/GameInstance.h"
+#include "Engine/LocalPlayer.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/GameStateBase.h"
 #include "GameFramework/Pawn.h"
+#include "GameFramework/PlayerController.h"
 #include "GameFramework/PlayerState.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/FileHelper.h"
@@ -178,17 +181,40 @@ void UArenaEconomyComponent::TickComponent(float DeltaTime, ELevelTick TickType,
 	}
 	if (!GetOwner()->HasAuthority())
 	{
-		SetComponentTickEnabled(false); // from now on, replication tells
-		TellClient();
+		if (!bTelling)
+		{
+			TellClient(); // from now on, replication tells
+		}
+		SetComponentTickEnabled(IsOwnPlayerMissing(DeltaTime));
 		return;
 	}
 	UseNewOffers();
+	ReturnUnsoldParts();
 	FindPlayers();
 	Economy.Advance(Now());
 	if (Economy.Revision() != Published || Now() >= QuotesUntil)
 	{
 		Publish();
 	}
+}
+
+/** Whether a client still has to wait for the component with its own points. */
+bool UArenaEconomyComponent::IsOwnPlayerMissing(float DeltaTime)
+{
+	const APlayerController* Controller = GetWorld()->GetFirstPlayerController();
+	const APlayerState* Player = Controller ? Controller->PlayerState.Get() : nullptr;
+	if (Player && (Player->IsOnlyASpectator() || UArenaPlayerComponent::Get(Player)))
+	{
+		return false;
+	}
+	Waited += DeltaTime;
+	if (Waited < 10)
+	{
+		return true;
+	}
+	UE_LOG(LogArenaEconomy, Error, TEXT("The server has not given this player an ArenaPlayerComponent, so they can buy nothing. The log of the server may say why. ")
+		TEXT("If it does not, create the component in the constructor of the player state, see README.md."));
+	return false;
 }
 
 bool UArenaEconomyComponent::CanDecide(const TCHAR* Action)
@@ -227,7 +253,10 @@ void UArenaEconomyComponent::AddOffer(const FArenaOffer& Offer, const AActor* Fr
 		FNewOffer& New = NewOffers.AddDefaulted_GetRef();
 		New.Offer = ToCore(Offer);
 		New.From = From->GetName();
-		New.bAnywhere = Offer.bAnywhere;
+		if (Offer.bAnywhere)
+		{
+			SoldAnywhere.Add(Offer.Id);
+		}
 	}
 }
 
@@ -256,12 +285,12 @@ void UArenaEconomyComponent::UseNewOffers()
 		}
 		OffersOfActors.Add(Id, New.Offer);
 		Adding.Add(New);
-		if (New.bAnywhere)
-		{
-			SoldAnywhere.Add(Id);
-		}
 	}
 	NewOffers.Reset();
+	if (Adding.IsEmpty())
+	{
+		return;
+	}
 
 	Eco::Definition All;
 	for (const FNewOffer& New : Adding)
@@ -269,38 +298,56 @@ void UArenaEconomyComponent::UseNewOffers()
 		All.Offers.push_back(New.Offer);
 	}
 	std::vector<std::string> Problems;
-	if (Adding.Num() > 0 && !Economy.Extend(All, Problems))
+	const bool bAllGood = Economy.Extend(All, Problems);
+
+	// Otherwise add those that work, in any order: one can mention what another gives, also what comes with a level that is loaded later.
+	const auto AddAlone = [this, &Problems](const FNewOffer& New)
 	{
-		// Something is wrong with at least one. Add those that work, in any order: one can mention what another gives.
-		for (bool bAdded = true; bAdded;)
+		Eco::Definition One;
+		One.Offers.push_back(New.Offer);
+		Problems.clear();
+		return Economy.Extend(One, Problems);
+	};
+	TArray<FNewOffer> NewlyBad = bAllGood ? TArray<FNewOffer>() : Adding;
+	for (bool bAdded = true; bAdded;)
+	{
+		bAdded = NewlyBad.RemoveAll(AddAlone) > 0;
+		bAdded |= BadOffers.RemoveAll(AddAlone) > 0;
+	}
+	for (const FNewOffer& Bad : NewlyBad)
+	{
+		AddAlone(Bad);
+		for (const std::string& Problem : Problems)
 		{
-			bAdded = false;
-			for (int32 Index = Adding.Num() - 1; Index >= 0; --Index)
-			{
-				Eco::Definition One;
-				One.Offers.push_back(Adding[Index].Offer);
-				Problems.clear();
-				if (Economy.Extend(One, Problems))
-				{
-					Adding.RemoveAt(Index);
-					bAdded = true;
-				}
-			}
-		}
-		for (const FNewOffer& Bad : Adding)
-		{
-			Eco::Definition One;
-			One.Offers.push_back(Bad.Offer);
-			Problems.clear();
-			Economy.Extend(One, Problems);
-			for (const std::string& Problem : Problems)
-			{
-				UE_LOG(LogArenaEconomy, Error, TEXT("%s sells nothing: %s"), *Bad.From, *FromCore(Problem));
-			}
-			OffersOfActors.Remove(NameFromCore(Bad.Offer.Id));
+			UE_LOG(LogArenaEconomy, Error, TEXT("%s sells nothing: %s"), *Bad.From, *FromCore(Problem));
 		}
 	}
+	BadOffers.Append(NewlyBad);
 	RefreshNames();
+}
+
+void UArenaEconomyComponent::SellerLeft(FName Offer)
+{
+	if (bStarted && GetOwner()->HasAuthority())
+	{
+		LostSellers.Add(Offer); // for the next tick: another actor can take its place, and there is none when the world ends
+	}
+}
+
+/** What was paid together for something that nobody can complete any more goes back. */
+void UArenaEconomyComponent::ReturnUnsoldParts()
+{
+	const TSet<FName> Lost = MoveTemp(LostSellers);
+	LostSellers.Reset();
+	for (const FName& Offer : Lost)
+	{
+		const bool bSold = SoldAnywhere.Contains(Offer) || UArenaEconomySubsystem::Get(this)->Purchasables.ContainsByPredicate(
+			[Offer](const TWeakObjectPtr<UArenaPurchasableComponent>& Each) { return Each.IsValid() && Each->GetOffer().Id == Offer; });
+		if (!bSold)
+		{
+			Economy.ReturnShared(OfferNames.Find(Offer), Now());
+		}
+	}
 }
 
 void UArenaEconomyComponent::RefreshNames()
@@ -321,6 +368,11 @@ void UArenaEconomyComponent::RefreshNames()
 	Copy(StatNames, Source.Stats);
 	Copy(OfferNames, Source.Offers);
 	Copy(BoxNames, Source.Boxes);
+	if (OfferNames.Num() > MostQuotes && !bToldTooMany)
+	{
+		bToldTooMany = true;
+		UE_LOG(LogArenaEconomy, Error, TEXT("There are more than %d offers. Players see no price for the others."), MostQuotes);
+	}
 }
 
 // ---------------------------------------------------------------- players
@@ -356,16 +408,17 @@ UArenaPlayerComponent* UArenaEconomyComponent::AddPlayer(APlayerState* Player)
 	}
 
 	std::string Key = ToCore(GetPlayerKey(Player));
-	if (UArenaPlayerComponent* Before = FindByKey(Key))
+	Component->bGuest = Key.empty();
+	if (Component->bGuest)
+	{
+		Key = "guest-" + ToCore(FGuid::NewGuid().ToString()); // that nobody ever has again
+	}
+	UArenaPlayerComponent* Before = FindByKey(Key);
+	if (Before)
 	{
 		// They are back before their old connection has timed out. Two connections must never share one wallet.
 		RemovePlayer(*Before);
 		Before->bReplaced = true;
-	}
-	const bool bAnonymous = Key.empty();
-	for (int32 Index = 1; bAnonymous && (Key.empty() || FindByKey(Key)); ++Index)
-	{
-		Key = ToCore(FString::Printf(TEXT("player-%d"), Index));
 	}
 	const int32 Number = Economy.AddPlayer(Key, Now());
 	if (Number < 0)
@@ -380,6 +433,10 @@ UArenaPlayerComponent* UArenaEconomyComponent::AddPlayer(APlayerState* Player)
 		Players.SetNum(Number + 1);
 	}
 	Players[Number] = Component;
+	if (Before)
+	{
+		Show(*Before, 0, {}, {}, {});
+	}
 	Publish();
 	return Component;
 }
@@ -388,7 +445,7 @@ void UArenaEconomyComponent::RemovePlayer(UArenaPlayerComponent& Player)
 {
 	if (bStarted && Player.Number != INDEX_NONE)
 	{
-		Economy.RemovePlayer(Player.Number, Now());
+		Economy.RemovePlayer(Player.Number, Now(), Player.bGuest);
 		Players[Player.Number].Reset();
 	}
 	Player.Number = INDEX_NONE;
@@ -396,7 +453,15 @@ void UArenaEconomyComponent::RemovePlayer(UArenaPlayerComponent& Player)
 
 FString UArenaEconomyComponent::GetPlayerKey_Implementation(APlayerState* Player)
 {
-	return Player && Player->GetUniqueId().IsValid() ? Player->GetUniqueId().ToString() : FString();
+	if (!Player || Player->GetUniqueId().IsValid())
+	{
+		return Player ? Player->GetUniqueId().ToString() : FString();
+	}
+	const APlayerController* Controller = Player->GetPlayerController();
+	ULocalPlayer* Local = Controller ? Controller->GetLocalPlayer() : nullptr;
+	const UGameInstance* Game = GetWorld()->GetGameInstance();
+	const int32 Index = Local && Game ? Game->GetLocalPlayers().Find(Local) : INDEX_NONE;
+	return Index != INDEX_NONE ? FString::Printf(TEXT("local-%d"), Index) : FString();
 }
 
 UArenaPlayerComponent* UArenaEconomyComponent::FindByKey(const std::string& Key) const
@@ -424,16 +489,14 @@ bool UArenaEconomyComponent::MayBuy_Implementation(APlayerState* Player, FName O
 	return true;
 }
 
-bool UArenaEconomyComponent::FindSeller(const AActor* Pawn, EArenaAsk Ask, int32 Index, AActor*& Seller) const
+/** What is an offer, or a box for a pick up. */
+bool UArenaEconomyComponent::FindSeller(const AActor* Pawn, EArenaAsk Ask, FName What, AActor*& Seller) const
 {
-	const auto IsWanted = [&](FName Offer)
-	{
-		const int32 Number = OfferNames.Find(Offer);
-		return Number != INDEX_NONE && (Ask == EArenaAsk::PickUp ? Economy.GetRules().Offers[std::size_t(Number)].Box == Index : Number == Index);
-	};
+	const bool bBox = Ask == EArenaAsk::PickUp;
 	for (const FName& Offer : SoldAnywhere)
 	{
-		if (IsWanted(Offer))
+		const int32 Index = bBox ? OfferNames.Find(Offer) : INDEX_NONE;
+		if (Index != INDEX_NONE ? NameAt(BoxNames, Economy.GetRules().Offers[std::size_t(Index)].Box) == What : !bBox && Offer == What)
 		{
 			return true;
 		}
@@ -442,7 +505,7 @@ bool UArenaEconomyComponent::FindSeller(const AActor* Pawn, EArenaAsk Ask, int32
 	for (const TWeakObjectPtr<UArenaPurchasableComponent>& Each : Subsystem->Purchasables)
 	{
 		const UArenaPurchasableComponent* Purchasable = Each.Get();
-		if (Purchasable && IsWanted(Purchasable->GetOffer().Id) && Purchasable->IsSelling() && Purchasable->IsInReach(Pawn, ExtraReach))
+		if (Purchasable && (bBox ? Purchasable->GetTarget(EArenaEffect::RollBox) : Purchasable->GetOffer().Id) == What && Purchasable->IsSelling() && Purchasable->IsInReach(Pawn, ExtraReach))
 		{
 			Seller = Purchasable->GetOwner();
 			return true;
@@ -482,7 +545,7 @@ FArenaResult UArenaEconomyComponent::Answer(UArenaPlayerComponent& Player, EAren
 	}
 	else if (Ask != EArenaAsk::Withdraw && !bRepeated)
 	{
-		Why = !State || !FindSeller(State->GetPawn(), Ask, Index, Seller) ? Eco::Refusal::TooFar :
+		Why = !State || !FindSeller(State->GetPawn(), Ask, What, Seller) ? Eco::Refusal::TooFar :
 			!MayBuy(State, What, Seller) ? Eco::Refusal::GameRefused : Eco::Refusal::None;
 	}
 	const Eco::Outcome Outcome = Why != Eco::Refusal::None ? Economy.Refuse(Who, Number, Why) :
@@ -846,7 +909,7 @@ void UArenaEconomyComponent::PublishArena()
 		{
 			FArenaOfferState& State = NewStates.AddDefaulted_GetRef();
 			State.Offer = OfferNames[Index];
-			State.Stock = Offer.Stock > 0 ? World.Stock[std::size_t(Index)] : -1;
+			State.Stock = Offer.Stock > 0 ? FMath::Max(int32(World.Stock[std::size_t(Index)]), 0) : -1;
 			State.Paid = int32(Economy.GetShared(Index).Paid());
 		}
 	}
@@ -890,8 +953,9 @@ void UArenaEconomyComponent::PublishPlayer(int32 Number)
 		State.Value = Economy.GetRules().Stat(Buyer, Index);
 	}
 	const double Time = Now();
-	NewQuotes.Reserve(OfferNames.Num());
-	for (int32 Index = 0; Index < OfferNames.Num(); ++Index)
+	const int32 NumQuotes = FMath::Min(OfferNames.Num(), MostQuotes);
+	NewQuotes.Reserve(NumQuotes);
+	for (int32 Index = 0; Index < NumQuotes; ++Index)
 	{
 		const Eco::Quote From = Economy.GetQuote(Number, Index, Time);
 		FArenaQuote& Quote = NewQuotes.AddDefaulted_GetRef();
@@ -902,36 +966,39 @@ void UArenaEconomyComponent::PublishPlayer(int32 Number)
 		Quote.ReadyAt = From.ReadyAt;
 		QuotesUntil = From.ReadyAt > Time ? FMath::Min(QuotesUntil, From.ReadyAt) : QuotesUntil;
 	}
-
-	// Everything is in place before anyone is told about any of it.
-	const int32 PointsBefore = Player->Points;
-	const TArray<FArenaItemState> ItemsBefore = Player->Items;
-	const bool bStats = !(Player->Stats == NewStats), bQuotes = !(Player->Quotes == NewQuotes);
-	Player->Points = int32(Economy.GetLedger().Balance(Number));
-	Player->Items = NewItems;
-	Player->Stats = NewStats;
-	Player->Quotes = NewQuotes;
 	Player->LastRequest = int32(Economy.LastRequest(Number));
-	const bool bPoints = Player->Points != PointsBefore, bItems = !(NewItems == ItemsBefore);
+	Show(*Player, int32(Economy.GetLedger().Balance(Number)), NewItems, NewStats, NewQuotes);
+}
+
+void UArenaEconomyComponent::Show(UArenaPlayerComponent& Player, int32 Points, const TArray<FArenaItemState>& Items, const TArray<FArenaStatState>& Stats, const TArray<FArenaQuote>& Quotes)
+{
+	// Everything is in place before anyone is told about any of it.
+	const int32 PointsBefore = Player.Points;
+	const TArray<FArenaItemState> ItemsBefore = Player.Items;
+	const bool bPoints = Points != PointsBefore, bItems = !(Items == ItemsBefore), bStats = !(Player.Stats == Stats), bQuotes = !(Player.Quotes == Quotes);
+	Player.Points = Points;
+	Player.Items = Items;
+	Player.Stats = Stats;
+	Player.Quotes = Quotes;
 	if (bPoints || bItems || bStats || bQuotes)
 	{
-		Player->GetOwner()->ForceNetUpdate(); // a player state is only sent once a second otherwise
+		Player.GetOwner()->ForceNetUpdate(); // a player state is only sent once a second otherwise
 	}
 	if (bPoints)
 	{
-		Player->OnRep_Points(PointsBefore);
+		Player.OnRep_Points(PointsBefore);
 	}
 	if (bItems)
 	{
-		Player->OnRep_Items(ItemsBefore);
+		Player.OnRep_Items(ItemsBefore);
 	}
 	else if (bStats)
 	{
-		Player->OnRep_Stats();
+		Player.OnRep_Stats();
 	}
 	if (bQuotes)
 	{
-		Player->OnRep_Quotes();
+		Player.OnRep_Quotes();
 	}
 }
 

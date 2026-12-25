@@ -5,6 +5,11 @@
 
 namespace reuse::arenaeconomy
 {
+namespace
+{
+constexpr std::size_t LongestName = 200; // actors in level instances have long names
+}
+
 /** Turns a Definition into Rules and collects everything that is wrong with it. */
 class Rules::Compiler
 {
@@ -74,7 +79,7 @@ private:
 
 	bool IsName(const std::string& Name) const
 	{
-		return !Name.empty() && Name.size() <= 64 && std::none_of(Name.begin(), Name.end(), [](char C)
+		return !Name.empty() && Name.size() <= LongestName && std::none_of(Name.begin(), Name.end(), [](char C)
 		{
 			return static_cast<unsigned char>(C) < ' ' || C == '\'';
 		});
@@ -93,7 +98,7 @@ private:
 		{
 			if (!IsName(Things[N].Id))
 			{
-				Fail(Kind, Things[N].Id, "a name needs 1 to 64 characters and no quotes");
+				Fail(Kind, Things[N].Id, "a name needs 1 to 200 characters and no quotes");
 			}
 			else if (!Known.emplace(Things[N].Id, std::int32_t(N)).second)
 			{
@@ -112,7 +117,7 @@ private:
 		}
 		if (!IsName(Name))
 		{
-			Fail(Kind, Name, "a name needs 1 to 64 characters and no quotes");
+			Fail(Kind, Name, "a name needs 1 to 200 characters and no quotes");
 			return -1;
 		}
 		T Added{};
@@ -279,9 +284,9 @@ private:
 						break;
 					}
 					Offer.Box = Effect.Target;
-					for (const std::int32_t Place : O.Zones.empty() ? R.Boxes[std::size_t(Offer.Box)].PlaceZones : std::vector<std::int32_t>())
+					if (O.Zones.empty())
 					{
-						AddZone(Offer, Place);
+						AddZone(Offer, R.Boxes[std::size_t(Offer.Box)].PlaceZones.front()); // it cannot move before it was used there
 					}
 					break;
 				default: Fail("offer", O.Id, "an effect is of no known kind"); break;
@@ -355,6 +360,10 @@ private:
 			Whole("slot", S.Id, "Places", S.Places, 0, 1000);
 			R.Slots.push_back(std::move(Slot));
 		}
+		const auto IsForPlaces = [this](const ModifierDef& M)
+		{
+			return std::any_of(D.Slots.begin(), D.Slots.end(), [&M](const SlotDef& S) { return S.PlacesStat == M.Stat; });
+		};
 		R.Items.clear();
 		R.Modifiers.assign(D.Stats.size(), {});
 		for (std::size_t N = 0; N < D.Items.size(); ++N)
@@ -382,6 +391,11 @@ private:
 			}
 			for (ModifierDef& M : I.Modifiers)
 			{
+				if (IsForPlaces(M))
+				{
+					Item.bGivesPlaces = true;
+					Item.bCanTakePlaces |= M.Value < 0 || M.How == Stacking::Multiply || M.How == Stacking::Set;
+				}
 				Number("item", I.Id, "Value of a modifier", M.Value, -1e6, 1e6);
 				Number("item", I.Id, "PerLevel of a modifier", M.PerLevel, -1e6, 1e6);
 				const std::int32_t Stat = R.FindIn(Table::Stats, M.Stat);

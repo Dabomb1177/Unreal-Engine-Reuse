@@ -1,1 +1,3 @@
+Engine/LocalPlayer.h ULocalPlayer
 GameFramework/WorldSettings.h AWorldSettings
+Misc/PackageName.h FPackageName

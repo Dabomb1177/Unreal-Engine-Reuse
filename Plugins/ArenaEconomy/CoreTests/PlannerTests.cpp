@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <optional>
 #include <queue>
 #include <unordered_map>
 
@@ -12,26 +13,29 @@ using namespace arena;
 
 namespace
 {
-/** Tries everything a single player can do, with nothing but the rules of the game. Slow and simple. */
+/** Tries everything the players can do, with nothing but the rules of the game. Slow and simple. */
 struct BruteForce
 {
 	struct Edge { int To; PlanStep Step; };
 
-	BruteForce(const Rules& InRules, std::int32_t LastRound, std::size_t MostStates) : R(InRules)
+	BruteForce(const Rules& InRules, std::int32_t LastRound, std::size_t MostStates, std::int32_t Players = 1) : R(InRules)
 	{
 		World W = R.Start();
-		W.Players = 1;
-		W.Buyers.push_back(R.NewBuyer());
-		W.Buyers[0].bActive = true;
+		W.Players = Players;
+		W.Buyers.assign(std::size_t(Players), R.NewBuyer());
+		for (Buyer& B : W.Buyers)
+		{
+			B.bActive = true;
+		}
 		Add(W);
 		for (std::size_t N = 0; N < Worlds.size() && !bTooLarge; ++N)
 		{
 			const World Here = Worlds[N];
 			std::vector<Edge> Out;
 			const auto Go = [&](const World& Next, const PlanStep& Step) { Out.push_back({Add(Next), Step}); };
-			for (std::int32_t O = 0; O < std::int32_t(R.Offers.size()); ++O)
+			for (std::int32_t O = 0; O < std::int32_t(R.Offers.size()) * Players; ++O)
 			{
-				Buy(Here, O, Go);
+				Buy(Here, O / Players, O % Players, Go);
 			}
 			World Later = Here;
 			R.StartRound(Later, std::min(Here.Round + 1, LastRound));
@@ -50,18 +54,18 @@ struct BruteForce
 		}
 	}
 
-	template <class TGo> void Buy(const World& Here, std::int32_t O, TGo&& Go)
+	template <class TGo> void Buy(const World& Here, std::int32_t O, std::int32_t Me, TGo&& Go)
 	{
 		const std::vector<std::int32_t>& Zones = R.Offers[std::size_t(O)].Zones;
 		if (!Zones.empty() && std::none_of(Zones.begin(), Zones.end(), [&](std::int32_t Z) { return Here.Reached[std::size_t(Z)] != 0; }))
 		{
 			return;
 		}
-		const std::int32_t Me = 0, NumItems = std::int32_t(R.Items.size());
+		const std::int32_t NumItems = std::int32_t(R.Items.size());
 		const auto Hold = [&](World& W, std::int32_t I)
 		{
-			W.Buyers[0].Held = I;
-			return I < 0 || W.Buyers[0].Items[std::size_t(I)].Count > 0;
+			W.Buyers[std::size_t(Me)].Held = I;
+			return I < 0 || W.Buyers[std::size_t(Me)].Items[std::size_t(I)].Count > 0;
 		};
 		for (std::int32_t Held = -1; Held < NumItems; ++Held)
 		{
@@ -109,13 +113,6 @@ struct BruteForce
 
 	int Add(World W)
 	{
-		// The order of purchases matters, but only the order. What is held can be changed at any time.
-		std::vector<std::uint32_t> Orders;
-		for (const Holding& H : W.Buyers[0].Items)
-		{
-			Orders.push_back(H.Count > 0 ? H.Order : 0);
-		}
-		std::sort(Orders.begin(), Orders.end());
 		std::string Key;
 		const auto Put = [&Key](double Value) { Key.append(reinterpret_cast<const char*>(&Value), sizeof(Value)); };
 		Put(W.Round);
@@ -128,18 +125,33 @@ struct BruteForce
 		{
 			Put(bOpen);
 		}
-		for (const Holding& H : W.Buyers[0].Items)
+		for (const Buyer& B : W.Buyers)
 		{
-			Put(H.Count);
-			Put(H.Level);
-			Put(H.Count > 0 ? double(std::lower_bound(Orders.begin(), Orders.end(), H.Order) - Orders.begin()) : -1);
+			// The order of purchases matters, but only the order. What is held can be changed at any time.
+			std::vector<std::uint32_t> Orders;
+			for (const Holding& H : B.Items)
+			{
+				Orders.push_back(H.Count > 0 ? H.Order : 0);
+			}
+			std::sort(Orders.begin(), Orders.end());
+			for (const Holding& H : B.Items)
+			{
+				Put(H.Count);
+				Put(H.Level);
+				Put(H.Count > 0 ? double(std::lower_bound(Orders.begin(), Orders.end(), H.Order) - Orders.begin()) : -1);
+			}
 		}
 		for (std::size_t O = 0; O < R.Offers.size(); ++O)
 		{
 			// The random economies only ask whether an unlimited offer was bought, not how often.
 			const OfferDef& Def = R.Source().Offers[O];
 			const bool bCounts = Def.LimitPerPlayer > 0 || Def.LimitPerTeam > 0 || Def.Stock > 0;
-			W.Buyers[0].Bought[O] = W.TeamBought[O] = bCounts ? W.TeamBought[O] : std::min(W.TeamBought[O], 1);
+			for (Buyer& B : W.Buyers)
+			{
+				B.Bought[O] = bCounts ? B.Bought[O] : std::min(B.Bought[O], 1);
+				Put(B.Bought[O]);
+			}
+			W.TeamBought[O] = bCounts ? W.TeamBought[O] : std::min(W.TeamBought[O], 1);
 			Put(W.TeamBought[O]);
 			Put(Def.Stock > 0 ? W.Stock[O] : 0);
 		}
@@ -151,10 +163,17 @@ struct BruteForce
 		return Found->second;
 	}
 
+	/** For any of the players. */
 	bool IsMet(const Expression& Goal, int N) const
 	{
-		const double Value = R.Evaluate(Goal, Worlds[std::size_t(N)], 0);
-		return Value != 0 && !std::isnan(Value);
+		const World& W = Worlds[std::size_t(N)];
+		bool bMet = false;
+		for (std::int32_t Who = 0; Who < std::int32_t(W.Buyers.size()); ++Who)
+		{
+			const double Value = R.Evaluate(Goal, W, Who);
+			bMet |= Value != 0 && !std::isnan(Value);
+		}
+		return bMet;
 	}
 
 	/** The lowest cost, or -1. */
@@ -292,7 +311,7 @@ Definition Small(Random& Dice)
 		I.bRefill = Dice.Below(3) == 0;
 	}
 	D.Items[Dice.Below(4)].StartCount = Dice.Below(3) == 0;
-	D.Items[4].Slot = "";
+	D.Items[4].Slot = Dice.Below(3) ? "" : "hands"; // what gives a place can also need one
 	D.Items[4].Modifiers = {{"room", Stacking::Add, Dice.Below(4) == 0 ? -1.0 : 1.0, 0, ""}};
 	const std::uint64_t Offers = 4 + Dice.Below(4);
 	for (std::uint64_t N = 0; N < Offers; ++N)
@@ -361,7 +380,7 @@ TEST(ThePlannerAgreesWithTryingEverything)
 	static const char* const Goals[] = {"reachable(z2)", "reachable(z1) && owned(key)", "owned(gun) && owned(gem)", "owned(gun) && !owned(key)", "level(gun) >= 2", "reachable(z1)", "owned(key)", "owned(bow)", "open(d1)", "team_bought(o1) > 0", "v >= 1", "u",
 		"v >= 2", "u && owned(bow)", "team_bought(o3) > 0", "bought(o2) && bought(o1)", "open(d1) && !open(d0)", "owned(charm) && owned(gun) && owned(bow)", "round >= 3 && v == 0"};
 	Random Dice{99};
-	int Asked = 0, TooLarge = 0, Impossible = 0, Trapped = 0, UnknownRoutes = 0, UnknownTraps = 0, NotCheapest = 0;
+	int Asked = 0, TooLarge = 0, Impossible = 0, Trapped = 0, UnknownRoutes = 0, UnknownTraps = 0, NotCheapest = 0, ProvenEarly = 0, ProvenTeams = 0, AskedTeams = 0;
 	std::size_t Worlds = 0;
 	for (int N = 0; N < 25 * Heavy; ++N)
 	{
@@ -377,10 +396,22 @@ TEST(ThePlannerAgreesWithTryingEverything)
 		}
 		Worlds += Truth.Worlds.size();
 		PlannerSettings Settings;
-		Settings.LastRound = 3;
+		Settings.LastRound = Settings.LongestMatch = 3; // like the brute force, which takes every later round for the third
 		Planner Fast(R, Settings);
 		Settings.bUseShortcuts = false;
 		Planner Plain(R, Settings);
+		// Two that see less than what is asked, and must know it: not the last round, and not the other player.
+		Settings.bUseShortcuts = true;
+		Settings.LastRound = 2;
+		Planner Early(R, Settings);
+		Settings.LastRound = 3;
+		Settings.Players = 2;
+		Planner Team(R, Settings);
+		std::optional<BruteForce> Both;
+		if (N % 3 == 0)
+		{
+			Both.emplace(R, 3, 1500, 2);
+		}
 		for (int G = 0; G < 8; ++G)
 		{
 			const std::string Text = Any(Dice, Goals);
@@ -424,6 +455,30 @@ TEST(ThePlannerAgreesWithTryingEverything)
 					bWrong |= std::none_of(Ends.begin(), Ends.end(), [&](int End) { return Traps[std::size_t(End)] != 0; });
 				}
 			}
+			const auto IsHonest = [&](Planner& P, const BruteForce& Real, int& Proven)
+			{
+				const std::vector<std::uint8_t> Lost = Real.Traps(Goal);
+				const bool bCan = Real.Cheapest(Goal) >= 0, bLost = std::find(Lost.begin(), Lost.end(), 1) != Lost.end();
+				const Route Way = P.FindRoute(Goal);
+				const Trap Loss = P.FindTrap(Goal);
+				const bool bSure = Loss.Exists != Verdict::Unknown && Loss.Why == Doubt::None;
+				Proven += bSure;
+				return (Way.Possible == Verdict::Unknown || (Way.Possible == Verdict::Yes) == bCan) && (!bSure || (Loss.Exists == Verdict::Yes) == bLost || Way.Possible != Verdict::Yes);
+			};
+			if (!IsHonest(Early, Truth, ProvenEarly))
+			{
+				Print(D);
+				coretest::Fail(__FILE__, __LINE__, "economy " + std::to_string(N) + ", goal " + Text + ": round 3 changes it");
+			}
+			if (Both && !Both->bTooLarge)
+			{
+				++AskedTeams;
+				if (!IsHonest(Team, *Both, ProvenTeams))
+				{
+					Print(D);
+					coretest::Fail(__FILE__, __LINE__, "economy " + std::to_string(N) + ", goal " + Text + ": the second player changes it");
+				}
+			}
 			if (bWrong)
 			{
 				Print(D);
@@ -435,6 +490,8 @@ TEST(ThePlannerAgreesWithTryingEverything)
 	}
 	std::printf("%d questions about %zu worlds (%d economies were too large to try everything): %d impossible, %d with a trap; undecided: %d routes, %d of %d traps; %d routes not proven cheapest\n", Asked, Worlds,
 		TooLarge, Impossible, Trapped, UnknownRoutes, UnknownTraps, 2 * Asked, NotCheapest);
+	std::printf("a planner that stops at round 2 proves %d of %d, one for two players %d of %d\n", ProvenEarly, Asked, ProvenTeams, AskedTeams);
+	EXPECT(ProvenEarly > Asked / 3 && ProvenTeams > AskedTeams / 20 && AskedTeams > 0);
 	EXPECT(Impossible > Asked / 20 && Trapped > Asked / 20);
 	EXPECT(UnknownRoutes < Asked / 20 && UnknownTraps < 2 * Asked / 10);
 }
@@ -457,7 +514,8 @@ struct Checked
 		{
 			if (F.Goal == Goal)
 			{
-				return !F.bProven ? "not proven" : F.bNever ? "never" : ToText(R, F.Steps);
+				static const char* const Doubts[] = {"", "not proven", "not proven for later rounds", "not proven for several players"};
+				return F.Why != Doubt::None && F.Steps.empty() ? Doubts[int(F.Why)] : F.bNever ? "never" : ToText(R, F.Steps);
 			}
 		}
 		return "";
@@ -521,6 +579,186 @@ TEST(PlantedSoftLocksAreFound)
 	PlannerSettings Short;
 	Short.MostStates = 3;
 	EXPECT_EQ(Checked(Perks, {}, Short).On("reachable('roof')"), "not proven");
+}
+
+/** What was not looked at must never be reported as fine, nor as impossible. */
+TEST(NothingIsCalledProvenBeyondWhatWasLookedAt)
+{
+	const auto Lab = [](const std::string& Condition, const std::string& Price, std::int32_t LastRound = 30, std::int32_t Players = 1)
+	{
+		Definition D;
+		D.Zones = {{"start", true}, {"lab", false}, {"shed", false}};
+		Door(D, "lab_door", "start", "lab", Price);
+		D.Offers[0].Condition = Condition;
+		Item(D, "key");
+		Offer(D, "key", "10", {Give("key")});
+		Offer(D, "lever", "10", {Add("pulled", 1)}).LimitPerPlayer = 1;
+		Offer(D, "lamp", "10", {Set("lamp", 1)}).Condition = "round >= 60";
+		Offer(D, "waste", "10", {Add("water", -1)}).LimitPerPlayer = 1;
+		D.Variables = {Variable("pulled"), Variable("lamp"), Variable("water", 3)};
+		PlannerSettings Settings;
+		Settings.LastRound = LastRound;
+		Settings.Players = Players;
+		return Checked(D, {}, Settings).On("reachable('lab')");
+	};
+	const std::string Later = "not proven for later rounds", Team = "not proven for several players";
+	EXPECT_EQ(Lab("", "100"), "");
+	EXPECT_EQ(Lab("round >= 60", "100"), Later); // not "never"
+	EXPECT_EQ(Lab("round >= 60", "100", 70), "");
+	EXPECT_EQ(Lab("lamp", "100"), Later); // the same behind something else
+	EXPECT_EQ(Lab("round >= 2000", "100"), "never"); // no match lasts that long
+	EXPECT_EQ(Lab("round < 60", "100"), Later); // not fine
+	EXPECT_EQ(Lab("round < 60", "100", 70), "round 60");
+	EXPECT_EQ(Lab("round % 7 == 0", "100"), Later); // not lost in round 29
+	EXPECT_EQ(Lab("round % 7 == 0 && owned(key)", "100"), Later);
+	EXPECT_EQ(Lab("round >= 5", "100"), "");
+	EXPECT_EQ(Lab("round >= 5 && owned(key)", "100"), "");
+	EXPECT_EQ(Lab("", "1000 * round"), "");
+	EXPECT_EQ(Lab("", "100 * pow(1.2, round)"), Later); // more than anyone can have from round 89
+	EXPECT_EQ(Lab("", "100 * pow(1.2, min(round, 40))"), "");
+	EXPECT_EQ(Lab("", "max(100, 1000 - 50 * round)"), "");
+
+	EXPECT_EQ(Lab("pulled >= 2", "100"), "never");
+	EXPECT_EQ(Lab("pulled >= 2", "100", 30, 4), Team);
+	EXPECT_EQ(Lab("team_owned(key) >= 2", "100", 30, 4), Team);
+	EXPECT_EQ(Lab("team_owned(key) >= 5", "100", 30, 4), "never");
+	EXPECT_EQ(Lab("team_bought(lever) >= 5", "100", 30, 4), "never");
+	EXPECT_EQ(Lab("water >= 1", "100"), "");
+	EXPECT_EQ(Lab("water >= 1", "100", 30, 4), Team); // each of them can waste some
+	EXPECT_EQ(Lab("lamp == 0", "100", 70, 4), "round 60, lamp (10)");
+	const auto Bought = [](const std::string& Condition, const std::string& LeverCondition, std::int32_t Players)
+	{
+		Definition D;
+		Door(D, "left", "start", "left", "100");
+		Door(D, "right", "start", "right", "100");
+		Door(D, "lab_door", "start", "lab", "100");
+		D.Offers.back().Condition = Condition;
+		Offer(D, "lever", "10", {Add("pulled", 1)}).Condition = LeverCondition;
+		PlannerSettings Settings;
+		Settings.Players = Players;
+		return Checked(D, {}, Settings).On("reachable('lab')");
+	};
+	EXPECT_EQ(Bought("bought('left') && bought('right')", "", 1), "");
+	EXPECT_EQ(Bought("bought('left') && bought('right')", "", 2), Team); // each buys one of them
+	EXPECT_EQ(Bought("team_bought('left') && team_bought('right')", "", 2), "");
+	EXPECT_EQ(Bought("pulled >= 2", "count < 1", 1), "never");
+	EXPECT_EQ(Bought("pulled >= 2", "count < 1", 2), Team); // each pulls it once
+	EXPECT_EQ(Bought("pulled >= 2", "team_count < 1", 2), "never");
+
+	// What is lost for certain is still found when something else depends on later rounds.
+	Definition D;
+	D.Zones = {{"start", true}, {"shed", false}, {"lab", false}};
+	Offer(D, "buy_key", "500", {Give("key")}).LimitPerTeam = 1;
+	D.Doors = {{"shed_door", "start", "shed", false, false}, {"lab_door", "start", "lab", false, false}};
+	Offer(D, "shed_door", "0", {Take("key"), Open("shed_door")});
+	Offer(D, "lab_door", "0", {Take("key"), Open("lab_door")}).Condition = "round % 7 > 0";
+	EXPECT_EQ(Checked(D).On("reachable('lab')"), "buy_key (500), shed_door (0)");
+}
+
+TEST(TheMapReportSaysWhatItChecked)
+{
+	const auto Report = [](const Definition& D, std::int32_t Players = 1)
+	{
+		Rules R;
+		std::vector<std::string> Problems;
+		EXPECT(R.Compile(D, Problems));
+		PlannerSettings Settings;
+		Settings.LastRound = 30;
+		Settings.Players = Players;
+		return ToText(R, Settings, CheckMap(R, Settings, {}, Problems));
+	};
+	const auto Has = [](const std::string& Text, std::string_view Part)
+	{
+		if (Text.find(Part) == std::string::npos)
+		{
+			coretest::Fail(__FILE__, __LINE__, "expected '" + std::string(Part) + "' in: " + Text);
+		}
+	};
+	Definition D = Classic();
+	Has(Report(D), "whatever is bought first");
+	Has(Report(D, 4), "one player");
+	EXPECT_EQ(Report(D).find("box,"), std::string::npos);
+	Offer(D, "candle", "10", {Give("candle")});
+	Has(Report(D), "candle"); // nobody said where it is sold
+	std::find_if(D.Offers.begin(), D.Offers.end(), [](const OfferDef& O) { return O.Id == "door_lab"; })->Condition = "round >= 40";
+	Has(Report(D), "reachable('lab'): not known, because something it depends on changes after round 30");
+	Definition Shop;
+	Offer(Shop, "candle", "10", {Give("candle")});
+	Has(Report(Shop), "no zones");
+	EXPECT_EQ(Report(Shop).find("whatever is bought first"), std::string::npos);
+}
+
+/** The second item of an offer can replace the first, unless the buyer has it already. */
+TEST(OffersThatGiveSeveralThingsArePlannedExactly)
+{
+	Definition D;
+	Slot(D, "hands", 2, true);
+	Item(D, "bow", "hands").StartCount = 1;
+	Item(D, "key", "hands");
+	Item(D, "gem", "hands", 2).bRefill = true;
+	Offer(D, "both", "500", {Give("key"), Give("gem")});
+	Rules R;
+	std::vector<std::string> Problems;
+	REQUIRE(R.Compile(D, Problems));
+	Expression Goal;
+	std::string Problem;
+	REQUIRE(R.CompileFormula("owned(key)", Goal, Problem));
+	const Route Found = Planner(R, {}).FindRoute(Goal);
+	EXPECT(Found.Possible == Verdict::Yes);
+	EXPECT_EQ(ToText(R, Found.Steps), "both holding bow (500), both holding bow (500)");
+}
+
+/** The only way to get rid of an item can be to fill the places with other things. */
+TEST(ItemsAreLostByFillingTheirSlot)
+{
+	Definition D;
+	D.Zones = {{"start", true}, {"end", false}};
+	Slot(D, "hands", 2, true);
+	Item(D, "curse", "hands").StartCount = 1;
+	Item(D, "gun", "hands");
+	Item(D, "bow", "hands");
+	Offer(D, "gun", "200", {Give("gun")});
+	Offer(D, "bow", "300", {Give("bow")});
+	Door(D, "gate", "start", "end", "100");
+	D.Offers.back().Condition = "!owned(curse)";
+	EXPECT_EQ(Checked(D).On("reachable('end')"), "");
+	D.Offers.erase(D.Offers.begin() + 1);
+	EXPECT_EQ(Checked(D).On("reachable('end')"), "never");
+}
+
+/** With nothing of that slot in hand, a new item replaces the newest one. */
+TEST(TheOrderOfPurchasesCountsWhenTheNewestIsReplaced)
+{
+	Definition D;
+	Slot(D, "hands", 2, true);
+	Item(D, "gem", "hands").StartCount = 1;
+	Item(D, "bow", "hands");
+	Item(D, "gun", "hands");
+	Offer(D, "bow", "0", {Give("bow")});
+	Offer(D, "gun", "held_level * 100", {Give("gun")});
+	const Checked Map(D, {"owned(gem) && owned(gun)"});
+	// Holding nothing is free, but it can only lose the bow. The gem is lost by holding it.
+	EXPECT_EQ(Map.On("owned(gem) && owned(gun)"), "bow holding gem (0), gun holding gem (100)");
+}
+
+/** The box starts at its first place and cannot move before it was used there. */
+TEST(ABoxOnlyCountsWhereItStarts)
+{
+	Definition D;
+	D.Zones = {{"start", true}, {"island", false}};
+	Item(D, "gun");
+	BoxDef Box;
+	Box.Id = "box";
+	Box.Entries = {{"gun", 1, "", false}};
+	Box.Places = {{"far", "island"}, {"near", "start"}};
+	Box.MoveChance = 0.5;
+	D.Boxes = {Box};
+	Offer(D, "box", "100", {RollBox("box")});
+	EXPECT_EQ(Checked(D).On("team_bought('box') > 0"), "never");
+	std::swap(D.Boxes[0].Places[0], D.Boxes[0].Places[1]);
+	EXPECT_EQ(Checked(D).On("team_bought('box') > 0"), "");
+	D.Boxes[0].Places = {{"anywhere", ""}, {"far", "island"}};
+	EXPECT_EQ(Checked(D).On("team_bought('box') > 0"), "");
 }
 
 TEST(TheCheapestRouteIsFound)

@@ -1,4 +1,5 @@
 #include "ArenaEconomyComponent.h"
+#include "ArenaEconomyConvert.h"
 #include "ArenaEconomyData.h"
 #include "ArenaEconomyTestListener.h"
 #include "ArenaPlayerComponent.h"
@@ -266,12 +267,72 @@ bool FArenaEconomyReconnectTest::RunTest(const FString& Parameters)
 	const FArenaTestGame::FJoined Third = Game.Join(FVector::ZeroVector); // the second connection has not timed out yet
 	Game.Wait(1.);
 	TestEqual(TEXT("the newest connection has the points"), Third.Wallet->GetPoints(), 400);
+	TestTrue(TEXT("the old one shows nothing any more"), Second.Wallet->GetPoints() == 0 && Second.Wallet->GetItems().IsEmpty());
 	Second.Wallet->Buy(TEXT("wall_pistol"));
 	TestEqual(TEXT("the old one cannot use them"), int32(Game.LastAnswer()), int32(EArenaRefusal::UnknownPlayer));
 
 	Game.Arena->NextKey.Reset();
 	const FArenaTestGame::FJoined Nobody = Game.Join(FVector::ZeroVector), Else = Game.Join(FVector::ZeroVector);
 	TestTrue(TEXT("players without a key have their own points"), Nobody.Wallet->GetPoints() == 500 && Else.Wallet->GetPoints() == 500);
+	Nobody.Wallet->Buy(TEXT("wall_pistol"));
+	Game.Arena->GivePoints(Nobody.Pawn, 9000, TEXT("test"));
+	Nobody.State->Destroy();
+	const FArenaTestGame::FJoined Stranger = Game.Join(FVector::ZeroVector);
+	TestTrue(TEXT("a stranger does not get what a player without a key had"), Stranger.Wallet->GetPoints() == 500 && Stranger.Wallet->GetItems().IsEmpty());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FArenaEconomySharedTest, "Reuse.ArenaEconomy.PartsComeBackWhenNothingSellsTheOffer",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FArenaEconomySharedTest::RunTest(const FString& Parameters)
+{
+	FArenaTestGame Game;
+	Game.Arena->RegisterComponent();
+	FArenaOffer Offer = MakeOffer(TEXT("gate"), TEXT("1000"), EArenaEffect::OpenDoor);
+	Offer.bShared = true;
+	UArenaPurchasableComponent* Front = Game.AddSeller(FVector(100., 0., 0.), Offer);
+	UArenaPurchasableComponent* Back = Game.AddSeller(FVector(-100., 0., 0.), Offer);
+	const FArenaTestGame::FJoined Player = Game.Join(FVector::ZeroVector);
+
+	Front->Interact(Player.Pawn, 300);
+	TestEqual(TEXT("a part is paid"), Player.Wallet->GetPoints(), 200);
+	Front->GetOwner()->Destroy();
+	Game.Wait(0.1);
+	TestEqual(TEXT("the other side still sells it"), Player.Wallet->GetPoints(), 200);
+	Back->GetOwner()->Destroy();
+	Game.Wait(0.1);
+	TestEqual(TEXT("nobody can complete it, so the part is back"), Player.Wallet->GetPoints(), 500);
+	Player.Wallet->Buy(TEXT("gate"));
+	TestEqual(TEXT("and it cannot be bought"), int32(Game.LastAnswer()), int32(EArenaRefusal::TooFar));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FArenaEconomyLevelsTest, "Reuse.ArenaEconomy.LevelsAreLoadedInAnyOrder",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FArenaEconomyLevelsTest::RunTest(const FString& Parameters)
+{
+	TestEqual(TEXT("in the main level"), ArenaEconomy::NameOfActor(TEXT("/Game/Maps/UEDPIE_0_Arena.Arena:PersistentLevel.Door_1"), true), FName(TEXT("Door_1")));
+	TestEqual(TEXT("in another level"), ArenaEconomy::NameOfActor(TEXT("/Game/Maps/UEDPIE_0_Cellar.Cellar:PersistentLevel.Door_1"), false), FName(TEXT("Cellar.Door_1")));
+	TestEqual(TEXT("without the editor"), ArenaEconomy::NameOfActor(TEXT("/Game/Maps/Cellar.Cellar:PersistentLevel.Door_1"), false), FName(TEXT("Cellar.Door_1")));
+	TestEqual(TEXT("in World Partition"), ArenaEconomy::NameOfActor(TEXT("/Game/Maps/Arena/_Generated_/2B7D.Arena:PersistentLevel.Door_1"), false), FName(TEXT("Door_1")));
+
+	AddExpectedError(TEXT("sells nothing"), EAutomationExpectedErrorFlags::Contains, 0);
+	FArenaTestGame Game;
+	Game.Arena->RegisterComponent();
+	const FArenaTestGame::FJoined Player = Game.Join(FVector::ZeroVector);
+	FArenaOffer Vault = MakeOffer(TEXT("vault"), TEXT("100"), EArenaEffect::OpenDoor);
+	Vault.Condition = TEXT("open(cellar)");
+	Game.AddSeller(FVector(100., 0., 0.), Vault);
+	Player.Wallet->Buy(TEXT("vault"));
+	TestEqual(TEXT("nothing is known about the cellar"), int32(Game.LastAnswer()), int32(EArenaRefusal::UnknownOffer));
+	Game.AddSeller(FVector(-100., 0., 0.), MakeOffer(TEXT("cellar"), TEXT("100"), EArenaEffect::OpenDoor));
+	Player.Wallet->Buy(TEXT("vault"));
+	TestEqual(TEXT("now it is"), int32(Game.LastAnswer()), int32(EArenaRefusal::ConditionNotMet));
+	Player.Wallet->Buy(TEXT("cellar"));
+	Player.Wallet->Buy(TEXT("vault"));
+	TestTrue(TEXT("both are open"), Game.Arena->IsDoorOpen(TEXT("cellar")) && Game.Arena->IsDoorOpen(TEXT("vault")));
 	return true;
 }
 
@@ -317,7 +378,8 @@ bool FArenaEconomyClientTest::RunTest(const FString& Parameters)
 	FArenaTestGame Game;
 	Game.Arena->RegisterComponent();
 	const FArenaTestGame::FJoined Player = Game.Join(FVector::ZeroVector);
-	TestTrue(TEXT("both components replicate"), Game.Arena->GetIsReplicated() && Player.Wallet->GetIsReplicated());
+	const UArenaPurchasableComponent* Door = Game.AddSeller(FVector(100., 0., 0.), MakeOffer(FName(), TEXT("750"), EArenaEffect::OpenDoor));
+	TestTrue(TEXT("all components replicate"), Game.Arena->GetIsReplicated() && Player.Wallet->GetIsReplicated() && Door->GetIsReplicated());
 
 	Game.GameState->SetRole(ROLE_SimulatedProxy);
 	TestEqual(TEXT("a client gives no points"), Game.Arena->GivePoints(Player.Pawn, 100, TEXT("test")), 0);

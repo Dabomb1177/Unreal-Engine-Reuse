@@ -4,36 +4,74 @@
 #include "ArenaEconomyConvert.h"
 #include "ArenaEconomySubsystem.h"
 #include "ArenaPlayerComponent.h"
+#include "Engine/World.h"
 #include "GameFramework/Actor.h"
+#include "Net/UnrealNetwork.h"
 
 UArenaPurchasableComponent::UArenaPurchasableComponent()
 {
 	PrimaryComponentTick.bCanEverTick = false;
+	SetIsReplicatedByDefault(true); // only does something when the actor replicates
+}
+
+void UArenaPurchasableComponent::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+	DOREPLIFETIME(UArenaPurchasableComponent, Sold);
 }
 
 void UArenaPurchasableComponent::BeginPlay()
 {
 	Super::BeginPlay();
-	Sold = Offer;
+	if (Sold.Id.IsNone()) // otherwise the server has already sent it
+	{
+		Sold = FindSold();
+	}
+	Announce();
+}
+
+FArenaOffer UArenaPurchasableComponent::FindSold() const
+{
+	const AActor& Actor = *GetOwner();
+	FArenaOffer Result = Offer;
 	if (!Row.IsNull())
 	{
 		if (const FArenaOffer* Found = Row.GetRow<FArenaOffer>(TEXT("ArenaPurchasableComponent")))
 		{
-			Sold = *Found;
-			Sold.Id = Sold.Id.IsNone() ? Row.RowName : Sold.Id;
+			Result = *Found;
+			Result.Id = Result.Id.IsNone() ? Row.RowName : Result.Id;
 		}
 		else
 		{
-			UE_LOG(LogArenaEconomy, Error, TEXT("%s: there is no row '%s' of the type ArenaOffer"), *GetOwner()->GetName(), *Row.RowName.ToString());
+			UE_LOG(LogArenaEconomy, Error, TEXT("%s: there is no row '%s' of the type ArenaOffer"), *Actor.GetName(), *Row.RowName.ToString());
 		}
 	}
-	if (Sold.Id.IsNone())
+	if (Result.Id.IsNone())
 	{
-		Sold.Id = GetOwner()->GetFName();
-		UE_CLOG(GetNetMode() != NM_Standalone && !GetOwner()->IsNameStableForNetworking(), LogArenaEconomy, Error,
-			TEXT("%s was spawned while playing, so it has another name on each machine. Set Offer.Id."), *GetOwner()->GetName());
+		const bool bSpawned = GetNetMode() != NM_Standalone && !Actor.IsNameStableForNetworking();
+		UE_CLOG(bSpawned && !Actor.GetIsReplicated(), LogArenaEconomy, Error,
+			TEXT("%s was spawned while playing and does not replicate, so it has another name on each machine. Turn on Replicates and spawn it on the server, or set Offer.Id."),
+			*Actor.GetName());
+		if (!(bSpawned && GetNetMode() == NM_Client))
+		{
+			Result.Id = ArenaEconomy::NameOfActor(Actor.GetPathName(), Actor.GetLevel() == GetWorld()->PersistentLevel);
+		}
 	}
-	if (UArenaEconomySubsystem* Subsystem = UArenaEconomySubsystem::Get(this))
+	return Result;
+}
+
+void UArenaPurchasableComponent::OnRep_Sold()
+{
+	if (HasBegunPlay())
+	{
+		Announce();
+	}
+}
+
+void UArenaPurchasableComponent::Announce()
+{
+	UArenaEconomySubsystem* Subsystem = UArenaEconomySubsystem::Get(this);
+	if (Subsystem && !Sold.Id.IsNone())
 	{
 		Subsystem->Add(*this);
 	}

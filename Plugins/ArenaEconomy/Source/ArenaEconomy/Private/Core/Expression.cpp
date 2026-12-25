@@ -536,6 +536,10 @@ Range Expression::Study(const RangeOf& Ranges, Symbol About) const
 			const std::size_t Taken = Arity(S.Do);
 			Size -= Taken;
 			Stack[Size] = CalculateRange(S.Do, Stack[Size], Taken > 1 ? Stack[Size + 1] : Range{}, Taken > 2 ? Stack[Size + 2] : Range{});
+			if (Range& Known = Stack[Size]; Known.Low == Known.High && std::isfinite(Known.Low))
+			{
+				Known.Moves = Slope::None; // such as round >= 5 when that is all behind us
+			}
 			++Size;
 		}
 	}
