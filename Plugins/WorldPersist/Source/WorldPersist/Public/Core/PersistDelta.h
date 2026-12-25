@@ -27,7 +27,8 @@ enum class MergeRule : std::uint8_t
 	Add,   // Saved, plus what was gained since the default. For money and experience.
 	Most,  // The higher number. For records.
 	Least, // The lower number.
-	Union  // All elements of both arrays, each once. For unlocks.
+	Union, // All elements of both arrays, each once. For unlocks.
+	AddOnce // Add, for a current value that may already be a copy of the saved one: the higher, unless Live is the default.
 };
 using MergeRules = std::unordered_map<NameId, MergeRule>;
 

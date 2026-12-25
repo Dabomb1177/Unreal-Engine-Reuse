@@ -89,6 +89,13 @@ bool BelongsToPlayer(const UWorldPersistComponent& Component)
 	const AActor* Actor = Component.GetOwner();
 	return Component.Scope != EWorldPersistScope::World || Actor->IsA<APlayerState>() || Actor->IsA<APlayerController>();
 }
+
+/** The engine numbers level instances as they are loaded during play, so the same room can have another name next time. */
+bool IsNumberedInstance(const FString& Level)
+{
+	FString Before, Number;
+	return Level.Split(TEXT("_LevelInstance_"), &Before, &Number) && Number.Len() < 16 && Number.IsNumeric();
+}
 }
 
 // ---------------------------------------------------------------- life
@@ -156,7 +163,7 @@ void UWorldPersistSubsystem::Open()
 		LastLoad = ToLoadResult(World);
 		LastLoad.Objects = int32(Memory.Load(Scope::World, World.State).Objects);
 		PlaySeconds = World.Info.PlaySeconds;
-		if (LastLoad.bLostSomething)
+		if (LastLoad.bLostSomething || World.Result == SlotVault::LoadResult::Status::Failed)
 		{
 			UE_LOG(LogWorldPersist, Error, TEXT("Slot \"%s\": %s"), *LastLoad.Slot, *LastLoad.Report);
 		}
@@ -345,7 +352,12 @@ void UWorldPersistSubsystem::Add(UWorldPersistComponent& Component)
 	{
 		UE_LOG(LogWorldPersist, Warning, TEXT("%s is made by a child actor component. Give its World Persist component a Stable Name to save it."), *Actor->GetPathName());
 	}
-	else if (Actor->HasAnyFlags(RF_WasLoaded) || Actor->IsNetStartupActor())
+	else if (IsNumberedInstance(LevelName(Actor->GetLevel())))
+	{
+		UE_CLOG(!bLevelInstanceWarned, LogWorldPersist, Warning, TEXT("%s is in a level instance that was loaded during play. Give the World Persist components in it Stable Names to save them."), *Actor->GetPathName());
+		bLevelInstanceWarned = true;
+	}
+	else if (!Component.bSpawned && (Actor->HasAnyFlags(RF_WasLoaded) || Actor->IsNetStartupActor()))
 	{
 		ObjectInfo Info = InfoFor(Component, ObjectKind::Placed);
 		Info.Id = ObjectId::FromName(WorldPersistToUtf8(LevelName(Actor->GetLevel())), WorldPersistToUtf8(Actor->GetName()));
@@ -353,6 +365,7 @@ void UWorldPersistSubsystem::Add(UWorldPersistComponent& Component)
 	}
 	else
 	{
+		Component.bSpawned = true;
 		ObjectInfo Info = InfoFor(Component, ObjectKind::Spawned);
 		Info.Class = Memory.LearnName(WorldPersistToUtf8(Actor->GetClass()->GetPathName()));
 		if (!Component.Id.IsNull())
@@ -372,14 +385,25 @@ bool UWorldPersistSubsystem::AddPlayer(UWorldPersistComponent& Component)
 {
 	AActor* Actor = Component.GetOwner();
 	APlayerState* Player = FindPlayer(Actor);
-	if (!Player)
+	if (!Player || Player->IsInactive())
 	{
-		return false;
+		return false; // Nobody yet, or a copy that the engine keeps of a player who left. They may get it back.
 	}
 	const FString* Given = PlayerKeys.Find(Player);
-	if (Player->IsInactive() || (Player->IsABot() && !Given))
+	if (const int32 Number = Player->GetPlayerId(); Number != 0)
 	{
-		return true; // A copy that the engine keeps of a player who left, or nobody who could come back.
+		if (Given)
+		{
+			PlayerKeysByNumber.Add(Number, *Given);
+		}
+		else
+		{
+			Given = PlayerKeysByNumber.Find(Number);
+		}
+	}
+	if (Player->IsABot() && !Given)
+	{
+		return true; // Nobody who could come back.
 	}
 	FString Key = Given ? *Given : FString();
 	if (Key.IsEmpty() && Player->GetUniqueId().IsValid())
@@ -435,8 +459,17 @@ void UWorldPersistSubsystem::Register(UWorldPersistComponent& Component, const O
 	const PartList Defaults = !bPlaced ? Reflection->CaptureTemplate(Component) : Component.Defaults.empty() ? Reflection->Capture(Component, 0)
 		: std::move(Component.Defaults);
 	Component.Defaults.clear();
-	const bool bCarried = Component.bCarried;
+	bool bCarried = Component.bCarried, bCopied = false;
 	Component.bCarried = false;
+	if (Actor->IsA<APlayerState>())
+	{
+		// When the map changes, and for a player who left, the engine makes a new player state and copies values to it.
+		// Values from before a load belong to a world that is gone.
+		const auto Known = PlayerStates.find(Info.Id);
+		bCopied = Known != PlayerStates.end();
+		bCarried |= bCopied && Info.Where == Scope::World && Known->second != LoadedWorlds;
+		PlayerStates[Info.Id] = LoadedWorlds;
+	}
 	PartList Now;
 	MergeRules Rules;
 	bool bOtherMap = bCarried;
@@ -446,7 +479,8 @@ void UWorldPersistSubsystem::Register(UWorldPersistComponent& Component, const O
 		for (const TPair<FName, EWorldPersistMergeRule>& Each : Component.RejoinRules)
 		{
 			static_assert(int32(EWorldPersistMergeRule::Union) == int32(MergeRule::Union) && int32(EWorldPersistMergeRule::Highest) == int32(MergeRule::Most));
-			Rules[MakeNameId(WorldPersistToUtf8(Each.Key.ToString()))] = MergeRule(Each.Value);
+			const MergeRule Rule = MergeRule(Each.Value);
+			Rules[MakeNameId(WorldPersistToUtf8(Each.Key.ToString()))] = bCopied && Rule == MergeRule::Add ? MergeRule::AddOnce : Rule;
 		}
 		ObjectRecord Before;
 		bOtherMap = Memory.Read(Info.Id, Before) && Before.Level != Info.Level;
@@ -930,6 +964,7 @@ int32 UWorldPersistSubsystem::ReplaceWorld(const StateMap& State)
 			Component->Defaults = Memory.DefaultsOf(Each.Key); // In case it comes along to the next map.
 		}
 	}
+	++LoadedWorlds;
 	// From here on the actors of the old map are strangers: nothing they do reaches the save.
 	return int32(Memory.Load(Scope::World, State).Objects);
 }

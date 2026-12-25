@@ -61,6 +61,18 @@ struct Scenario
 		return S.Sequence() >= Confirmed && S.Sequence() < History.size() && SameState(S.State(), History[S.Sequence()]);
 	}
 };
+
+/** A disk with some habits of its own. */
+struct PassOn : IFileSystem
+{
+	SimDisk Disk;
+	bool List(const std::string& Folder, std::vector<std::string>& Names) override { return Disk.List(Folder, Names); }
+	ReadStatus Read(const std::string& Path, Bytes& Content) override { return Disk.Read(Path, Content); }
+	bool Append(const std::string& Path, const std::uint8_t* Data, std::size_t Size) override { return Disk.Append(Path, Data, Size); }
+	bool Flush(const std::string& Path) override { return Disk.Flush(Path); }
+	bool Rename(const std::string& From, const std::string& To) override { return Disk.Rename(From, To); }
+	bool Remove(const std::string& Path) override { return Disk.Remove(Path); }
+};
 }
 
 TEST(StoreKeepsEverythingAcrossRestarts)
@@ -97,12 +109,14 @@ TEST(ACrashAtAnyByteLeavesAStateThatExisted)
 	const std::uint64_t Steps = Whole.StepsUsed;
 	std::size_t Kept = 0, Checked = 0, LostUnconfirmed = 0;
 
-	for (const PowerCut Mode : {PowerCut::KeepAll, PowerCut::DropAll, PowerCut::Scramble})
+	for (int Way = 0; Way < 5; ++Way)
 	{
+		const PowerCut Mode = Way == 0 ? PowerCut::KeepAll : Way < 3 ? PowerCut::DropAll : PowerCut::Scramble;
 		for (std::uint64_t Step = 0; Step <= Steps; ++Step)
 		{
-			Random Dice(Step * 3 + static_cast<std::uint64_t>(Mode));
+			Random Dice(Step * 5 + static_cast<std::uint64_t>(Way));
 			SimDisk Disk;
+			Disk.bNamesInOrder = Way % 2 == 0;
 			Disk.StepsLeft = Step;
 			Scenario Run;
 			Run.Run(Disk, 7, Commits);
@@ -303,6 +317,126 @@ TEST(AFullDiskLosesNothingThatWasConfirmed)
 		}
 	}
 	EXPECT(Failures > 20);
+}
+
+TEST(ADiskThatFailsNowAndThenLosesNothingThatWasConfirmed)
+{
+	std::size_t Failures = 0, Confirmed = 0;
+	for (std::uint64_t Seed = 0; Seed < 300; ++Seed)
+	{
+		Random Dice(Seed);
+		SimDisk Disk;
+		Disk.Moods = Random(Seed + 1000);
+		Store S(Disk, "slot", Eager);
+		S.Open();
+		Disk.Flaky = 1 + static_cast<int>(Dice.Below(25));
+		// What the disk may show: the last confirmed state, or what was tried since then.
+		StateMap Known;
+		std::vector<StateMap> Allowed{Known};
+		for (std::uint64_t I = 0; I < 40; ++I)
+		{
+			const ChangeSet Changes = RandomChanges(Dice, I);
+			StateMap Next = Known;
+			ApplyChanges(Next, Changes);
+			if (S.Commit(Changes, I))
+			{
+				Known = Next;
+				Allowed.clear();
+				++Confirmed;
+			}
+			else
+			{
+				++Failures;
+			}
+			Allowed.push_back(Next);
+			EXPECT(SameState(S.State(), Known));
+			if (S.WantsCompaction())
+			{
+				S.Compact(I);
+			}
+			EXPECT(SameState(S.State(), Known));
+
+			SimDisk After = Disk;
+			After.Flaky = 0;
+			After.Restart(static_cast<PowerCut>(Dice.Below(3)), Dice);
+			Store Reader(After, "slot", Eager);
+			Reader.Open();
+			EXPECT(std::any_of(Allowed.begin(), Allowed.end(), [&](const StateMap& State) { return SameState(State, Reader.State()); }));
+			if (Dice.Chance(5))
+			{
+				// A restart. Now only what is on the disk counts.
+				Disk = After;
+				Disk.Flaky = 0;
+				S.Open();
+				Disk.Flaky = 1 + static_cast<int>(Dice.Below(25));
+				Known = S.State();
+				Allowed = {Known};
+			}
+		}
+	}
+	std::printf("  %zu commits confirmed, %zu refused\n", Confirmed, Failures);
+	EXPECT(Confirmed > 2000 && Failures > 1000);
+}
+
+TEST(FailedSnapshotsDoNotFillTheDisk)
+{
+	SimDisk Disk;
+	Store S(Disk, "slot", Eager);
+	S.Open();
+	EXPECT(S.Commit({{MakeKey(1), MakeBlob("x")}}, 1));
+	const auto Before = Disk.Files;
+	Disk.bFull = true;
+	for (std::uint64_t I = 0; I < 20; ++I)
+	{
+		EXPECT(!S.Compact(I));
+	}
+	EXPECT(Disk.Files == Before);
+}
+
+TEST(AFileThatWasListedButIsNotThereMeansTheDiskCannotBeTrusted)
+{
+	/** Says that a file is missing although it lists it, as happens when the game may not look at it. */
+	struct Shy final : PassOn
+	{
+		std::string Hidden;
+		ReadStatus Read(const std::string& Path, Bytes& Content) override { return Path == Hidden ? ReadStatus::Missing : Disk.Read(Path, Content); }
+	} Files;
+	Store First(Files, "slot");
+	First.Open();
+	EXPECT(First.Commit({{MakeKey(1), MakeBlob("x")}}, 1));
+	for (const char* Name : {"slot/00000001.snap", "slot/00000001.log"})
+	{
+		Files.Hidden = Name;
+		Store Second(Files, "slot");
+		EXPECT(Second.Open().Result == Outcome::Unreadable);
+		EXPECT(!Second.Commit({{MakeKey(1), MakeBlob("y")}}, 2));
+	}
+}
+
+TEST(ADyingDiskThatClaimsSuccessDoesNotCostTheOldSnapshot)
+{
+	/** Stores something else than it was given and does not say so. */
+	struct Dying final : PassOn
+	{
+		bool bBad = false;
+		bool Append(const std::string& Path, const std::uint8_t* Data, std::size_t Size) override
+		{
+			Bytes Content(Data, Data + Size);
+			Content[Size / 2] ^= bBad ? 1 : 0;
+			return Disk.Append(Path, Content.data(), Size);
+		}
+	} Files;
+	Store S(Files, "slot");
+	S.Open();
+	EXPECT(S.Commit({{MakeKey(1), MakeBlob("x")}}, 1));
+	const auto Before = Files.Disk.Files;
+	Files.bBad = true;
+	EXPECT(!S.Compact(2));
+	EXPECT(Files.Disk.Files == Before);
+	Files.bBad = false;
+	EXPECT(S.Compact(3) && S.Commit({{MakeKey(2), MakeBlob("y")}}, 4));
+	Store Again(Files, "slot");
+	EXPECT(!Again.Open().LostSomething() && SameState(Again.State(), S.State()));
 }
 
 TEST(ABusyDiskIsNotMistakenForAnEmptyOne)

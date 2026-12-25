@@ -182,6 +182,138 @@ TEST(AFailedSaveIsMadeUpForByTheNextOne)
 	EXPECT(TextOf(SlotVault(Disk).LoadProfiles().State, ProfileKey) == "player 3");
 }
 
+TEST(ProfilesThatCouldNotBeReadAreNotReplaced)
+{
+	SimDisk Disk;
+	EXPECT(SlotVault(Disk).Save("slot", {{ProfileKey, MakeBlob("a hundred hours")}}, {}).bOk);
+
+	// A virus scanner holds the file while the game starts, and lets go of it before the first save.
+	SlotVault Vault(Disk);
+	Disk.Locked = "profiles/";
+	EXPECT(Vault.LoadProfiles().Result == Load::Failed);
+	Disk.Locked = "?";
+	const SlotVault::SaveResult Saved = Vault.Save("slot", {{WorldKey, MakeBlob("world")}, {Key{ProfileKey.Space, {3, 3}}, MakeBlob("newcomer")}}, {});
+	EXPECT(!Saved.bOk && Saved.Problem.find("profiles") != std::string::npos);
+	EXPECT(TextOf(SlotVault(Disk).LoadProfiles().State, ProfileKey) == "a hundred hours");
+	EXPECT(TextOf(SlotVault(Disk).Load("slot").State, WorldKey) == "world"); // The world is not held up by it.
+
+	// Once they were read, everything is saved again.
+	EXPECT(TextOf(Vault.LoadProfiles().State, ProfileKey) == "a hundred hours");
+	EXPECT(Vault.Save("slot", {{Key{ProfileKey.Space, {3, 3}}, MakeBlob("newcomer")}}, {}).bOk);
+	EXPECT_EQ(SlotVault(Disk).LoadProfiles().State.size(), 2u);
+
+	// Nobody asked for the profiles first: they are still not forgotten.
+	EXPECT(SlotVault(Disk).Save("slot", {{ProfileKey, MakeBlob("more")}}, {}).bOk);
+	EXPECT_EQ(SlotVault(Disk).LoadProfiles().State.size(), 2u);
+}
+
+TEST(AnAutosaveThatCouldNotBeReadIsNotReplaced)
+{
+	for (const char* Locked : {"slots/autosave-3/", "slots/autosave-3/0", "slots"})
+	{
+		SimDisk Disk;
+		{
+			SlotVault Vault(Disk);
+			for (int I = 1; I <= 3; ++I)
+			{
+				Vault.Autosave(Both(std::to_string(I)), Titled("", 1000 + static_cast<std::uint64_t>(I)));
+			}
+		}
+		SlotVault Vault(Disk);
+		const bool bNothing = std::string(Locked) == "slots";
+		Disk.Locked = Locked;
+		Disk.bUnreadable = bNothing;
+		const SlotVault::LoadResult Start = Vault.LoadNewest();
+		Disk.Locked = "?";
+		Disk.bUnreadable = false;
+		if (bNothing)
+		{
+			EXPECT(Start.Result == Load::Failed && Start.Report.Result == RecoveryReport::Outcome::Unreadable);
+		}
+		else
+		{
+			EXPECT(TextOf(Start.State, WorldKey) == "world 2" && Start.Skipped.size() == 1);
+		}
+		for (int I = 4; I < 12; ++I)
+		{
+			const std::vector<SlotInfo> Before = Vault.List();
+			const SlotVault::SaveResult Saved = Vault.Autosave(Both(std::to_string(I)), Titled("", 2000 + static_cast<std::uint64_t>(I)));
+			EXPECT(Saved.bOk && Saved.Slot != Before[0].Slot);
+			EXPECT(TextOf(SlotVault(Disk).LoadNewest().State, WorldKey) == "world " + std::to_string(I));
+		}
+		EXPECT(TextOf(SlotVault(Disk).Load("autosave-3").State, WorldKey) == "world 3");
+		// Not for ever: the next start can read it, and it is an old save like any other.
+		SlotVault Next(Disk);
+		Next.LoadNewest();
+		for (int I = 0; I < 6; ++I)
+		{
+			Next.Autosave(Both("later"), Titled("", 3000));
+		}
+		EXPECT(TextOf(SlotVault(Disk).Load("autosave-3").State, WorldKey) == "world later");
+	}
+}
+
+TEST(ASlotThatCannotBeReadDoesNotStopTheOthers)
+{
+	SimDisk Disk;
+	SlotVault(Disk).Save("mine", Both("1"), Titled("", 5000));
+	Disk.Locked = "slots/mine/";
+	SlotVault Vault(Disk);
+	EXPECT(Vault.Save("other", Both("2"), Titled("", 6000)).bOk);
+	Disk.Locked = "?";
+	// Its number could not be read, and still the order is right.
+	EXPECT(SlotVault(Disk).LoadNewest().Info.Slot == "other");
+	EXPECT(TextOf(SlotVault(Disk).Load("mine").State, WorldKey) == "world 1");
+
+	// A deleted slot of which one file is held by another program.
+	Disk.Locked = "slots/mine/00000001.snap";
+	EXPECT(!Vault.Delete("mine"));
+	EXPECT(Vault.List().size() == 1 && Vault.List()[0].Slot == "other");
+	EXPECT(Vault.Load("mine").Result == Load::Empty);
+	EXPECT(Vault.Save("other", Both("3"), Titled("", 7000)).bOk);
+	EXPECT(!Vault.Save("mine", Both("4"), Titled("", 8000)).bOk);
+	Disk.Locked = "?";
+	EXPECT(Vault.Save("mine", {}, Titled("", 9000)).bOk);
+	EXPECT(TextOf(SlotVault(Disk).LoadNewest().State, WorldKey) == "world 4");
+}
+
+TEST(SlotsOnADiskThatFailsNowAndThen)
+{
+	std::size_t Good = 0, Bad = 0;
+	for (std::uint64_t Seed = 0; Seed < 150; ++Seed)
+	{
+		Random Dice(Seed);
+		SimDisk Disk;
+		Disk.Moods = Random(Seed + 5000);
+		SlotVault Vault(Disk, {{400, 0.5}, 2 + static_cast<std::uint32_t>(Dice.Below(3))});
+		Vault.LoadProfiles();
+		Disk.Flaky = 1 + static_cast<int>(Dice.Below(8));
+		int Confirmed = 0, PlayerConfirmed = 0;
+		for (int I = 1; I <= 25; ++I)
+		{
+			const SlotInfo Info = Titled("", static_cast<std::uint64_t>(I) * 1000);
+			const bool bAuto = Dice.Chance(60);
+			const SlotVault::SaveResult Saved = bAuto ? Vault.Autosave(Both(std::to_string(I)), Info) : Vault.Save("mine", Both(std::to_string(I)), Info);
+			(Saved.bOk ? Good : Bad) += 1;
+			EXPECT(Saved.bOk == Saved.Problem.empty());
+			if (Saved.bOk)
+			{
+				Confirmed = PlayerConfirmed = I;
+			}
+			SimDisk After = Disk;
+			After.Flaky = 0;
+			After.Restart(static_cast<PowerCut>(Dice.Below(3)), Dice);
+			SlotVault Reader(After);
+			const std::string World = TextOf(Reader.LoadNewest().State, WorldKey), Player = TextOf(Reader.LoadProfiles().State, ProfileKey);
+			// A save that failed may have reached the disk all the same.
+			EXPECT((World.empty() ? 0 : std::stoi(World.substr(6))) >= Confirmed);
+			EXPECT((Player.empty() ? 0 : std::stoi(Player.substr(7))) >= PlayerConfirmed);
+		}
+	}
+	std::printf("  %zu saves confirmed, %zu refused\n", Good, Bad);
+	EXPECT(Good > 500 && Bad > 500);
+}
+
 TEST(CrashesWhileSavingListingOrDeletingSlots)
 {
 	std::size_t Checked = 0;

@@ -95,8 +95,13 @@ Value MergeField(MergeRule Rule, const Value& Base, const Value& Saved, const Va
 {
 	bool bSavedHigher = false;
 	Value Sum;
+	if (Rule == MergeRule::AddOnce)
+	{
+		Rule = Live == Base ? MergeRule::Saved : MergeRule::Most;
+	}
 	switch (Rule)
 	{
+	case MergeRule::AddOnce:
 	case MergeRule::Saved: break;
 	case MergeRule::Live: return Live;
 	case MergeRule::Add:

@@ -84,6 +84,8 @@ private:
 	bool bRestored = false;
 	bool bReadOnly = false;
 	bool bHasPointers = false;
+	/** Made during play. The engine calls it a part of the map once its level was hidden and shown again. */
+	bool bSpawned = false;
 	/** Came along from the last map, with values that the state of this one replaces. */
 	bool bCarried = false;
 };

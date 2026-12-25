@@ -17,7 +17,15 @@
  */
 namespace reuse::worldpersist
 {
-/** The disk. Paths use '/' and are relative to a root the implementation chooses. */
+/**
+ * The disk. Paths use '/' and are relative to a root the implementation chooses.
+ *
+ * What a power cut may do: data that was not flushed can be missing, cut short, or replaced by zeros or garbage, in any
+ * file and in any combination. New, renamed and removed names can be undone too, but only the latest ones: names must
+ * reach the disk in the order in which they were changed, which is what journaling file systems do (NTFS, ext4, XFS,
+ * APFS). A single Store does not even need that order. A call may fail at any time without a reason, and a failed
+ * call may have done its work or a part of it.
+ */
 class IFileSystem
 {
 public:
@@ -26,11 +34,11 @@ public:
 	virtual ~IFileSystem() = default;
 	/** Names of the files and folders directly in Folder. A missing folder is empty. False: could not look. */
 	virtual bool List(const std::string& Folder, std::vector<std::string>& Names) = 0;
-	/** Failed means the file may be fine but could not be read now, for instance because it is locked. */
+	/** Ok only with every byte. Failed: the file may be fine but could not be read now, for instance because it is locked. */
 	virtual ReadStatus Read(const std::string& Path, Bytes& Content) = 0;
 	/** Adds to the end. Creates the file and its folders when missing. */
 	virtual bool Append(const std::string& Path, const std::uint8_t* Data, std::size_t Size) = 0;
-	/** Returns once everything appended to the file has reached the disk itself. */
+	/** Returns once everything appended to the file, and its name, has reached the disk itself. */
 	virtual bool Flush(const std::string& Path) = 0;
 	/** Never called with a target that exists. Must happen completely or not at all. */
 	virtual bool Rename(const std::string& From, const std::string& To) = 0;
@@ -161,11 +169,13 @@ private:
 	struct LostCommitScan;
 	enum class JournalEnd { Finished, Damaged, NextGeneration };
 
-	bool ListGenerations(std::map<std::uint64_t, GenerationFiles>& Found, std::vector<std::string>* Leftovers);
+	bool ListGenerations(std::map<std::uint64_t, GenerationFiles>& Found, std::vector<std::string>* Unfinished);
 	bool LoadSnapshot(const std::string& Name, const Bytes& Content, std::uint64_t Generation, StateMap* Result, Position& Base);
 	JournalEnd ReplayJournal(const std::string& Name, const Bytes& Content, std::uint64_t Generation, const Position* Next,
 		LostCommitScan& Lost);
 	void AddDamage(const std::string& Name, const Bytes& Content, std::size_t Offset, Damage::Kind What);
+	/** False unless the file was read back and is good. */
+	bool WriteSnapshot(const std::string& Path, std::uint64_t Generation, std::uint64_t TimeMs);
 	bool StartGeneration(std::uint64_t TimeMs);
 	void RemoveOldGenerations(std::uint64_t Oldest);
 	std::string PathOf(const std::string& Name) const { return Folder + "/" + Name; }

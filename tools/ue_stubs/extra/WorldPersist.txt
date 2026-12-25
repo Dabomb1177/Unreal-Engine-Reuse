@@ -10,6 +10,7 @@ Serialization/StructuredArchive.h FStructuredArchiveFromArchive
 Containers/Ticker.h FTSTicker FTickerDelegate
 GenericPlatform/GenericPlatformFile.h IPlatformFile IFileHandle
 HAL/PlatformFileManager.h FPlatformFileManager
+HAL/PlatformProcess.h FPlatformProcess
 Misc/PackageName.h FPackageName
 Tasks/Pipe.h
 # Worlds.

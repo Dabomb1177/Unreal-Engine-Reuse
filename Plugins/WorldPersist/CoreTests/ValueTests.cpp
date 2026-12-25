@@ -317,3 +317,21 @@ TEST(ReturningPlayersKeepBothSidesOfTheirProgress)
 	EXPECT_EQ(Sum(Least, 0, Most), Most);
 	EXPECT_EQ(Sum(100, 50, 40), -10); // Spending counts too.
 }
+
+TEST(MoneyThatWasCopiedToANewPlayerStateIsNotCountedTwice)
+{
+	const NameId Money = MakeNameId("Money");
+	const auto Result = [Money](std::int64_t Default, std::int64_t Saved, std::int64_t Live)
+	{
+		Value B, S, L;
+		B.Set(Money, Value::MakeInt(Default));
+		S.Set(Money, Value::MakeInt(Saved));
+		L.Set(Money, Value::MakeInt(Live));
+		return *MergeStructs(B, S, L, {{Money, MergeRule::AddOnce}}).Find(Money)->As<std::int64_t>();
+	};
+	EXPECT_EQ(Result(0, 50, 50), 50); // The engine copied it along on a map change.
+	EXPECT_EQ(Result(0, 50, 60), 60); // Copied, and then something was earned.
+	EXPECT_EQ(Result(0, 50, 0), 50);  // Not copied.
+	EXPECT_EQ(Result(3, 1, 3), 1);    // Not copied, and less than the default: lives were lost.
+	EXPECT_EQ(Result(3, 3, 4), 4);
+}

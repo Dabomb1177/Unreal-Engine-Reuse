@@ -26,6 +26,7 @@ public:
 	/** Changes when anything in Capture would. */
 	std::uint64_t Fingerprint(const UWorldPersistComponent& Component, reuse::worldpersist::Handle Owner);
 
+	/** What does not fit stays in the save, and the variable keeps what it has. */
 	void Apply(UWorldPersistComponent& Component, const reuse::worldpersist::PartList& Parts, bool bWithTransform);
 	/** Whether anything the actor saves is a pointer to an object. */
 	bool HasPointers(const UWorldPersistComponent& Component);
@@ -82,7 +83,8 @@ private:
 	void ReadPointer(const UObject* Object, const FPlace& Place, reuse::worldpersist::ValueSink& Sink);
 	void ReadNative(const FProperty* Property, const void* Data, const FPlace& Place, reuse::worldpersist::ValueSink& Sink);
 
-	void WriteFields(const FPlan& Plan, void* Container, const FPlace& Place, const reuse::worldpersist::Value& Fields, UObject* Changed);
+	/** Returns the fields that did not fit. */
+	reuse::worldpersist::Value WriteFields(const FPlan& Plan, void* Container, const FPlace& Place, const reuse::worldpersist::Value& Fields, UObject* Changed);
 	/** False when the value does not fit. The property then keeps what it has. */
 	bool WriteProperty(const FProperty* Property, void* Data, const FPlace& Place, const reuse::worldpersist::Value& Saved);
 	bool WritePointer(const FObjectPropertyBase* Property, void* Data, const FPlace& Place, const reuse::worldpersist::Value& Saved);
@@ -98,6 +100,10 @@ private:
 	TMap<FObjectKey, TSharedPtr<FPlan>> Plans;
 	TMap<uint64, TSharedPtr<FVersions>> ReadVersions;
 	reuse::worldpersist::Bytes CurrentVersions;
+	/** Of CurrentVersions in the save. */
+	uint64 CurrentVersionsId = 0;
+	/** Properties whose saved value did not fit. One line in the log for each is enough. */
+	TSet<FString> Unfit;
 	/** For pointers to components: which component of the actor is meant. By place. */
 	TMap<uint64, TMap<uint64, std::string>> PartNames;
 };

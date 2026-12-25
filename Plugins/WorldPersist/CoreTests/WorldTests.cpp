@@ -367,6 +367,75 @@ TEST(RecordsRefuseHostileBytes)
 	EXPECT(Accepted > 10000);
 }
 
+TEST(AnObjectThatIsTooLargeIsTriedAgainAndKeepsItsLastRecord)
+{
+	SchemaRegistry Schema;
+	PersistentWorld World(Schema);
+	ObjectInfo Info = Placed(1);
+	Info.Track = Tracking::Automatic;
+	const Handle H = World.Register(Info, OnePart(GoldOnly(0))).Object;
+	EXPECT(World.NeedsCapture(H, 1) && World.Submit(H, OnePart(GoldOnly(7))));
+	EXPECT(!World.NeedsCapture(H, 1));
+
+	Value Deep = Value::MakeInt(1);
+	for (int I = 0; I < 40; ++I)
+	{
+		Deep = Value::MakeArray({Deep});
+	}
+	Value Fields = GoldOnly(8);
+	Fields.Set(Label, Deep);
+	for (int Save = 0; Save < 3; ++Save)
+	{
+		// Every save has to say so again, not only the first.
+		EXPECT(World.NeedsCapture(H, 2));
+		EXPECT(!World.Submit(H, OnePart(Fields)));
+	}
+	ObjectRecord Record;
+	EXPECT(World.Read(Info.Id, Record) && Record.Parts.at(0).Fields == GoldOnly(7));
+	EXPECT(World.NeedsCapture(H, 3) && World.Submit(H, OnePart(GoldOnly(8))));
+	EXPECT(!World.NeedsCapture(H, 3));
+}
+
+TEST(ASavedValueThatDoesNotFitIsNotThrownAway)
+{
+	// "Mode" was the name of an enum value that the game renamed, and nobody wrote a migration.
+	const NameId Mode = MakeNameId("Mode"), Inner = MakeNameId("Inner"), Stats = MakeNameId("Stats");
+	const auto Whole = [&](std::int64_t Amount, const char* ModeName, std::int64_t Kills)
+	{
+		Value V = GoldOnly(Amount), S = Value::MakeStruct();
+		V.Set(Mode, Value::MakeString(ModeName));
+		S.Set(Gold, Value::MakeInt(Kills));
+		S.Set(Inner, Value::MakeString(ModeName));
+		V.Set(Stats, S);
+		return V;
+	};
+	SchemaRegistry Schema;
+	PersistentWorld World(Schema);
+	const Handle First = World.Register(Placed(1), OnePart(Whole(0, "Idle", 0))).Object;
+	EXPECT(World.Submit(First, OnePart(Whole(5, "Berserk", 9))));
+	World.Unregister(First, false);
+
+	const Registration R = World.Register(Placed(1), OnePart(Whole(0, "Idle", 0)));
+	REQUIRE(R.Changes.size() == 1);
+	Value Unfit = Value::MakeStruct(), UnfitStats = Value::MakeStruct();
+	Unfit.Set(Mode, Value::MakeString("Berserk"));
+	UnfitStats.Set(Inner, Value::MakeString("Berserk"));
+	Unfit.Set(Stats, UnfitStats);
+	World.KeepUnfit(R.Object, OnePart(Unfit));
+
+	// The game goes on with the default for what did not fit, and the rest changes back to its default.
+	EXPECT(World.Submit(R.Object, OnePart(Whole(0, "Idle", 0))));
+	ObjectRecord Record;
+	EXPECT(World.Read(Placed(1).Id, Record));
+	REQUIRE(Record.Parts.size() == 1);
+	EXPECT(Record.Parts[0].Fields == Unfit);
+	// As soon as the game gives it a value of its own, that counts.
+	EXPECT(World.Submit(R.Object, OnePart(Whole(0, "Angry", 0))));
+	EXPECT(World.Read(Placed(1).Id, Record));
+	EXPECT(*Record.Parts.at(0).Fields.Find(Mode) == Value::MakeString("Angry"));
+	World.KeepUnfit(0, OnePart(Unfit)); // Nobody: nothing happens.
+}
+
 TEST(ForgottenMarkDirtyCallsAreFound)
 {
 	SchemaRegistry Schema;

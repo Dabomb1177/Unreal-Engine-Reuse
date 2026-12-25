@@ -56,14 +56,15 @@ Anything else: implement **World Persist Custom** on the actor or a component. `
 | `Scope` = Player In World | A pawn or player state: health, ammunition, position. Waits while the player is away, forgotten when the pawn is destroyed while its player stays. |
 | `Scope` = Player Profile | Unlocks and experience on a player state. The same in every slot, never forgotten. |
 | `Tracking` = Explicit | For thousands of actors: costs nothing until you call **Mark Changed** after a change. Development builds warn about forgotten calls. |
-| `StableName` | Actors your game creates itself at each start, and actors in level instances loaded at runtime. |
+| `StableName` | Actors your game creates itself at each start, and actors in level instances loaded during play. Without one those are not saved, and a warning says so. |
 | `RejoinRules` | Per variable, when a returning player already has a new value: Add for money, Highest for records, Union for unlocks. |
 
 **If your game spawns things when a map starts**, ask `WasMapPlayedBefore()` first. The save already brings back what was
 spawned last time, so spawning again would double it. Do not put the component on zombies unless they should return.
 
 Players are recognised by their online id. Without an online service the player's name is used and a warning logged; call
-`SetPlayerKey(PlayerState, Key)` when the player joins if you have something better.
+`SetPlayerKey(PlayerState, Key)` when the player joins if you have something better. The online subsystem **Null** makes
+up a new id at every start, so while testing with it nobody finds their state again without `SetPlayerKey`.
 
 ## Settings
 
@@ -79,7 +80,8 @@ Project Settings, Game, World Persist.
 | `FrameBudgetMilliseconds` | 0.5 ms per frame while collecting |
 | `Migrations` | none |
 
-Files are in `Saved/WorldPersist`, in the editor in `Saved/WorldPersist/Editor`. Several servers on one machine need a
+Files are in `Saved/WorldPersist`, in the editor in `Saved/WorldPersist/Editor`. Only one game or server can use a folder
+at a time; a second one logs an error, starts with a new world and saves nothing. Several servers on one machine need a
 folder each: `SetFolder` before the first map starts.
 
 ## When you change a class
@@ -87,20 +89,22 @@ folder each: `SetFolder` before the first map starts.
 New variables and removed ones need nothing. For anything else add a migration, in the settings or in C++:
 
 ```cpp
+#include "WorldPersistMigrations.h"
+
 void FMyGameModule::StartupModule()
 {
-	FWorldPersistMigrations::Add([](reuse::worldpersist::SchemaRegistry& Schema)
-	{
-		// The number is the version the step upgrades from. It starts at 1 and goes up with each release.
-		Schema.Rename("/Script/MyGame.Door", 1, "bIsOpen", "bOpen");
-		Schema.Default("/Script/MyGame.Door", 2, "Health", reuse::worldpersist::Value::MakeInt(100)); // was 100, now 150
-		Schema.RenameType("/Game/BP_Crate.BP_Crate_C", "/Game/Props/BP_Crate.BP_Crate_C");
-	});
+	const FString Door = TEXT("/Script/MyGame.Door"); // A Blueprint class: /Game/BP_Door.BP_Door_C
+	// The number is the version of the class that the step upgrades from. It starts at 1 and goes up with each release.
+	FWorldPersistMigrations::RenameField(Door, 1, TEXT("bIsOpen"), TEXT("bOpen"));
+	FWorldPersistMigrations::KeepOldDefault(Door, 2, TEXT("Health"), EWorldPersistFieldType::Integer, TEXT("100")); // is 150 now
+	FWorldPersistMigrations::RenameClass(TEXT("/Game/BP_Crate.BP_Crate_C"), TEXT("/Game/Props/BP_Crate.BP_Crate_C"));
 }
 ```
 
-Also `Retype`, `Split`, `Merge`, `Drop`, `Custom`, and `RenameObject` for a placed actor that was renamed. Never remove or
-renumber a step that was released. Data from a newer version of the game is kept untouched and is not overwritten.
+Also `RetypeField`, `SplitField`, `MergeFields`, `DropField`, `Custom`, and `RenameActor` for a placed actor. Never remove or
+renumber a step that was released. Data from a newer version of the game is kept untouched and is not overwritten. A saved
+value that no longer fits its variable, such as an enum entry that was renamed without a migration, is reported and stays
+in the save until the variable changes, so a later update can still rescue it. In arrays, sets and maps only what fits is kept.
 
 ## Multiplayer
 
@@ -123,16 +127,26 @@ Log category `LogWorldPersist` reports each save: changes, bytes, frames, and th
 at everything that changed last. Console, on the server: `WorldPersist list`, `save`, `load` or `delete` with a slot,
 `new` with a map. `GetLastLoad()` says what was found at the start, including what a damaged disk cost.
 `OnSaved` reports failures such as a full disk; nothing is lost while the game runs, and the next save tries again.
+Files that cannot be read at the start, for instance because another program holds them, are reported too and never
+replaced: the game then starts without them, saves to other slots, and leaves player profiles as they are on disk.
 
 ## Limits
 
+- **Loading is not spread over frames.** Every actor gets its state in its own Begin Play, so a level pays for all its
+  actors in the frame in which they begin play. The part outside Unreal takes about 4 microseconds per actor on a desktop
+  processor: 20,000 actors at once cost 70 to 90 ms on the game thread. Reading and writing their variables and spawning
+  saved actors come on top and were never measured. Split such a map into streamed levels, or hide it behind a loading screen.
+  The first map also waits for the files, about 15 ms for 20,000 changed actors.
 - Automatic actors are all compared once in the final frame of a save. Use Explicit above about a thousand.
 - Not saved: attachments, components added during play, objects created inside an actor, and pointers to actors without
-  this component. Pointers in sets or as map keys are kept only while their target is loaded.
+  this component. Do not mark interface variables and event dispatchers SaveGame. While its target is not loaded, a
+  pointer in an array or map is remembered by its position, and one in a set or used as a map key is not remembered.
 - An actor that was destroyed earlier still runs its Begin Play once when the map starts, and is gone right after.
 - A menu map gets saves of its own when an actor in it has the component. Use a game mode and player state without it there.
 - Renaming a placed actor or its level without a migration makes it a new actor. The log reports saved actors that are
   missing from the map, except in World Partition maps.
 - Actors spawned with parameters are made again from their class: anything not marked SaveGame has its default.
+- A phone may end a game in the background without telling it. Call `SaveGameNow` when yours goes there.
+- A power cut can undo confirmed saves only if the disk or its file system lies about having written them.
 - The world and the profiles are two commits. A crash between them can leave the profiles one save older.
 - Files are checked against damage, not against cheating. Ordinary files only, so consoles need their own storage.

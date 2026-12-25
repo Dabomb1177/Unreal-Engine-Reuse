@@ -36,7 +36,7 @@ enum class EWorldPersistMergeRule : uint8
 	Saved,
 	/** The current value. */
 	Current,
-	/** Saved, plus what was gained since. For money and experience. */
+	/** Saved, plus what was gained since. For money and experience. Not counted twice when a player state was copied to a new one. */
 	Add,
 	/** The higher number. */
 	Highest,
@@ -150,13 +150,12 @@ struct WORLDPERSIST_API FWorldPersistLoadResult
 	int32 Objects = 0;
 };
 
-/** Named values an actor saves on its own, next to its SaveGame variables. */
+/** Named values an actor saves on its own, next to its SaveGame variables. Written and read with UWorldPersistDataLibrary, also in C++. */
 USTRUCT(BlueprintType)
 struct WORLDPERSIST_API FWorldPersistData
 {
 	GENERATED_BODY()
 
-	/** C++ can store anything a value can hold, including arrays and nested structs. */
 	reuse::worldpersist::Value Content = reuse::worldpersist::Value::MakeStruct();
 };
 
@@ -200,7 +199,7 @@ public:
 	static AActor* GetActor(const UObject* WorldContext, const FWorldPersistData& Data, FName Name);
 };
 
-UINTERFACE(BlueprintType)
+UINTERFACE(BlueprintType, Blueprintable)
 class WORLDPERSIST_API UWorldPersistCustom : public UInterface
 {
 	GENERATED_BODY()

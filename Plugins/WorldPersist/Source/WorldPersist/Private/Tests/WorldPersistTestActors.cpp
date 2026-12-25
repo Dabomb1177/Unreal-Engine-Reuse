@@ -32,3 +32,10 @@ AWorldPersistTestPawn::AWorldPersistTestPawn()
 	Persist->Scope = EWorldPersistScope::PlayerInWorld;
 	Persist->RejoinRules.Add(TEXT("Gold"), EWorldPersistMergeRule::Add);
 }
+
+AWorldPersistTestPlayerState::AWorldPersistTestPlayerState()
+{
+	Persist = CreateDefaultSubobject<UWorldPersistComponent>(TEXT("Persist"));
+	Persist->Scope = EWorldPersistScope::PlayerProfile;
+	Persist->RejoinRules.Add(TEXT("Gold"), EWorldPersistMergeRule::Add);
+}

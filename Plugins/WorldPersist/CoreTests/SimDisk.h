@@ -47,10 +47,20 @@ public:
 	/** Fails operations without crashing, as a full or busy disk does. */
 	bool bFull = false;
 	bool bUnreadable = false;
+	/** Every path that starts with this can be listed but not read, written or removed: another program holds it. */
+	std::string Locked = "?";
+	/** Percent of operations that report a failure by themselves. Some of them did their work all the same. */
+	int Flaky = 0;
+	Random Moods{1};
+	/**
+	 * Journaling file systems bring names to the disk in the order in which they were changed. Without this they
+	 * arrive in any order, and only flushing a file makes sure that its own name lasts.
+	 */
+	bool bNamesInOrder = true;
 
 	bool List(const std::string& Folder, std::vector<std::string>& Names) override
 	{
-		if (bCrashed || bUnreadable)
+		if (bCrashed || bUnreadable || Moody())
 		{
 			return false;
 		}
@@ -71,7 +81,7 @@ public:
 
 	ReadStatus Read(const std::string& Path, Bytes& Content) override
 	{
-		if (bCrashed || bUnreadable)
+		if (bCrashed || bUnreadable || Path.starts_with(Locked) || Moody())
 		{
 			return ReadStatus::Failed;
 		}
@@ -86,7 +96,7 @@ public:
 
 	bool Append(const std::string& Path, const std::uint8_t* Data, std::size_t Size) override
 	{
-		if (bCrashed)
+		if (bCrashed || Path.starts_with(Locked))
 		{
 			return false;
 		}
@@ -95,38 +105,57 @@ public:
 			Undo.push_back({Path, "", {}});
 		}
 		File& F = Files[Path];
-		const std::size_t Allowed = static_cast<std::size_t>(std::min<std::uint64_t>(bFull ? Size / 2 : Size, StepsLeft));
+		const bool bMoody = Moody();
+		const std::size_t Taken = bFull ? Size / 2 : bMoody ? Moods.Below(Size + 1) : Size;
+		const std::size_t Allowed = static_cast<std::size_t>(std::min<std::uint64_t>(Taken, StepsLeft));
 		F.Data.insert(F.Data.end(), Data, Data + Allowed);
 		Use(Size);
-		return !bCrashed && !bFull;
+		return !bCrashed && !bFull && !bMoody;
 	}
 
 	bool Flush(const std::string& Path) override
 	{
-		if (!Use(1) || bFull)
+		const bool bMoody = Moody();
+		if (!Use(1) || bFull || Path.starts_with(Locked) || (bMoody && Moods.Chance(50)))
 		{
 			return false;
 		}
 		Files[Path].Durable = Files[Path].Data.size();
-		Undo.clear();
-		return true;
+		if (bNamesInOrder)
+		{
+			Undo.clear();
+		}
+		else
+		{
+			std::string Name = Path;
+			for (std::size_t I = Undo.size(); I-- > 0;)
+			{
+				if (Undo[I].To == Name)
+				{
+					Name = Undo[I].From;
+					Undo.erase(Undo.begin() + static_cast<std::ptrdiff_t>(I));
+				}
+			}
+		}
+		return !bMoody;
 	}
 
 	bool Rename(const std::string& From, const std::string& To) override
 	{
-		if (!Use(1) || !Files.contains(From) || Files.contains(To))
+		const bool bMoody = Moody();
+		if (!Use(1) || !Files.contains(From) || Files.contains(To) || From.starts_with(Locked) || (bMoody && Moods.Chance(50)))
 		{
 			return false;
 		}
 		Files[To] = Files[From];
 		Files.erase(From);
 		Undo.push_back({To, From, {}});
-		return true;
+		return !bMoody;
 	}
 
 	bool Remove(const std::string& Path) override
 	{
-		if (!Use(1) || !Files.contains(Path))
+		if (!Use(1) || !Files.contains(Path) || Path.starts_with(Locked) || Moody())
 		{
 			return false;
 		}
@@ -140,12 +169,19 @@ public:
 	{
 		if (Mode != PowerCut::KeepAll)
 		{
-			// Creating, renaming and removing files also reaches the disk late, but in order.
-			std::size_t Lost = Mode == PowerCut::DropAll ? Undo.size() : Dice.Below(Undo.size() + 1);
-			for (; Lost > 0; --Lost)
+			// Creating, renaming and removing files also reaches the disk late.
+			const std::size_t Lost = Mode == PowerCut::DropAll ? Undo.size() : Dice.Below(Undo.size() + 1);
+			std::vector<std::string> Arrived;
+			for (std::size_t Done = 0; !Undo.empty(); ++Done)
 			{
 				const Undone U = Undo.back();
 				Undo.pop_back();
+				const bool bNeeded = std::find(Arrived.begin(), Arrived.end(), U.To) != Arrived.end();
+				if (bNamesInOrder || Mode == PowerCut::DropAll ? Done >= Lost : bNeeded || Dice.Chance(50))
+				{
+					Arrived.push_back(U.From); // What happened to the same file before must have arrived too.
+					continue;
+				}
 				if (U.To.empty())
 				{
 					Files[U.From] = U.Removed;
@@ -197,6 +233,8 @@ private:
 		std::string From;
 		File Removed;
 	};
+
+	bool Moody() { return Flaky > 0 && Moods.Chance(Flaky); }
 
 	bool Use(std::uint64_t Steps)
 	{

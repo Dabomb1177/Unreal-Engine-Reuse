@@ -23,7 +23,7 @@ enum class EWorldPersistMigrationKind : uint8
 	Nothing,
 	/** The class at Type is now at New Name. Not tied to a version. */
 	RenameClass,
-	/** The placed actor Field in the map Type is now New Name. Not tied to a version. */
+	/** The placed actor Field in the map Type is now New Name. For a Stable Name, Type is empty. Not tied to a version. */
 	RenameActor
 };
 

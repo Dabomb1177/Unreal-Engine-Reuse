@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/Pawn.h"
+#include "GameFramework/PlayerState.h"
 #include "WorldPersistTypes.h"
 #include "WorldPersistTestActors.generated.h"
 
@@ -97,6 +98,22 @@ class AWorldPersistTestPawn : public APawn
 
 public:
 	AWorldPersistTestPawn();
+
+	UPROPERTY()
+	TObjectPtr<UWorldPersistComponent> Persist;
+
+	UPROPERTY(SaveGame)
+	int32 Gold = 0;
+};
+
+/** Only for this plugin's automation tests. */
+UCLASS(NotPlaceable, NotBlueprintable, HideDropdown)
+class AWorldPersistTestPlayerState : public APlayerState
+{
+	GENERATED_BODY()
+
+public:
+	AWorldPersistTestPlayerState();
 
 	UPROPERTY()
 	TObjectPtr<UWorldPersistComponent> Persist;

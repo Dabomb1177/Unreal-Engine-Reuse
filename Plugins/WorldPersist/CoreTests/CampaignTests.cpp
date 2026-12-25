@@ -418,6 +418,7 @@ TEST(AWholeCampaignWithCrashesNeverShowsAWorldThatDidNotExist)
 			Game.ExpectWorld(Truth(History[Game.LoadedCut]));
 
 			Disk.StepsLeft = Dice.Chance(70) ? Dice.Below(30000) : ~0ull;
+			Disk.Flaky = Dice.Chance(30) ? 4 : 0;
 			for (int Round = 0; Round < 5 && !Disk.bCrashed; ++Round)
 			{
 				for (int Frame = 0; Frame < 25; ++Frame)
@@ -431,6 +432,7 @@ TEST(AWholeCampaignWithCrashesNeverShowsAWorldThatDidNotExist)
 				++Saves;
 			}
 			Crashes += Disk.bCrashed;
+			Disk.Flaky = 0;
 			Disk.Restart(static_cast<PowerCut>(Dice.Below(3)), Dice);
 		}
 	}

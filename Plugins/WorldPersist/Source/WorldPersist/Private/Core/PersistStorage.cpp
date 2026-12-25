@@ -296,7 +296,7 @@ Store::Store(IFileSystem& InFiles, std::string InFolder, const StoreOptions& InO
 	LastReport.Result = RecoveryReport::Outcome::Unreadable;
 }
 
-bool Store::ListGenerations(std::map<std::uint64_t, GenerationFiles>& Found, std::vector<std::string>* Leftovers)
+bool Store::ListGenerations(std::map<std::uint64_t, GenerationFiles>& Found, std::vector<std::string>* Unfinished)
 {
 	std::vector<std::string> Names;
 	if (!Files.List(Folder, Names))
@@ -314,9 +314,9 @@ bool Store::ListGenerations(std::map<std::uint64_t, GenerationFiles>& Found, std
 		HighestSeen = std::max(HighestSeen, Generation);
 		if (Extension == "tmp")
 		{
-			if (Leftovers)
+			if (Unfinished)
 			{
-				Leftovers->push_back(Name);
+				Unfinished->push_back(Name);
 			}
 			continue;
 		}
@@ -469,11 +469,9 @@ const RecoveryReport& Store::Open()
 			continue;
 		}
 		const std::string Name = GenerationName(It->first, "snap");
-		switch (Files.Read(PathOf(Name), Content))
+		if (Files.Read(PathOf(Name), Content) != IFileSystem::ReadStatus::Ok)
 		{
-		case IFileSystem::ReadStatus::Failed: return GiveUp(Outcome::Unreadable);
-		case IFileSystem::ReadStatus::Missing: continue;
-		case IFileSystem::ReadStatus::Ok: break;
+			return GiveUp(Outcome::Unreadable); // Also when it is missing: it was just listed.
 		}
 		Entries.clear();
 		if (LoadSnapshot(Name, Content, It->first, &Entries, At))
@@ -497,15 +495,11 @@ const RecoveryReport& Store::Open()
 	{
 		if (It->second.bJournal)
 		{
-			const IFileSystem::ReadStatus Status = Files.Read(PathOf(GenerationName(It->first, "log")), Content);
-			if (Status == IFileSystem::ReadStatus::Failed)
+			if (Files.Read(PathOf(GenerationName(It->first, "log")), Content) != IFileSystem::ReadStatus::Ok)
 			{
 				return GiveUp(Outcome::Unreadable);
 			}
-			if (Status == IFileSystem::ReadStatus::Ok)
-			{
-				Journals.emplace_back(It->first, std::move(Content));
-			}
+			Journals.emplace_back(It->first, std::move(Content));
 		}
 	}
 	LostCommitScan Lost;
@@ -553,12 +547,8 @@ const RecoveryReport& Store::Open()
 	return LastReport;
 }
 
-bool Store::StartGeneration(std::uint64_t TimeMs)
+bool Store::WriteSnapshot(const std::string& Path, std::uint64_t Generation, std::uint64_t TimeMs)
 {
-	const std::uint64_t Generation = ++HighestSeen;
-	const std::string Temporary = PathOf(GenerationName(Generation, "tmp"));
-	const std::string Final = PathOf(GenerationName(Generation, "snap"));
-
 	std::vector<const StateMap::value_type*> Sorted;
 	Sorted.reserve(Entries.size());
 	for (const StateMap::value_type& Entry : Entries)
@@ -567,12 +557,12 @@ bool Store::StartGeneration(std::uint64_t TimeMs)
 	}
 	std::sort(Sorted.begin(), Sorted.end(), [](const auto* L, const auto* R) { return L->first < R->first; });
 
-	std::uint64_t Written = 0;
+	SnapshotBytes = 0;
 	Bytes Buffer;
 	const auto Send = [&]()
 	{
-		const bool bOk = Files.Append(Temporary, Buffer.data(), Buffer.size());
-		Written += Buffer.size();
+		const bool bOk = Files.Append(Path, Buffer.data(), Buffer.size());
+		SnapshotBytes += Buffer.size();
 		Buffer.clear();
 		return bOk;
 	};
@@ -601,7 +591,7 @@ bool Store::StartGeneration(std::uint64_t TimeMs)
 		}
 	}
 	WriteFrame(Buffer, {FrameType::SnapshotEnd, At.Sequence, Chain, TimeMs, 0}, {});
-	if (!Send() || !Files.Flush(Temporary))
+	if (!Send() || !Files.Flush(Path))
 	{
 		return false;
 	}
@@ -609,34 +599,62 @@ bool Store::StartGeneration(std::uint64_t TimeMs)
 	// Read it back before anything older is given up. This catches a disk that is full or failing.
 	Position Base;
 	const std::size_t DamagesBefore = LastReport.Damages.size();
-	const bool bGood = Files.Read(Temporary, Buffer) == IFileSystem::ReadStatus::Ok
-		&& LoadSnapshot(Temporary, Buffer, Generation, nullptr, Base) && Base.Matches(At);
+	const bool bGood = Files.Read(Path, Buffer) == IFileSystem::ReadStatus::Ok
+		&& LoadSnapshot(Path, Buffer, Generation, nullptr, Base) && Base.Matches(At);
 	LastReport.Damages.resize(DamagesBefore);
-	if (!bGood || !Files.Rename(Temporary, Final))
+	return bGood;
+}
+
+bool Store::StartGeneration(std::uint64_t TimeMs)
+{
+	// What an earlier attempt left behind may be the very thing that fills the disk.
+	std::map<std::uint64_t, GenerationFiles> Found;
+	std::vector<std::string> Unfinished;
+	if (!ListGenerations(Found, &Unfinished))
 	{
 		return false;
 	}
+	for (const std::string& Name : Unfinished)
+	{
+		Files.Remove(PathOf(Name));
+	}
 
-	Buffer.clear();
-	WriteFrame(Buffer, {FrameType::JournalBegin, At.Sequence, At.Chain, TimeMs, 0}, BeginBody(Generation));
+	const std::uint64_t Generation = ++HighestSeen;
+	const std::string Temporary = PathOf(GenerationName(Generation, "tmp"));
+	const std::string Final = PathOf(GenerationName(Generation, "snap"));
 	const std::string Journal = PathOf(GenerationName(Generation, "log"));
-	if (!Files.Append(Journal, Buffer.data(), Buffer.size()) || !Files.Flush(Journal))
+	if (!WriteSnapshot(Temporary, Generation, TimeMs))
+	{
+		Files.Remove(Temporary);
+		return false;
+	}
+	if (!Files.Rename(Temporary, Final))
+	{
+		// The old journal can only go on when the new snapshot is certainly not there, because whoever reads the
+		// folder next starts from the newest snapshot and looks at no older journal.
+		Found.clear();
+		bCanAppend &= ListGenerations(Found, nullptr) && !Found.contains(Generation);
+		Files.Remove(Temporary);
+		return false;
+	}
+	bCanAppend = false;
+	Bytes Begin;
+	WriteFrame(Begin, {FrameType::JournalBegin, At.Sequence, At.Chain, TimeMs, 0}, BeginBody(Generation));
+	if (!Files.Flush(Final) || !Files.Append(Journal, Begin.data(), Begin.size()) || !Files.Flush(Journal))
 	{
 		return false;
 	}
 	RemoveOldGenerations(Current);
 	Current = Generation;
 	bCanAppend = true;
-	SnapshotBytes = Written;
-	JournalBytes = Buffer.size();
+	JournalBytes = Begin.size();
 	return true;
 }
 
 void Store::RemoveOldGenerations(std::uint64_t Oldest)
 {
 	std::map<std::uint64_t, GenerationFiles> Found;
-	std::vector<std::string> Leftovers;
-	if (!ListGenerations(Found, &Leftovers))
+	if (!ListGenerations(Found, nullptr))
 	{
 		return;
 	}
@@ -655,10 +673,6 @@ void Store::RemoveOldGenerations(std::uint64_t Oldest)
 		{
 			Files.Remove(PathOf(GenerationName(Generation, "log")));
 		}
-	}
-	for (const std::string& Name : Leftovers)
-	{
-		Files.Remove(PathOf(Name));
 	}
 }
 

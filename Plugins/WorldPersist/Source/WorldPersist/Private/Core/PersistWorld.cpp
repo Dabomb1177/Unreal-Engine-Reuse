@@ -27,23 +27,30 @@ const Part* FindPart(const PartList& Parts, NameId Slot, TypeId Type)
 	return Found == Parts.end() ? nullptr : &*Found;
 }
 
-bool EncodeParts(PartList Parts, Bytes& Target)
+bool EncodeParts(const PartList& Parts, Bytes& Target)
 {
-	std::sort(Parts.begin(), Parts.end(), PartBefore);
-	ByteWriter To(Target);
-	To.Varint(Parts.size());
+	std::vector<const Part*> Sorted;
+	Sorted.reserve(Parts.size());
 	for (const Part& P : Parts)
 	{
+		Sorted.push_back(&P);
+	}
+	std::sort(Sorted.begin(), Sorted.end(), [](const Part* L, const Part* R) { return PartBefore(*L, *R); });
+	ByteWriter To(Target);
+	To.Varint(Parts.size());
+	for (std::size_t I = 0; I < Sorted.size(); ++I)
+	{
+		const Part& P = *Sorted[I];
 		To.U32(P.Slot);
 		To.U64(P.Type);
 		To.Varint(P.Version);
-		if (!P.Fields.IsStruct() || !Encode(P.Fields, Target))
+		const bool bTwice = I > 0 && !PartBefore(*Sorted[I - 1], P);
+		if (bTwice || !P.Fields.IsStruct() || !Encode(P.Fields, Target))
 		{
 			return false;
 		}
 	}
-	return Parts.size() <= MaxParts
-		&& std::adjacent_find(Parts.begin(), Parts.end(), [](const Part& L, const Part& R) { return !PartBefore(L, R); }) == Parts.end();
+	return Parts.size() <= MaxParts;
 }
 
 bool DecodeParts(ByteReader& From, PartList& Parts)
@@ -273,8 +280,8 @@ Registration PersistentWorld::Register(const ObjectInfo& Info, const PartList& D
 	Registration Result;
 	const Key Where = ObjectKey(Info);
 	const auto Existing = LiveIndex.find(Where);
-	Bytes Encoded;
-	if (Info.Id.IsNull() || !EncodeParts(Defaults, Encoded) || (Now && !EncodeParts(*Now, Encoded)))
+	Bytes Encoded, Unused;
+	if (Info.Id.IsNull() || !EncodeParts(Defaults, Encoded) || (Now && !EncodeParts(*Now, Unused)))
 	{
 		Result.Note = Info.Id.IsNull() ? "the id is empty" : "the values are too large or name a part twice";
 		return Result;
@@ -325,8 +332,7 @@ Registration PersistentWorld::Register(const ObjectInfo& Info, const PartList& D
 	L.bInUse = true;
 	L.Info = Info;
 	L.bReadOnly = Result.bReadOnly;
-	// The defaults alone: Encoded may also hold the live values.
-	EncodeParts(Defaults, L.Defaults);
+	L.Defaults.assign(Encoded.begin(), Encoded.end()); // A copy, because it takes no more memory than needed.
 	LiveIndex[Where] = Index;
 	Absent.erase(Info.Id);
 	Result.Object = MakeHandle(Index, L.Generation);
@@ -703,11 +709,8 @@ bool PersistentWorld::MarkDirty(Handle Object)
 	const std::size_t Index = static_cast<std::uint32_t>(Object);
 	if (Phase == PhaseType::Copying)
 	{
-		if (L->bVisited)
-		{
-			L->bBusy = true; // The cut will look at it once more.
-		}
-		else if (!L->bReadOnly)
+		// Once it was visited, only the cut looks at it again.
+		if (!L->bVisited && !L->bReadOnly)
 		{
 			Enqueue(Index);
 		}
@@ -780,6 +783,7 @@ bool PersistentWorld::Submit(Handle Object, const PartList& Current)
 	Bytes Content;
 	if (!EncodeRecord(Record, Content))
 	{
+		L->bHasFingerprint = false;
 		return false;
 	}
 	L->bDirty = false;
@@ -795,6 +799,23 @@ bool PersistentWorld::Submit(Handle Object, const PartList& Current)
 	SetEntry(Where, &Record, std::move(Content));
 	ShareNames(L->Info.Where, Record);
 	return true;
+}
+
+void PersistentWorld::KeepUnfit(Handle Object, const PartList& Unfit)
+{
+	Live* L = FindLive(Object);
+	for (std::size_t I = 0; L && I < Unfit.size(); ++I)
+	{
+		const Part& P = Unfit[I];
+		if (Part* Known = const_cast<Part*>(FindPart(L->Unknown, P.Slot, P.Type)))
+		{
+			KeepFields(Known->Fields, P.Fields);
+		}
+		else
+		{
+			L->Unknown.push_back({P.Slot, P.Type, Schema.CurrentVersion(P.Type), false, P.Fields});
+		}
+	}
 }
 
 bool PersistentWorld::Audit(Handle Object, std::uint64_t Fingerprint)
@@ -820,28 +841,14 @@ bool PersistentWorld::BeginGather()
 	Queue.clear();
 	QueueAt = 0;
 	UnstableCount = 0;
-	// Objects that kept changing last time go last, which leaves them less time to change again.
-	std::vector<std::size_t> Late;
 	for (std::size_t I = 0; I < Slots.size(); ++I)
 	{
 		Live& L = Slots[I];
 		L.bQueued = L.bVisited = false;
 		if (L.bInUse && !L.bReadOnly && (L.bDirty || L.Info.Track == Tracking::Automatic))
 		{
-			if (L.bBusy)
-			{
-				Late.push_back(I);
-			}
-			else
-			{
-				Enqueue(I);
-			}
+			Enqueue(I);
 		}
-		L.bBusy = false;
-	}
-	for (const std::size_t I : Late)
-	{
-		Enqueue(I);
 	}
 	return true;
 }

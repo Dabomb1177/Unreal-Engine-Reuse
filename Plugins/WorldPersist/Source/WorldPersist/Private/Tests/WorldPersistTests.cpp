@@ -14,6 +14,7 @@
 #include "Misc/Paths.h"
 #include "UObject/Package.h"
 #include "WorldPersistComponent.h"
+#include "WorldPersistFiles.h"
 #include "WorldPersistSettings.h"
 #include "WorldPersistTestActors.h"
 
@@ -293,6 +294,72 @@ bool FWorldPersistTravelTest::RunTest(const FString& Parameters)
 	Chest->Gold = 10; // Its default. Compared with 77 this would be a change.
 	Session.Persist->StartWorld(*Session.World);
 	TestEqual(TEXT("the default value counts too"), Chest->Gold, 10);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FWorldPersistPlayerStateTest, "Reuse.WorldPersist.CopiedMoneyIsNotCountedTwice",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FWorldPersistPlayerStateTest::RunTest(const FString& Parameters)
+{
+	const FWorldPersistTestFolder Folder;
+	FWorldPersistTestSession Session(TEXT("PlayerStates"));
+	const auto NewState = [&Session](int32 Gold)
+	{
+		AWorldPersistTestPlayerState* State = Session.World->SpawnActor<AWorldPersistTestPlayerState>();
+		State->Gold = Gold;
+		Session.Persist->SetPlayerKey(State, TEXT("ann"));
+		Session.Persist->Tick(0.f);
+		return State;
+	};
+	AWorldPersistTestPlayerState* First = NewState(0);
+	TestTrue(TEXT("saved"), First->Persist->IsTracked());
+	First->Gold = 50;
+	First->Destroy();
+	// The game's CopyProperties copied the gold, as it does in a seamless travel.
+	AWorldPersistTestPlayerState* Copy = NewState(50);
+	TestEqual(TEXT("counted once"), Copy->Gold, 50);
+	Copy->Destroy();
+	TestEqual(TEXT("not copied, but not lost"), NewState(0)->Gold, 50);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FWorldPersistFilesTest, "Reuse.WorldPersist.FilesDoWhatTheCoreExpects",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FWorldPersistFilesTest::RunTest(const FString& Parameters)
+{
+	using namespace reuse::worldpersist;
+	const FWorldPersistTestFolder Folder;
+	const FString Root = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir()) / FWorldPersistTestFolder::Name;
+	FWorldPersistFiles Files(Root);
+	const Bytes First = {1, 2, 3}, Second = {4, 5}, Both = {1, 2, 3, 4, 5};
+	Bytes Found;
+	std::vector<std::string> Names;
+	TestTrue(TEXT("a missing folder is empty"), Files.List("slots", Names) && Names.empty());
+	TestTrue(TEXT("a missing file"), Files.Read("slots/a/1.log", Found) == IFileSystem::ReadStatus::Missing);
+	TestFalse(TEXT("flushing makes no file"), Files.Flush("slots/a/1.log"));
+
+	TestTrue(TEXT("append"), Files.Append("slots/a/1.log", First.data(), First.size()) && Files.Append("slots/a/1.log", Second.data(), Second.size()));
+	TestTrue(TEXT("flush"), Files.Flush("slots/a/1.log"));
+	TestTrue(TEXT("read"), Files.Read("slots/a/1.log", Found) == IFileSystem::ReadStatus::Ok && Found == Both);
+	TestTrue(TEXT("rename"), Files.Rename("slots/a/1.log", "slots/a/2.log"));
+	TestTrue(TEXT("the old name is gone"), Files.List("slots/a", Names) && Names == std::vector<std::string>{"2.log"});
+	TestTrue(TEXT("folders are listed"), Files.List("slots", Names) && Names == std::vector<std::string>{"a"});
+
+	Files.Append("slots/a/1.log", First.data(), First.size());
+	TestFalse(TEXT("rename replaces nothing"), Files.Rename("slots/a/1.log", "slots/a/2.log"));
+	TestTrue(TEXT("still the same"), Files.Read("slots/a/2.log", Found) == IFileSystem::ReadStatus::Ok && Found == Both);
+
+	AddExpectedError(TEXT("Nothing is loaded or saved"));
+	{
+		FWorldPersistFiles Other(Root);
+		TestFalse(TEXT("one at a time"), Other.List("slots", Names) || Other.Append("slots/a/1.log", First.data(), First.size()));
+		TestTrue(TEXT("not mistaken for missing"), Other.Read("slots/a/9.log", Found) == IFileSystem::ReadStatus::Failed);
+	}
+
+	TestTrue(TEXT("remove"), Files.Remove("slots/a/1.log") && Files.Remove("slots/a/2.log") && Files.Remove("slots/a/2.log"));
+	TestTrue(TEXT("no empty folder is left"), Files.List("slots", Names) && Names.empty());
 	return true;
 }
 

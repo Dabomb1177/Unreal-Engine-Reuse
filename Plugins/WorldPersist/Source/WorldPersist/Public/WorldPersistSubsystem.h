@@ -6,6 +6,9 @@
 #include "Core/PersistWorld.h"
 #include "Subsystems/GameInstanceSubsystem.h"
 #include "WorldPersistTypes.h"
+
+#include <map>
+
 #include "WorldPersistSubsystem.generated.h"
 
 class APlayerState;
@@ -72,7 +75,10 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "World Persist")
 	void SetPlayerKey(APlayerState* Player, const FString& Key);
 
-	/** Where saves go, relative to the project's Saved folder. Call it before the first map starts. Give each server on one machine its own. */
+	/**
+	 * Where saves go, relative to the project's Saved folder. Call it before the first map starts. Give each server on
+	 * one machine its own: only the first that uses a folder can load and save.
+	 */
 	UFUNCTION(BlueprintCallable, Category = "World Persist")
 	void SetFolder(const FString& Folder);
 
@@ -163,6 +169,11 @@ private:
 	TArray<TWeakObjectPtr<UWorldPersistComponent>> WaitingPlayers;
 	TArray<TWeakObjectPtr<UWorldPersistComponent>> Restored;
 	TMap<TWeakObjectPtr<APlayerState>, FString> PlayerKeys;
+	/** The same by the engine's number for a player, which a seamless travel copies to their new player state. */
+	TMap<int32, FString> PlayerKeysByNumber;
+	/** The player states that were saved in this process, and how many worlds had been loaded by then. */
+	std::map<reuse::worldpersist::ObjectId, int32> PlayerStates;
+	int32 LoadedWorlds = 0;
 	/** The world that was started last, as long as it goes on. */
 	TWeakObjectPtr<UWorld> Playing;
 	/** Levels that were there before their world started. */
@@ -193,4 +204,5 @@ private:
 	bool bAway = true;
 	bool bReportMissing = false;
 	bool bPlayerNameWarned = false;
+	bool bLevelInstanceWarned = false;
 };

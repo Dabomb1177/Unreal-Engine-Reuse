@@ -1,14 +1,15 @@
 #include "WorldPersistMigrations.h"
 
 #include "WorldPersistLog.h"
-#include "WorldPersistSettings.h"
 #include "WorldPersistText.h"
 
 namespace
 {
-TArray<TFunction<void(reuse::worldpersist::SchemaRegistry&)>>& AddedSteps()
+using FStep = TFunction<void(reuse::worldpersist::SchemaRegistry&)>;
+
+TArray<FStep>& AddedSteps()
 {
-	static TArray<TFunction<void(reuse::worldpersist::SchemaRegistry&)>> Steps;
+	static TArray<FStep> Steps;
 	return Steps;
 }
 
@@ -53,7 +54,7 @@ void AddStep(reuse::worldpersist::SchemaRegistry& Schema, const FWorldPersistMig
 		}
 		else
 		{
-			UE_LOG(LogWorldPersist, Error, TEXT("Project settings: the old default of %s.%s, \"%s\", does not fit its type."), *Step.Type, *Step.Field, *Step.Value);
+			UE_LOG(LogWorldPersist, Error, TEXT("Migration: the old default of %s.%s, \"%s\", does not fit its type."), *Step.Type, *Step.Field, *Step.Value);
 		}
 		break;
 	}
@@ -63,18 +64,112 @@ void AddStep(reuse::worldpersist::SchemaRegistry& Schema, const FWorldPersistMig
 	case EWorldPersistMigrationKind::RenameActor: Schema.RenameObject(ObjectId::FromName(Type, Field), ObjectId::FromName(Type, NewName)); break;
 	}
 }
+
+FWorldPersistMigration NewStep(EWorldPersistMigrationKind Kind, const FString& Type, int32 FromVersion)
+{
+	FWorldPersistMigration Step;
+	Step.Kind = Kind;
+	Step.Type = Type;
+	Step.FromVersion = FromVersion;
+	return Step;
 }
 
-void FWorldPersistMigrations::Add(TFunction<void(reuse::worldpersist::SchemaRegistry&)> Steps)
+void Remember(const FWorldPersistMigration& Step)
 {
-	AddedSteps().Add(MoveTemp(Steps));
+	AddedSteps().Add([Step](reuse::worldpersist::SchemaRegistry& Schema) { AddStep(Schema, Step); });
+}
+}
+
+void FWorldPersistMigrations::RenameField(const FString& Type, int32 FromVersion, const FString& Field, const FString& NewName)
+{
+	FWorldPersistMigration Step = NewStep(EWorldPersistMigrationKind::RenameField, Type, FromVersion);
+	Step.Field = Field;
+	Step.NewName = NewName;
+	Remember(Step);
+}
+
+void FWorldPersistMigrations::RetypeField(const FString& Type, int32 FromVersion, const FString& Field, EWorldPersistFieldType NewType)
+{
+	FWorldPersistMigration Step = NewStep(EWorldPersistMigrationKind::RetypeField, Type, FromVersion);
+	Step.Field = Field;
+	Step.NewType = NewType;
+	Remember(Step);
+}
+
+void FWorldPersistMigrations::SplitField(const FString& Type, int32 FromVersion, const FString& Field, const TArray<FString>& NewFields, const FString& Separator)
+{
+	FWorldPersistMigration Step = NewStep(EWorldPersistMigrationKind::SplitField, Type, FromVersion);
+	Step.Field = Field;
+	Step.NewFields = NewFields;
+	Step.Separator = Separator;
+	Remember(Step);
+}
+
+void FWorldPersistMigrations::MergeFields(const FString& Type, int32 FromVersion, const TArray<FString>& OldFields, const FString& NewName, const FString& Separator)
+{
+	FWorldPersistMigration Step = NewStep(EWorldPersistMigrationKind::MergeFields, Type, FromVersion);
+	Step.OldFields = OldFields;
+	Step.NewName = NewName;
+	Step.Separator = Separator;
+	Remember(Step);
+}
+
+void FWorldPersistMigrations::KeepOldDefault(const FString& Type, int32 FromVersion, const FString& Field, EWorldPersistFieldType ValueType, const FString& OldDefault)
+{
+	FWorldPersistMigration Step = NewStep(EWorldPersistMigrationKind::KeepOldDefault, Type, FromVersion);
+	Step.Field = Field;
+	Step.NewType = ValueType;
+	Step.Value = OldDefault;
+	Remember(Step);
+}
+
+void FWorldPersistMigrations::DropField(const FString& Type, int32 FromVersion, const FString& Field)
+{
+	FWorldPersistMigration Step = NewStep(EWorldPersistMigrationKind::DropField, Type, FromVersion);
+	Step.Field = Field;
+	Remember(Step);
+}
+
+void FWorldPersistMigrations::Custom(const FString& Type, int32 FromVersion, TFunction<bool(FWorldPersistData&)> Step)
+{
+	AddedSteps().Add([Type = WorldPersistToUtf8(Type), From = uint32(FMath::Max(FromVersion, 0)), Step = MoveTemp(Step)](reuse::worldpersist::SchemaRegistry& Schema)
+	{
+		Schema.Custom(Type, From, [Step](reuse::worldpersist::Value& Fields)
+		{
+			FWorldPersistData Data;
+			Data.Content = Fields;
+			const bool bDone = Step(Data);
+			Fields = Data.Content;
+			return bDone;
+		});
+	});
+}
+
+void FWorldPersistMigrations::Nothing(const FString& Type, int32 FromVersion)
+{
+	Remember(NewStep(EWorldPersistMigrationKind::Nothing, Type, FromVersion));
+}
+
+void FWorldPersistMigrations::RenameClass(const FString& OldPath, const FString& NewPath)
+{
+	FWorldPersistMigration Step = NewStep(EWorldPersistMigrationKind::RenameClass, OldPath, 1);
+	Step.NewName = NewPath;
+	Remember(Step);
+}
+
+void FWorldPersistMigrations::RenameActor(const FString& Map, const FString& OldName, const FString& NewName)
+{
+	FWorldPersistMigration Step = NewStep(EWorldPersistMigrationKind::RenameActor, Map, 1);
+	Step.Field = OldName;
+	Step.NewName = NewName;
+	Remember(Step);
 }
 
 void FWorldPersistMigrations::Collect(reuse::worldpersist::SchemaRegistry& Schema)
 {
-	for (const TFunction<void(reuse::worldpersist::SchemaRegistry&)>& Steps : AddedSteps())
+	for (const FStep& Step : AddedSteps())
 	{
-		Steps(Schema);
+		Step(Schema);
 	}
 	for (const FWorldPersistMigration& Step : GetDefault<UWorldPersistSettings>()->Migrations)
 	{

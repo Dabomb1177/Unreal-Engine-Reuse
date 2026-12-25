@@ -199,10 +199,10 @@ const FWorldPersistReflection::FPlan& FWorldPersistReflection::PlanFor(const USt
 	{
 		bAnyMarked = It->HasAnyPropertyFlags(CPF_SaveGame);
 	}
-	for (TFieldIterator<FProperty> It(Struct, bClass ? EFieldIterationFlags::None : EFieldIterationFlags::Default); It; ++It)
+	for (TFieldIterator<FProperty> It(Struct); It; ++It)
 	{
 		// Inside a saved struct everything is saved, unless its author chose.
-		if (!bAnyMarked || It->HasAnyPropertyFlags(CPF_SaveGame))
+		if ((!bClass || It->GetOwnerStruct() == Struct) && (!bAnyMarked || It->HasAnyPropertyFlags(CPF_SaveGame)))
 		{
 			Plan->Properties.Add(*It);
 			Plan->Names.Add(IdOfText(It->GetAuthoredName()));
@@ -479,20 +479,26 @@ void FWorldPersistReflection::ReadPointer(const UObject* Object, const FPlace& P
 
 void FWorldPersistReflection::ReadNative(const FProperty* Property, const void* Data, const FPlace& Place, ValueSink& Sink)
 {
+	// The same steps as in the engine's own save games: see SaveGameToMemory and LoadGameFromMemory.
 	if (CurrentVersions.empty())
 	{
 		TArray<uint8> Written;
-		FMemoryWriter To(Written);
+		FMemoryWriter To(Written, /*bIsPersistent*/ true);
 		FPackageFileVersion Engine = GPackageFileUEVersion;
+		int32 Format = ECustomVersionSerializationFormat::Latest;
 		To << Engine;
+		To << Format;
 		FCustomVersionContainer Custom = FCurrentCustomVersions::GetAll();
-		Custom.Serialize(To);
+		Custom.Serialize(To, ECustomVersionSerializationFormat::Latest);
 		CurrentVersions.assign(Written.GetData(), Written.GetData() + Written.Num());
 	}
-	uint64 Versions = Memory.Share(Place.Where, CurrentVersions);
+	if (!Memory.FindShared(Place.Where, CurrentVersionsId))
+	{
+		CurrentVersionsId = Memory.Share(Place.Where, CurrentVersions);
+	}
 	TArray<uint8> Written;
-	FMemoryWriter To(Written);
-	To << Versions;
+	FMemoryWriter To(Written, /*bIsPersistent*/ true);
+	To << CurrentVersionsId;
 	FObjectAndNameAsStringProxyArchive Proxy(To, false);
 	Proxy.ArIsSaveGame = true;
 	Proxy.ArNoDelta = true;
@@ -512,6 +518,7 @@ void FWorldPersistReflection::Apply(UWorldPersistComponent& Component, const Par
 		const auto Found = std::find_if(Parts.begin(), Parts.end(), [=](const Part& Each) { return Each.Slot == Slot && Each.Type == Type; });
 		return Found != Parts.end() ? &Found->Fields : nullptr;
 	};
+	PartList Left;
 	// Custom data last, so that it finds all variables in place.
 	TArray<TPair<UObject*, const Value*>> Custom;
 	ForEachObject(Component, [&](UObject& Object, UObject*, NameId Slot)
@@ -520,7 +527,11 @@ void FWorldPersistReflection::Apply(UWorldPersistComponent& Component, const Par
 		{
 			if (const Value* Fields = FindPart(Slot, Plan.Type))
 			{
-				WriteFields(Plan, &Object, FPlace{Owner, Where, Plan.Type}.Inside(Slot), *Fields, &Object);
+				Value Unusable = WriteFields(Plan, &Object, FPlace{Owner, Where, Plan.Type}.Inside(Slot), *Fields, &Object);
+				if (!Unusable.Fields().empty())
+				{
+					Left.push_back({Slot, Plan.Type, 1, false, std::move(Unusable)});
+				}
 			}
 		});
 		if (const Value* Fields = bWithTransform ? FindPart(Slot, MakeLongId(TransformType)) : nullptr)
@@ -546,6 +557,7 @@ void FWorldPersistReflection::Apply(UWorldPersistComponent& Component, const Par
 			Custom.Add({&Object, Fields});
 		}
 	});
+	Memory.KeepUnfit(Owner, Left);
 	for (const TPair<UObject*, const Value*>& Each : Custom)
 	{
 		FWorldPersistData Data;
@@ -559,8 +571,9 @@ void FWorldPersistReflection::Apply(UWorldPersistComponent& Component, const Par
 	}
 }
 
-void FWorldPersistReflection::WriteFields(const FPlan& Plan, void* Container, const FPlace& Place, const Value& Fields, UObject* Changed)
+Value FWorldPersistReflection::WriteFields(const FPlan& Plan, void* Container, const FPlace& Place, const Value& Fields, UObject* Changed)
 {
+	Value Left = Value::MakeStruct();
 	for (int32 i = 0; i < Plan.Properties.Num(); ++i)
 	{
 		const FProperty* Property = Plan.Properties[i];
@@ -570,8 +583,17 @@ void FWorldPersistReflection::WriteFields(const FPlan& Plan, void* Container, co
 			continue;
 		}
 		const FPlace Here = Place.Inside(Plan.Names[i]);
+		const FStructProperty* Struct = Property->ArrayDim == 1 && Saved->IsStruct() ? CastField<FStructProperty>(Property) : nullptr;
 		bool bFits = true;
-		if (Property->ArrayDim == 1)
+		if (Struct && !IsNativeStruct(Struct))
+		{
+			Value Inner = WriteFields(PlanFor(Struct->Struct), Property->ContainerPtrToValuePtr<void>(Container), Here, *Saved, nullptr);
+			if (!Inner.Fields().empty())
+			{
+				Left.Set(Plan.Names[i], std::move(Inner));
+			}
+		}
+		else if (Property->ArrayDim == 1)
 		{
 			bFits = WriteProperty(Property, Property->ContainerPtrToValuePtr<void>(Container), Here, *Saved);
 		}
@@ -584,13 +606,19 @@ void FWorldPersistReflection::WriteFields(const FPlan& Plan, void* Container, co
 		}
 		if (!bFits)
 		{
-			UE_LOG(LogWorldPersist, Warning, TEXT("The saved value of %s does not fit and was left out. If you changed its type, add a migration."), *Property->GetPathName());
+			Left.Set(Plan.Names[i], *Saved);
+			if (const FString Path = Property->GetPathName(); !Unfit.Contains(Path))
+			{
+				Unfit.Add(Path);
+				UE_LOG(LogWorldPersist, Warning, TEXT("A saved value of %s does not fit. It stays in the save until the variable changes. If you changed its type, add a migration."), *Path);
+			}
 		}
 		if (Changed && Property->HasAnyPropertyFlags(CPF_Net))
 		{
 			MARK_PROPERTY_DIRTY(Changed, Property);
 		}
 	}
+	return Left;
 }
 
 bool FWorldPersistReflection::WriteProperty(const FProperty* Property, void* Data, const FPlace& Place, const Value& Saved)
@@ -802,7 +830,7 @@ bool FWorldPersistReflection::WriteNative(const FProperty* Property, void* Data,
 		return false;
 	}
 	const TArray<uint8> Written(Content->data(), int32(Content->size()));
-	FMemoryReader From(Written);
+	FMemoryReader From(Written, /*bIsPersistent*/ true);
 	uint64 VersionId = 0;
 	From << VersionId;
 	TSharedPtr<FVersions> Versions = ReadVersions.FindRef(VersionId);
@@ -814,10 +842,12 @@ bool FWorldPersistReflection::WriteNative(const FProperty* Property, void* Data,
 			return false;
 		}
 		const TArray<uint8> Table(Shared->data(), int32(Shared->size()));
-		FMemoryReader FromTable(Table);
+		FMemoryReader FromTable(Table, /*bIsPersistent*/ true);
 		Versions = MakeShared<FVersions>();
+		int32 Format = 0;
 		FromTable << Versions->Engine;
-		Versions->Custom.Serialize(FromTable);
+		FromTable << Format;
+		Versions->Custom.Serialize(FromTable, ECustomVersionSerializationFormat::Type(Format));
 		ReadVersions.Add(VersionId, Versions);
 	}
 	From.SetUEVer(Versions->Engine);

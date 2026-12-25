@@ -170,7 +170,10 @@ public:
 	bool MarkDirty(Handle Object);
 	/** False when nothing changed since the last look; the look is then complete. */
 	bool NeedsCapture(Handle Object, std::uint64_t Fingerprint);
+	/** Fails when the object is too large to be read again. Its last record then stays, and NeedsCapture asks again. */
 	bool Submit(Handle Object, const PartList& Current);
+	/** Saved fields that did not fit into the object. They stay in the save until the object has a value of its own there. */
+	void KeepUnfit(Handle Object, const PartList& Unfit);
 	/** For finding forgotten MarkDirty calls: false when an Explicit object changed without one. */
 	bool Audit(Handle Object, std::uint64_t Fingerprint);
 
@@ -207,13 +210,11 @@ private:
 		bool bDirty = false;
 		bool bQueued = false;
 		bool bVisited = false;
-		/** Changed again during the last gather, so it is looked at late in the next one. */
-		bool bBusy = false;
 		bool bHasFingerprint = false;
 		std::uint64_t Fingerprint = 0;
 		/** The defaults, encoded because there are thousands of them. */
 		Bytes Defaults;
-		/** Saved fields and parts that this version of the game does not have. */
+		/** Saved fields and parts that this version of the game does not have or cannot use. */
 		PartList Unknown;
 		std::unordered_map<std::uint64_t, ObjectId> References;
 	};

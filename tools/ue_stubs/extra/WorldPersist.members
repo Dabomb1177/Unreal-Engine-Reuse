@@ -1,0 +1,9 @@
+AActor: bool IsNetStartupActor() const; bool IsChildActor() const;
+UObject: UObject* GetArchetype() const;
+USceneComponent: FTransform GetRelativeTransform() const; void SetRelativeTransform(const FTransform&, bool = false, struct FHitResult* = nullptr, int = 0); uint8 Mobility;
+UWorld: bool IsPartitionedWorld() const;
+UGameInstance: void InitializeStandalone(const FName = NAME_None, class UPackage* = nullptr); virtual void Shutdown();
+UScriptStruct: int32 StructFlags;
+FArchive: void SetUEVer(struct FPackageFileVersion); void SetCustomVersions(const class FCustomVersionContainer&);
+FTransform: bool Equals(const FTransform&, double = 1.e-4) const;
+FActorSpawnParameters: uint8 bDeferConstruction : 1;
