@@ -8,13 +8,38 @@
 #include "GameFramework/Actor.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
+#include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
+#include "Materials/MaterialInterface.h"
 #include "NavigationSystem.h"
-#include "Navigation/PathFollowingComponent.h"
 
 namespace AntiStuck
 {
 using namespace reuse::antistuck;
+
+namespace
+{
+/** Only a visible thing that is opaque all over hides what is behind it: no glass, fences or invisible walls. */
+bool Hides(const UPrimitiveComponent& Component)
+{
+	const AActor* Owner = Component.GetOwner();
+	const int32 NumMaterials = Component.GetNumMaterials();
+	if (!Component.IsVisible() || (Owner && Owner->IsHidden()) || NumMaterials == 0
+		|| Cast<APawn>(Component.GetAttachmentRootActor())) // Or what a character carries.
+	{
+		return false;
+	}
+	for (int32 I = 0; I < NumMaterials; ++I)
+	{
+		const UMaterialInterface* Material = Component.GetMaterial(I);
+		if (Material && Material->GetBlendMode() != BLEND_Opaque)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+}
 
 FVector FeetOf(const ACharacter& Character)
 {
@@ -40,20 +65,27 @@ void FindCharacters(const ACharacter& Self, const FVector& Feet, float Reach, FC
 	}
 }
 
-FSurroundings::FSurroundings(const ACharacter& InCharacter, const UPathFollowingComponent* InPathFollowing, UAntiStuckSubsystem& InShared)
-	: Self(InCharacter), PathFollowing(InPathFollowing), Shared(InShared) {}
+FSurroundings::FSurroundings(const ACharacter& InCharacter, const FNavPathSharedPtr& InPath, UAntiStuckSubsystem& InShared)
+	: Self(InCharacter), Path(InPath), Shared(InShared) {}
 
-SweepHit FSurroundings::Sweep(const Vec& From, const Vec& To, double Radius, double Height, bool bCharacters)
+void FSurroundings::GetCollision(bool bCharacters, FCollisionQueryParams& Params, FCollisionResponseParams& Response) const
 {
 	const UCapsuleComponent* Capsule = Self.GetCapsuleComponent();
-	const FCollisionQueryParams Params(FName(TEXT("AntiStuck")), false, &Self);
-	FCollisionResponseParams Response;
-	Response.CollisionResponse = Capsule->GetCollisionResponseToChannels();
+	Capsule->InitSweepCollisionParams(Params, Response);
+	Params.AddIgnoredActor(&Self);
 	if (!bCharacters)
 	{
 		Response.CollisionResponse.SetResponse(ECC_Pawn, ECR_Ignore);
 		Response.CollisionResponse.SetResponse(Capsule->GetCollisionObjectType(), ECR_Ignore);
 	}
+}
+
+SweepHit FSurroundings::Sweep(const Vec& From, const Vec& To, double Radius, double Height, bool bCharacters)
+{
+	Shared.Spend(1);
+	FCollisionQueryParams Params(FName(TEXT("AntiStuck")), false);
+	FCollisionResponseParams Response;
+	GetCollision(bCharacters, Params, Response);
 	const FVector Start = ToUnreal(From.Up(0.5 * Height));
 	FVector End = ToUnreal(To.Up(0.5 * Height));
 	if ((End - Start).SizeSquared() < 0.01)
@@ -63,7 +95,7 @@ SweepHit FSurroundings::Sweep(const Vec& From, const Vec& To, double Radius, dou
 	FHitResult Hit;
 	SweepHit Result;
 	Result.bHit = Self.GetWorld()->SweepSingleByChannel(Hit, Start, End, FQuat::Identity,
-		Capsule->GetCollisionObjectType(), FCollisionShape::MakeCapsule(static_cast<float>(Radius), static_cast<float>(0.5 * Height)),
+		Self.GetCapsuleComponent()->GetCollisionObjectType(), FCollisionShape::MakeCapsule(static_cast<float>(Radius), static_cast<float>(0.5 * Height)),
 		Params, Response);
 	if (Result.bHit)
 	{
@@ -77,15 +109,19 @@ SweepHit FSurroundings::Sweep(const Vec& From, const Vec& To, double Radius, dou
 
 bool FSurroundings::FindFloor(const Vec& Feet, double Up, double Down, Vec& Floor)
 {
-	const UCapsuleComponent* Capsule = Self.GetCapsuleComponent();
-	const FCollisionQueryParams Params(FName(TEXT("AntiStuck")), false, &Self);
+	Shared.Spend(1);
+	FCollisionQueryParams Params(FName(TEXT("AntiStuck")), false);
 	FCollisionResponseParams Response;
-	Response.CollisionResponse = Capsule->GetCollisionResponseToChannels();
-	Response.CollisionResponse.SetResponse(ECC_Pawn, ECR_Ignore);
-	Response.CollisionResponse.SetResponse(Capsule->GetCollisionObjectType(), ECR_Ignore);
+	GetCollision(false, Params, Response);
+	if (Self.GetCharacterMovement()->MovementMode == MOVE_NavWalking)
+	{
+		// In this mode the capsule passes through the world, but there is a floor all the same.
+		Response.CollisionResponse.SetResponse(ECC_WorldStatic, ECR_Block);
+		Response.CollisionResponse.SetResponse(ECC_WorldDynamic, ECR_Block);
+	}
 	FHitResult Hit;
 	if (!Self.GetWorld()->LineTraceSingleByChannel(Hit, ToUnreal(Feet.Up(Up)), ToUnreal(Feet.Up(-Down)),
-			Capsule->GetCollisionObjectType(), Params, Response)
+			Self.GetCapsuleComponent()->GetCollisionObjectType(), Params, Response)
 		|| Hit.bStartPenetrating || Hit.ImpactNormal.Z < Self.GetCharacterMovement()->GetWalkableFloorZ())
 	{
 		return false;
@@ -96,9 +132,9 @@ bool FSurroundings::FindFloor(const Vec& Feet, double Up, double Down, Vec& Floo
 
 int FSurroundings::FindNeighbours(const Vec& Feet, double Reach, Neighbour* Found, int Max)
 {
+	Shared.Spend(1);
 	FCharacters Others;
 	FindCharacters(Self, ToUnreal(Feet), static_cast<float>(Reach), Others);
-	const FNavPathSharedPtr Path = GetPath();
 	const int Num = FMath::Min(Max, Others.Num());
 	for (int I = 0; I < Num; ++I)
 	{
@@ -111,19 +147,14 @@ int FSurroundings::FindNeighbours(const Vec& Feet, double Reach, Neighbour* Foun
 		N.Radius = Other.GetCapsuleComponent()->GetScaledCapsuleRadius();
 		if (Component)
 		{
-			N.QueueDepth = Component->GetHelper().QueueDepth();
-			N.DistanceLeft = Component->GetHelper().DistanceLeft();
+			N.QueueDepth = Component->GetRescue().QueueDepth();
+			N.DistanceLeft = Component->GetRescue().DistanceLeft();
 		}
 		// Whoever stands close to where this one is going is there for the same reason. Others are in the way.
 		N.bParked = Other.GetVelocity().SizeSquared() < 25 && (!Component || Component->GetMotion() == EAntiStuckMotion::Standing)
-			&& (!Path.IsValid() || (OtherFeet - Path->GetEndLocation()).SizeSquared() > 300.0 * 300.0);
+			&& (!Goal.IsSet() || (OtherFeet - Goal.GetValue()).SizeSquared() > 300.0 * 300.0);
 	}
 	return Num;
-}
-
-FNavPathSharedPtr FSurroundings::GetPath() const
-{
-	return PathFollowing ? FNavPathSharedPtr(PathFollowing->GetPath()) : FNavPathSharedPtr();
 }
 
 const ANavigationData* FSurroundings::FindNav()
@@ -144,6 +175,7 @@ bool FSurroundings::HasNav()
 
 bool FSurroundings::NearestNav(const Vec& Feet, double Reach, Vec& Point)
 {
+	Shared.Spend(1);
 	const FVector Extent(Reach, Reach, FMath::Clamp(Reach, 60.0, 200.0));
 	FNavLocation Found;
 	if (!FindNav() || !NavSystem->ProjectPointToNavigation(ToUnreal(Feet), Found, Extent, Nav)
@@ -162,8 +194,9 @@ bool FSurroundings::FindRoute(const Vec& From, const Vec& To, std::vector<Vec>& 
 	{
 		return false;
 	}
+	Shared.Spend(budget::Route);
 	FSharedConstNavQueryFilter Filter; // Without a path, the default one.
-	if (const FNavPathSharedPtr Path = GetPath(); Path.IsValid())
+	if (Path.IsValid())
 	{
 		Filter = Path->GetFilter();
 	}
@@ -184,21 +217,15 @@ bool FSurroundings::FindRoute(const Vec& From, const Vec& To, std::vector<Vec>& 
 void FSurroundings::PathAhead(double Distance, std::vector<Vec>& Points)
 {
 	Points.assign(1, ToCore(FeetOf(Self)));
-	const FNavPathSharedPtr Path = GetPath();
-	if (!Path.IsValid())
+	for (int32 I = 0; I < Ahead.Num() && Distance > 0; ++I)
 	{
-		return;
-	}
-	const TArray<FNavPathPoint>& All = Path->GetPathPoints();
-	for (int32 I = static_cast<int32>(PathFollowing->GetNextPathIndex()); All.IsValidIndex(I) && Distance > 0; ++I)
-	{
-		const Vec P = ToCore(All[I].Location);
+		const Vec P = ToCore(Ahead[I]);
 		Distance -= (P - Points.back()).Length2();
 		Points.push_back(P);
 	}
 }
 
-int FSurroundings::FindViewers(Viewer* Found, int Max)
+int FSurroundings::FindEyes(Vec* Found, int Max)
 {
 	int Num = 0;
 	for (auto It = Self.GetWorld()->GetPlayerControllerIterator(); It && Num < Max; ++It)
@@ -208,7 +235,7 @@ int FSurroundings::FindViewers(Viewer* Found, int Max)
 			FVector Eye;
 			FRotator Direction;
 			Player->GetPlayerViewPoint(Eye, Direction);
-			Found[Num++] = {ToCore(Eye), ToCore(Direction.Vector())};
+			Found[Num++] = ToCore(Eye);
 		}
 	}
 	return Num;
@@ -216,13 +243,31 @@ int FSurroundings::FindViewers(Viewer* Found, int Max)
 
 bool FSurroundings::SightClear(const Vec& From, const Vec& To)
 {
-	// Characters do not hide anything reliably. Neither do things that let sight through.
 	FCollisionResponseParams Response(ECR_Block);
 	Response.CollisionResponse.SetResponse(ECC_Pawn, ECR_Ignore);
 	Response.CollisionResponse.SetResponse(ECC_PhysicsBody, ECR_Ignore);
 	Response.CollisionResponse.SetResponse(Self.GetCapsuleComponent()->GetCollisionObjectType(), ECR_Ignore);
-	return !Self.GetWorld()->LineTraceTestByChannel(ToUnreal(From), ToUnreal(To), ECC_Visibility,
-		FCollisionQueryParams(FName(TEXT("AntiStuckSight")), false, &Self), Response);
+	FCollisionQueryParams Params(FName(TEXT("AntiStuckSight")), false, &Self);
+	FHitResult Hit;
+	constexpr int32 MostLayers = 8;
+	for (int32 I = 0; I < MostLayers; ++I)
+	{
+		Shared.Spend(1);
+		if (!Self.GetWorld()->LineTraceSingleByChannel(Hit, ToUnreal(From), ToUnreal(To), ECC_Visibility, Params, Response))
+		{
+			return true;
+		}
+		const UPrimitiveComponent* InBetween = Hit.GetComponent();
+		if (InBetween && Hides(*InBetween))
+		{
+			return false;
+		}
+		if (InBetween)
+		{
+			Params.AddIgnoredComponent(InBetween);
+		}
+	}
+	return true;
 }
 
 std::string FSurroundings::ObjectName(std::uint64_t Object)
@@ -232,8 +277,6 @@ std::string FSurroundings::ObjectName(std::uint64_t Object)
 	return TCHAR_TO_UTF8(*Actor->GetActorNameOrLabel());
 }
 
-bool FSurroundings::MayPlanNow()
-{
-	return Shared.MayPlanNow();
-}
+bool FSurroundings::MayLookNow() { return Shared.GetSpent() < budget::Look; }
+bool FSurroundings::MayPlanNow() { return Shared.GetSpent() < budget::Plan; }
 }

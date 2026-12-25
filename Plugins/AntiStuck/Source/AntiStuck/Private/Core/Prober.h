@@ -15,7 +15,12 @@ struct Situation
 	Vec Goal;
 	bool bHasPath = false;
 	Vec Target;
+	/** Without a path, a route to the goal that starts at the feet. Empty when there is none. */
+	std::vector<Vec> Route;
 	double DistanceLeft = -1;
+	/** Where it last walked well. */
+	bool bHasAnchor = false;
+	Vec Anchor;
 	Body Size;
 	/** Differs between characters, so that neighbours do not all do the same. */
 	std::uint32_t Seed = 0;
@@ -31,7 +36,10 @@ public:
 
 	/** Lift is how far the lower end of the body is raised, to pass over what is lower. */
 	SweepHit Move(const Vec& From, const Vec& To, double Lift, double RadiusScale = 1);
+	/** There is room for the body here, after a step up onto what is low. */
 	bool Stands(const Vec& Feet);
+	/** There is room for all of it, so that it can drop here and does not end up on an edge beside. */
+	bool Lands(const Vec& Feet);
 	/** Walk in a straight line as the character would, over steps and drops. */
 	bool Walk(const Vec& From, const Vec& To, Vec& End);
 	/** Move a path point aside to the closest place where the whole body fits. */
@@ -49,6 +57,7 @@ public:
 	const Settings& Config;
 	/** Other characters are obstacles too. */
 	bool bCharacters = false;
+	/** Cost of the questions asked so far, in sweeps. */
 	int Sweeps = 0;
 };
 }

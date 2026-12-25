@@ -37,6 +37,7 @@ void Unsticker::Reset()
 	Watch.Reset();
 	Phase = Stage::Watching;
 	bStarted = false;
+	Seen = {};
 	Doing = Action::None;
 	Doable.reset();
 	Found.reset();
@@ -57,7 +58,8 @@ Contact Unsticker::Look(const Vec& Feet, const Vec& Heading, const Body& Size, W
 	Touch.bKnown = true;
 	const auto Move = [&](const Vec& Way, double Lift)
 	{
-		return Around.Sweep(Feet.Up(Lift), (Feet + Way).Up(Lift), Size.Radius - 1.5, Size.Height - Lift - 1.5, false);
+		const double Radius = Size.Radius - 1.5;
+		return Around.Sweep(Feet.Up(Lift), (Feet + Way).Up(Lift), Radius, std::max(Size.Height - Lift - 1.5, 2 * Radius), false);
 	};
 	const SweepHit Front = Move(Heading * 8, 2.5);
 	Touch.bInside = Front.bInside;
@@ -72,7 +74,7 @@ Contact Unsticker::Look(const Vec& Feet, const Vec& Heading, const Body& Size, W
 	{
 		const Vec To = Others[I].Feet - Feet;
 		const double Gap = To.Length2() - Size.Radius - Others[I].Radius;
-		if (To.Unit2().Dot2(Heading) < 0.3 || std::fabs(To.Z) > Size.Height
+		if (To.Unit2().Dot2(Heading) < 0.1 || std::fabs(To.Z) > Size.Height
 			|| (Touch.bWorld && Move(To.Unit2() * std::max(Gap, 1.0), Size.StepHeight).bHit))
 		{
 			continue; // Beside or behind it, or on the other side of the obstacle.
@@ -85,8 +87,12 @@ Contact Unsticker::Look(const Vec& Feet, const Vec& Heading, const Body& Size, W
 	return Touch;
 }
 
-void Unsticker::Describe(const Sample& Now, const Body& Size, Situation& Who) const
+void Unsticker::Describe(const Sample& Now, const Body& Size, World& Around, Situation& Who)
 {
+	if (!Search && (Now.bHasPath || !Now.bHasGoal || !Around.HasNav() || !Around.FindRoute(Now.Feet, Now.Goal, Route)))
+	{
+		Route.clear();
+	}
 	Who.Feet = Now.Feet;
 	Who.Heading = Now.Desired.Unit2();
 	if (Who.Heading.Length2() < 0.5)
@@ -98,8 +104,11 @@ void Unsticker::Describe(const Sample& Now, const Body& Size, Situation& Who) co
 	Who.bHasGoal = Now.bHasGoal;
 	Who.Goal = Now.Goal;
 	Who.bHasPath = Now.bHasPath;
-	Who.Target = Now.Target;
+	Who.Target = Now.bHasPath || Route.size() < 2 ? Now.Target : Route[1];
+	Who.Route = Route;
 	Who.DistanceLeft = Left;
+	Who.bHasAnchor = bHasAnchor;
+	Who.Anchor = Anchor;
 	Who.Size = Size;
 	Who.Seed = Seed;
 	Who.Where = Where;
@@ -124,7 +133,7 @@ void Unsticker::Begin(const Sample& Now, const Body& Size, World& Around, PlaceM
 	}
 
 	Situation Who;
-	Describe(Now, Size, Who);
+	Describe(Now, Size, Around, Who);
 	Found = std::make_unique<Diagnosis>(Planner(Around, Who, Config, Places).Diagnose());
 	Why = Found->Why;
 	Where = Places.Confirm(StartFeet, StartHeading, Why, Clock);
@@ -139,7 +148,8 @@ void Unsticker::Begin(const Sample& Now, const Body& Size, World& Around, PlaceM
 	{
 		// It got away and came straight back, so what seemed to work did not. Go on with the rest.
 		Here = static_cast<std::size_t>(Before - Visits.begin());
-		++Before->Returns;
+		Before->Returns += !Before->bCutShort;
+		Before->bCutShort = false;
 		if (Before->Did != Action::None)
 		{
 			Places.Learn(Where, Before->Did, false, nullptr);
@@ -158,7 +168,7 @@ void Unsticker::Begin(const Sample& Now, const Body& Size, World& Around, PlaceM
 	Watch.Reset();
 }
 
-void Unsticker::PlanNext(const Sample& Now, const Body& Size, World& Around, PlaceMemory& Places, Command& Result)
+void Unsticker::PlanNext(const Sample& Now, const Body& Size, World& Around, PlaceMemory& Places, double Dt, Command& Result)
 {
 	if (!Now.bGrounded && !bWedged)
 	{
@@ -166,16 +176,17 @@ void Unsticker::PlanNext(const Sample& Now, const Body& Size, World& Around, Pla
 	}
 	if (IsCalledOff())
 	{
-		Phase = Stage::Watching;
+		CallOff(Now, Size, Around, Places, Result);
 		return;
 	}
 	if (!Around.MayPlanNow())
 	{
+		StartTime += Dt; // Waiting for its turn is no reason to give up.
 		return;
 	}
 
 	Situation Who;
-	Describe(Now, Size, Who);
+	Describe(Now, Size, Around, Who);
 	Planner Plans(Around, Who, Config, Places);
 	if (!Search && (Now.Feet - StartFeet).Length() > 0.5 * Size.Radius && Found->Why != Cause::CrowdJam)
 	{
@@ -212,6 +223,10 @@ void Unsticker::PlanNext(const Sample& Now, const Body& Size, World& Around, Pla
 	if (Best != Action::Detour || ++Visits[Here].Detours >= Planner::DetourRounds)
 	{
 		Visits[Here].Tried |= 1u << static_cast<int>(Best);
+		if (Outcome == Verdict::Impossible && Found->Why != Cause::CrowdJam)
+		{
+			Places.RuleOut(Where, Best);
+		}
 	}
 	if (Outcome == Verdict::Impossible)
 	{
@@ -230,7 +245,7 @@ bool Unsticker::TryRelocate(Planner& Plans, Command& Result)
 {
 	Plan Next;
 	if (*Planner::Ladder(Found->Why) == Action::None || Clock - LastRelocated < BetweenRelocations
-		|| !Plans.MakeRelocation(Next))
+		|| !Plans.MakeRelocation(NextRefuge, Next))
 	{
 		return false;
 	}
@@ -254,7 +269,9 @@ void Unsticker::Act(const Sample& Now, const Body& Size, World& Around, PlaceMem
 	Result.bThroughCharacters = Course.bThroughCharacters;
 	if (bInFlight)
 	{
-		Result.What = Command::Kind::Hold;
+		// Many characters brake in the air, so it must be told to fly on.
+		Result.What = Command::Kind::Fly;
+		Result.Velocity = (Course.Way.back() - Now.Feet).Dot2(Course.Launch) > 0 ? Vec{Course.Launch.X, Course.Launch.Y, 0} : Vec{};
 		bLeftGround |= !Now.bGrounded;
 		Airtime += Dt;
 		if (bLeftGround && Now.bGrounded)
@@ -304,8 +321,9 @@ void Unsticker::Act(const Sample& Now, const Body& Size, World& Around, PlaceMem
 				BestDistance = Distance;
 				SinceCloser = 0;
 			}
-			else if ((SinceCloser += Dt) > 0.35)
+			else if ((SinceCloser += Dt) > 0.35 && Clock >= NextPeerLook)
 			{
+				NextPeerLook = Clock + 0.1;
 				const bool bPeer = Look(Now.Feet, To.Unit2(), Size, Around).bPeer;
 				if (bPeer && Config.bMaySqueeze && !Course.bThroughCharacters)
 				{
@@ -347,13 +365,22 @@ void Unsticker::Act(const Sample& Now, const Body& Size, World& Around, PlaceMem
 			Result.What = Command::Kind::Hold;
 			return;
 		}
-		if (Course.What == Action::Detour && Leg < Course.Way.size())
+		if (Course.bRoute && Leg < Course.Way.size())
 		{
-			// Only the beginning of a long route was tested, and corners of a navmesh can be too tight.
 			Situation Who;
-			Describe(Now, Size, Who);
+			Who.Feet = Now.Feet;
+			Who.Size = Size;
+			Prober Probe(Around, Who, Config);
+			Vec End;
+			const double Goal = (Now.Goal - Now.Feet).Length2();
+			if (!Now.bHasPath && Now.bHasGoal && ((Now.Goal - StartGoal).Length() > 500
+				|| (Goal < 1500 && Probe.Walk(Now.Feet, Now.Goal, End) && std::fabs(End.Z - Now.Goal.Z) < 100)))
+			{
+				break; // The goal has moved, or come into reach of a character that only walks straight.
+			}
+			// Only the beginning of a long route was tested, and corners of a navmesh can be too tight.
 			Vec& Next = Doable->Way[Leg];
-			Prober(Around, Who, Config).Fit(Next, (Next - Now.Feet).Unit2().Side());
+			Probe.Fit(Next, (Next - Now.Feet).Unit2().Side());
 		}
 	}
 	Result.bRepath = true;
@@ -431,7 +458,9 @@ void Unsticker::Verify(const Sample& Now, const Body& Size, World& Around, Place
 void Unsticker::CallOff(const Sample& Now, const Body& Size, World& Around, PlaceMemory& Places, Command& Result)
 {
 	const bool bCloser = bStartGoal && (Now.Feet - StartGoal).Length() < (StartFeet - StartGoal).Length() - Size.Radius;
-	Finish(Places, bCloser || HasPassed(Now, Size, Around), true, Result);
+	const bool bWorked = Phase != Stage::Planning && (bCloser || HasPassed(Now, Size, Around));
+	Finish(Places, bWorked, bWorked, Result);
+	Visits[Here].bCutShort = !bWorked;
 }
 
 void Unsticker::Finish(PlaceMemory& Places, bool bWorked, bool bSure, Command& Result)
@@ -512,7 +541,7 @@ void Unsticker::Wait(const Sample& Now, const Body& Size, World& Around, PlaceMe
 		return;
 	}
 	Situation Who;
-	Describe(Now, Size, Who);
+	Describe(Now, Size, Around, Who);
 	Planner Plans(Around, Who, Config, Places);
 	TryRelocate(Plans, Result); // Perhaps nobody is looking now.
 }
@@ -538,6 +567,10 @@ void Unsticker::Ride(const Vec& Carried)
 	if (Search)
 	{
 		Search->Shift(Carried);
+	}
+	for (Vec& P : Route)
+	{
+		P = P + Carried;
 	}
 	for (std::size_t I = 0; Doable && I < Doable->Way.size(); ++I)
 	{
@@ -565,11 +598,25 @@ Command Unsticker::Update(const Sample& Now, const Body& Size, World& Around, Pl
 	const bool bWants = Now.Desired.Length2() >= 1;
 	IdleTime = bWants ? 0 : IdleTime + Dt;
 	bHasWalked |= bWants && Now.bHasPath;
-	if (bWants && Now.bGrounded && Watch.WantsContact() && !IsRecovering())
+	if (!Now.bGrounded || !Watch.WantsContact() || IsRecovering())
 	{
-		Touch = Look(Now.Feet, Now.Desired.Unit2(), Size, Around);
+		Seen = {};
+	}
+	else if (bWants)
+	{
+		if (Around.MayLookNow())
+		{
+			Seen = Look(Now.Feet, Now.Desired.Unit2(), Size, Around);
+		}
+		Touch = Seen;
 	}
 	const Motion State = Watch.Update(Now, Touch);
+	Anchor = Anchor + Now.Carried;
+	if (State == Motion::Flowing && Now.bGrounded)
+	{
+		Anchor = Now.Feet;
+		bHasAnchor = true;
+	}
 
 	if (Phase != Stage::Watching && Now.Carried.Length() > 0)
 	{
@@ -586,7 +633,7 @@ Command Unsticker::Update(const Sample& Now, const Body& Size, World& Around, Pl
 			Begin(Now, Size, Around, Places, Result);
 		}
 		break;
-	case Stage::Planning: PlanNext(Now, Size, Around, Places, Result); break;
+	case Stage::Planning: PlanNext(Now, Size, Around, Places, Dt, Result); break;
 	case Stage::Acting: Act(Now, Size, Around, Places, Dt, Result); break;
 	case Stage::Verifying: Verify(Now, Size, Around, Places, Dt, Result); break;
 	case Stage::GivenUp: Wait(Now, Size, Around, Places, Result); break;

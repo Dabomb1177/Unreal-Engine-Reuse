@@ -42,10 +42,16 @@ Settings Settings::Sanitized() const
 	S.MaxLocalWalk = Fix(MaxLocalWalk, 100, 1500, Defaults.MaxLocalWalk);
 	S.MaxDrop = Fix(MaxDrop, 0, 1000, Defaults.MaxDrop);
 	S.RelocatePlayerDistance = Fix(RelocatePlayerDistance, 0, 100000, Defaults.RelocatePlayerDistance);
-	S.ViewHalfAngle = Fix(ViewHalfAngle, 30, 180, Defaults.ViewHalfAngle);
 	S.MaxQueueDepth = std::clamp(MaxQueueDepth, 8, 1000);
 	S.ParkedPatience = Fix(ParkedPatience, 1, 120, Defaults.ParkedPatience);
 	return S;
+}
+
+bool HeadsFor(const Vec& Feet, const Vec& Desired, const Vec& Target)
+{
+	const Vec Way = Target - Feet;
+	// Right above or below any direction will do.
+	return Target.IsFinite() && Desired.Length2() > 1e-3 && (Way.Length2() < 100 || Way.Unit2().Dot2(Desired.Unit2()) > 0.985);
 }
 
 bool Body::IsValid() const

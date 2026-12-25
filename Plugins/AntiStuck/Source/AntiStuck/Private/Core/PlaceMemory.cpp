@@ -175,6 +175,16 @@ void PlaceMemory::Learn(PlaceId Id, Action What, bool bWorked, const Vec* Hint)
 	}
 }
 
+void PlaceMemory::RuleOut(PlaceId Id, Action What)
+{
+	if (Get(Id))
+	{
+		ActionRecord& R = Places[static_cast<std::size_t>(Id.Index)].Actions[static_cast<std::size_t>(What)];
+		R.Tries = R.Tries * 0.85 + 1;
+		R.Wins *= 0.85;
+	}
+}
+
 void PlaceMemory::NoteEnd(PlaceId Id, bool bFreed)
 {
 	if (Get(Id))

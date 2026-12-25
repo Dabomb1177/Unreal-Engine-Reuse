@@ -13,14 +13,22 @@ constexpr double Skin = 1.5;
 SweepHit Prober::Move(const Vec& From, const Vec& To, double Lift, double RadiusScale)
 {
 	++Sweeps;
-	const double Base = std::max(Lift, FloorSkin);
-	return Around.Sweep(From.Up(Base), To.Up(Base), (Who.Size.Radius - Skin) * RadiusScale,
-		Who.Size.Height - Base - Skin, bCharacters);
+	const double Base = std::max(Lift, FloorSkin), Radius = (Who.Size.Radius - Skin) * RadiusScale;
+	// No capsule is lower than it is wide, not even the upper part of a crawling body.
+	return Around.Sweep(From.Up(Base), To.Up(Base), Radius, std::max(Who.Size.Height - Base - Skin, 2 * Radius), bCharacters);
 }
 
 bool Prober::Stands(const Vec& Feet)
 {
 	return !Move(Feet, Feet, Who.Size.StepHeight).bHit;
+}
+
+bool Prober::Lands(const Vec& Feet)
+{
+	// On the steepest walkable slope, the round end of the body needs this much height. A little more
+	// than its own width, because touching an edge by a hair is enough to stay on it.
+	const double Radius = Who.Size.Radius;
+	return !Move(Feet, Feet, 0.4 * Radius, (Radius + 2) / (Radius - Skin)).bHit;
 }
 
 bool Prober::Walk(const Vec& From, const Vec& To, Vec& End)
@@ -117,6 +125,10 @@ void Prober::PathPoints(double Distance, double Spacing, std::vector<Vec>& Point
 	if (Who.bHasPath)
 	{
 		Around.PathAhead(Distance, Raw);
+	}
+	else
+	{
+		Raw = Who.Route;
 	}
 	if (Raw.size() < 2)
 	{

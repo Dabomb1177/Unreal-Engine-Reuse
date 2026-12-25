@@ -5,6 +5,13 @@
 
 namespace sim
 {
+/** Sanitizers make everything ten times slower, and look for other mistakes than wrong behaviour. */
+#if defined(__SANITIZE_ADDRESS__)
+constexpr int Thinning = 2;
+#else
+constexpr int Thinning = 1;
+#endif
+
 struct Trial
 {
 	Crowd World;
@@ -92,6 +99,31 @@ inline void Stairs(Trial& T, Random& R, bool bHelped)
 	M.BuildNav();
 	const double Side = R.Below(2) ? 1 : -1;
 	T.World.Add({R.In(-350, -20), Side * R.In(180, 350), 0}, {600, R.In(-200, 200), 180}, bHelped);
+}
+
+/** The same way down, from the platform to a place beside the stairs. */
+inline void StairsDown(Trial& T, Random& R, bool bHelped)
+{
+	Stairs(T, R, bHelped);
+	Walker& W = T.World.Walkers[0];
+	W.Feet = {R.In(400, 600), R.In(-200, 200), T.World.Map.Boxes[13].Top + Crowd::Hover};
+	W.Goal = W.Spawn;
+}
+
+/** A building that is open towards the character. The navmesh is right, and the goal is behind it. */
+inline void Building(Trial& T, Random& R, bool bHelped)
+{
+	Level& M = T.World.Map;
+	M.MinX = M.MinY = -1000;
+	M.MaxX = M.MaxY = 1000;
+	M.Fence();
+	const double Half = R.In(300, 600), Deep = R.In(200, 400);
+	M.Add(100, 0, 20, Half, 300);
+	for (const double Side : {-1.0, 1.0}) { M.Add(100 - Deep, Side * Half, Deep, 20, 300); }
+	M.Nav.Radius = 40;
+	M.BuildNav();
+	T.World.Add({-900, R.In(-200, 200), 0}, {700, R.In(-200, 200), 0}, bHelped);
+	T.Seconds = 60;
 }
 
 /** The navmesh allows a higher step than the character can take. */

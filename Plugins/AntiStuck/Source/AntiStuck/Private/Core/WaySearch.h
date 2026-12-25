@@ -21,6 +21,8 @@ public:
 	/** The ground on which it searches has moved. */
 	void Shift(const Vec& By);
 	const Vec& Start() const { return Origin; }
+	/** After success: how far along the path ahead the found way ends. */
+	double Rejoined() const { return (Reached - PathBase + 1) * PathSpacing; }
 
 private:
 	struct Node

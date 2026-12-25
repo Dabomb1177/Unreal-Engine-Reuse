@@ -5,6 +5,8 @@
 #include "CoreMinimal.h"
 #include "AntiStuckComponent.generated.h"
 
+namespace AntiStuck { class FSurroundings; }
+class AController;
 class ACharacter;
 class UAntiStuckComponent;
 class UAntiStuckSubsystem;
@@ -37,9 +39,10 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FAntiStuckEvent, UAntiStuckCompon
 	EAntiStuckAction, Action);
 
 /**
- * Add it to an AI character that walks with ordinary path following. It notices when the character
- * is stuck, finds out why, and frees it. Works on the server only and needs no replication, because
- * it moves the character through its normal movement component.
+ * Add it to an AI character that walks by its movement component: with path following, a crowd
+ * simulation, or AddMovementInput. It notices when the character is stuck, finds out why, and frees
+ * it. Works on the server only and needs no replication, because it moves the character through its
+ * normal movement component. Characters that walk by root motion are left alone.
  */
 UCLASS(ClassGroup = (Reuse), meta = (BlueprintSpawnableComponent))
 class ANTISTUCK_API UAntiStuckComponent : public UActorComponent
@@ -101,7 +104,7 @@ public:
 	UPROPERTY(BlueprintAssignable, Category = "AntiStuck")
 	FAntiStuckEvent OnGaveUp;
 
-	/** Pause while the game moves or holds the character itself, such as during a climb. */
+	/** Pause while the game holds the character although it is still asked to walk, such as when it tears down a barricade. */
 	UFUNCTION(BlueprintCallable, Category = "AntiStuck")
 	void SetPaused(bool bInPaused);
 
@@ -110,22 +113,26 @@ public:
 
 	/** True while it controls the movement instead of path following. */
 	UFUNCTION(BlueprintPure, Category = "AntiStuck")
-	bool IsRecovering() const { return Helper.IsRecovering(); }
+	bool IsRecovering() const { return Rescue.IsRecovering(); }
 
 	UFUNCTION(BlueprintPure, Category = "AntiStuck")
-	bool HasGivenUp() const { return Helper.HasGivenUp(); }
+	bool HasGivenUp() const { return Rescue.HasGivenUp(); }
 
 	UFUNCTION(BlueprintPure, Category = "AntiStuck")
-	EAntiStuckMotion GetMotion() const { return static_cast<EAntiStuckMotion>(Helper.GetMotion()); }
+	EAntiStuckMotion GetMotion() const { return static_cast<EAntiStuckMotion>(Rescue.GetMotion()); }
 
 	/** Why it is stuck, or was the last time. */
 	UFUNCTION(BlueprintPure, Category = "AntiStuck")
-	EAntiStuckCause GetCause() const { return static_cast<EAntiStuckCause>(Helper.GetCause()); }
+	EAntiStuckCause GetCause() const { return static_cast<EAntiStuckCause>(Rescue.GetCause()); }
 
 	UFUNCTION(BlueprintPure, Category = "AntiStuck")
-	EAntiStuckAction GetAction() const { return static_cast<EAntiStuckAction>(Helper.GetAction()); }
+	EAntiStuckAction GetAction() const { return static_cast<EAntiStuckAction>(Rescue.GetAction()); }
 
-	const reuse::antistuck::Unsticker& GetHelper() const { return Helper; }
+	/** True when its walk is root motion. This component cannot steer it then; the log says what to change. */
+	UFUNCTION(BlueprintPure, Category = "AntiStuck")
+	bool IsMovedByRootMotion() const { return RootMotionTime > LongForAnimation; }
+
+	const reuse::antistuck::Unsticker& GetRescue() const { return Rescue; }
 
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 
@@ -135,18 +142,31 @@ protected:
 
 private:
 	bool IsMovedByTheGame() const;
-	void FindPathFollowing();
-	reuse::antistuck::Sample Observe();
+	/** Notes how long animations have been playing, and says so once when root motion makes it walk. */
+	void WatchAnimation(float DeltaTime);
+	void FindController();
+	reuse::antistuck::Sample Observe(AntiStuck::FSurroundings& Around);
+	/** Where its path leads from here, and in which direction it is asked to walk. */
+	FVector FollowPath(AntiStuck::FSurroundings& Around, const FVector& Feet);
+	/** A crowd simulation keeps only the end of the path, and steers by itself. */
+	FVector FollowCrowd(AntiStuck::FSurroundings& Around, const FVector& Feet, const FVector& End);
+	/** The input that the game gives it, on the ground plane. */
+	FVector GetInput() const;
 	FVector TakeCarried(const FVector& Feet);
 	void Apply(const reuse::antistuck::Command& Order);
+	void Steer(const FVector& Velocity);
 	/** Pass 0 for the character's own step height. */
 	void SetStepHeight(float Height);
+	/** Starts to pass through those close to it, or stops with those that it no longer overlaps. */
 	void PassThroughCharacters(bool bPass);
+	void StopPassing();
+	/** Avoidance would turn it away from the way that was found. */
+	void SetAvoidance(bool bAllow);
 	void Report(const reuse::antistuck::Command& Order);
 	/** Leave the character as the game had it. */
 	void LetGo();
 
-	reuse::antistuck::Unsticker Helper;
+	reuse::antistuck::Unsticker Rescue;
 
 	UPROPERTY(Transient)
 	TObjectPtr<ACharacter> Character;
@@ -154,14 +174,28 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<UAntiStuckSubsystem> Shared;
 
+	static constexpr float LongForAnimation = 5.f;
+
+	TWeakObjectPtr<AController> Controller;
 	TWeakObjectPtr<UPathFollowingComponent> PathFollowing;
 	TWeakObjectPtr<UPrimitiveComponent> LastBase;
 	FTransform LastBaseTransform;
 	FVector LastFeet = FVector::ZeroVector;
 
+	/** For a character in a crowd simulation that is slow: its way, asked for once a second. */
+	TArray<FVector> CrowdRoute;
+	double NextCrowdRoute = 0;
+
 	/** The other characters it does not collide with now, nor they with it. */
 	TArray<TWeakObjectPtr<ACharacter>> Passing;
 	/** The character's own step height while another one is in force, otherwise negative. */
 	float OwnStepHeight = -1.f;
+	float RootMotionTime = 0.f;
+	float MontageTime = 0.f;
+	bool bAvoidanceOff = false;
+	/** The game, or path following with acceleration, moves it by input. So this component does too. */
+	bool bWalksByInput = false;
+	/** The last input was this component's own. */
+	bool bOwnInput = false;
 	bool bPaused = false;
 };

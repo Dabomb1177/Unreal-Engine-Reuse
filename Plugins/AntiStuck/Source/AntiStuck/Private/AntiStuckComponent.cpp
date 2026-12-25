@@ -7,13 +7,25 @@
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/Controller.h"
+#include "GameFramework/Pawn.h"
+#include "GameFramework/PlayerController.h"
 #include "Misc/Crc.h"
 #include "NavigationData.h"
+#include "Navigation/CrowdFollowingComponent.h"
 #include "Navigation/PathFollowingComponent.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogAntiStuck, Log, All);
 
 namespace Rules = reuse::antistuck;
+
+namespace
+{
+void IgnoreEachOther(ACharacter& A, ACharacter& B, bool bIgnore)
+{
+	A.GetCapsuleComponent()->IgnoreActorWhenMoving(&B, bIgnore);
+	B.GetCapsuleComponent()->IgnoreActorWhenMoving(&A, bIgnore);
+}
+}
 
 static_assert(static_cast<int>(EAntiStuckMotion::Jammed) == static_cast<int>(Rules::Motion::Jammed));
 static_assert(static_cast<int>(EAntiStuckCause::Unexplained) + 1 == static_cast<int>(Rules::Cause::Count));
@@ -53,7 +65,7 @@ void UAntiStuckComponent::BeginPlay()
 	Settings.RelocatePlayerDistance = RelocatePlayerDistance;
 	Settings.bReturnToNavmesh = bReturnToNavmesh;
 	const uint32 Number = Shared->Join();
-	Helper = Rules::Unsticker(Number, Settings);
+	Rescue = Rules::Unsticker(Number, Settings);
 
 	// Path following gives its orders, this component may replace them, and then the character moves.
 	Character->GetCharacterMovement()->AddTickPrerequisiteComponent(this);
@@ -63,6 +75,7 @@ void UAntiStuckComponent::BeginPlay()
 void UAntiStuckComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
 	LetGo();
+	StopPassing();
 	Super::EndPlay(EndPlayReason);
 }
 
@@ -77,9 +90,11 @@ void UAntiStuckComponent::SetPaused(bool bInPaused)
 
 void UAntiStuckComponent::LetGo()
 {
-	Helper.Reset();
+	Rescue.Reset();
 	LastBase = nullptr;
+	bOwnInput = false;
 	SetStepHeight(0);
+	SetAvoidance(true);
 	PassThroughCharacters(false);
 }
 
@@ -88,14 +103,43 @@ bool UAntiStuckComponent::IsMovedByTheGame() const
 	const UCharacterMovementComponent* Movement = Character->GetCharacterMovement();
 	return bPaused || Character->IsPlayerControlled() || Character->HasAnyRootMotion() || Movement->GetMaxSpeed() < 1
 		|| !(Movement->IsMovingOnGround() || Movement->IsFalling())
-		|| (PathFollowing.IsValid() && PathFollowing->GetCurrentCustomLinkOb());
+		|| (PathFollowing.IsValid() && PathFollowing->GetCurrentCustomLinkOb())
+		// A short montage is an attack, a flinch or a climb. What was begun before it goes on.
+		|| (MontageTime > 0 && MontageTime < LongForAnimation && Rescue.IsWatching());
 }
 
-void UAntiStuckComponent::FindPathFollowing()
+void UAntiStuckComponent::WatchAnimation(float DeltaTime)
 {
-	const AController* Controller = Character->GetController();
-	UPathFollowingComponent* Current = Controller ? Controller->FindComponentByClass<UPathFollowingComponent>() : nullptr;
-	if (Current == PathFollowing.Get())
+	const bool bAsked = (PathFollowing.IsValid() && PathFollowing->GetStatus() == EPathFollowingStatus::Moving) || !GetInput().IsZero();
+	const bool bBefore = IsMovedByRootMotion();
+	RootMotionTime = Character->HasAnyRootMotion() && bAsked ? RootMotionTime + DeltaTime : 0;
+	MontageTime = Character->GetCurrentMontage() ? MontageTime + DeltaTime : 0;
+	if (IsMovedByRootMotion() && !bBefore && Shared->IsFirstOf(Character->GetClass()))
+	{
+		UE_LOG(LogAntiStuck, Warning, TEXT("%s walks by root motion, so AntiStuck cannot steer it and leaves it alone. To get help, open its ")
+			TEXT("Animation Blueprint, Class Defaults, and set Root Motion Mode to 'Root Motion from Montages Only'; then turn on ")
+			TEXT("Force Root Lock in its walk and run animations, and set Max Walk Speed to the speed they were made for"),
+			*Character->GetClass()->GetName());
+	}
+}
+
+void UAntiStuckComponent::FindController()
+{
+	AController* Current = Character->GetController();
+	if (Current != Controller.Get())
+	{
+		if (Controller.IsValid())
+		{
+			RemoveTickPrerequisiteActor(Controller.Get());
+		}
+		Controller = Current;
+		if (Current)
+		{
+			AddTickPrerequisiteActor(Current); // It may give input or ask for a new path.
+		}
+	}
+	UPathFollowingComponent* Following = Current ? Current->FindComponentByClass<UPathFollowingComponent>() : nullptr;
+	if (Following == PathFollowing.Get())
 	{
 		return;
 	}
@@ -103,11 +147,11 @@ void UAntiStuckComponent::FindPathFollowing()
 	{
 		RemoveTickPrerequisiteComponent(PathFollowing.Get());
 	}
-	PathFollowing = Current;
+	PathFollowing = Following;
 	// When it ticks in a later group, its orders are for the next frame and are there already.
-	if (Current && Current->PrimaryComponentTick.TickGroup <= PrimaryComponentTick.TickGroup)
+	if (Following && Following->PrimaryComponentTick.TickGroup <= PrimaryComponentTick.TickGroup)
 	{
-		AddTickPrerequisiteComponent(Current);
+		AddTickPrerequisiteComponent(Following);
 	}
 }
 
@@ -129,7 +173,72 @@ FVector UAntiStuckComponent::TakeCarried(const FVector& Feet)
 	return Carried;
 }
 
-Rules::Sample UAntiStuckComponent::Observe()
+FVector UAntiStuckComponent::GetInput() const
+{
+	const UCharacterMovementComponent* Movement = Character->GetCharacterMovement();
+	FVector Input = Movement->GetPendingInputVector();
+	if (Input.IsNearlyZero() && !bOwnInput)
+	{
+		Input = Movement->GetLastInputVector();
+	}
+	Input.Z = 0;
+	return Input.GetSafeNormal();
+}
+
+FVector UAntiStuckComponent::FollowPath(AntiStuck::FSurroundings& Around, const FVector& Feet)
+{
+	const UPathFollowingComponent& Following = *PathFollowing.Get();
+	const FNavPathSharedPtr Path = Following.GetPath();
+	const TArray<FNavPathPoint>& Points = Path->GetPathPoints();
+	if (Points.Num() <= 2 && Following.IsA<UCrowdFollowingComponent>())
+	{
+		return FollowCrowd(Around, Feet, Path->GetEndLocation());
+	}
+	CrowdRoute.Reset();
+	Around.Ahead.Add(Following.GetCurrentTargetLocation());
+	for (int32 I = static_cast<int32>(Following.GetNextPathIndex()) + 1; Points.IsValidIndex(I); ++I)
+	{
+		Around.Ahead.Add(Points[I].Location);
+	}
+	return Around.Ahead[0] - Feet;
+}
+
+FVector UAntiStuckComponent::FollowCrowd(AntiStuck::FSurroundings& Around, const FVector& Feet, const FVector& End)
+{
+	const UCharacterMovementComponent* Movement = Character->GetCharacterMovement();
+	if (Rescue.IsWatching() && Movement->Velocity.SizeSquared2D() > FMath::Square(0.5 * Movement->GetMaxSpeed()))
+	{
+		CrowdRoute.Reset();
+		Around.Ahead.Add(End);
+		return Movement->Velocity; // It gets on well, so this is where it is asked to go.
+	}
+	const double Time = GetWorld()->GetTimeSeconds();
+	if (Time >= NextCrowdRoute && Around.MayLookNow())
+	{
+		NextCrowdRoute = Time + 1;
+		CrowdRoute.Reset();
+		std::vector<Rules::Vec> Route;
+		if (Around.FindRoute(AntiStuck::ToCore(Feet), AntiStuck::ToCore(End), Route))
+		{
+			for (std::size_t I = 1; I < Route.size(); ++I) // The first is where it stands.
+			{
+				CrowdRoute.Add(AntiStuck::ToUnreal(Route[I]));
+			}
+		}
+	}
+	while (CrowdRoute.Num() > 1 && (CrowdRoute[0] - Feet).SizeSquared2D() < FMath::Square(Character->GetCapsuleComponent()->GetScaledCapsuleRadius()))
+	{
+		CrowdRoute.RemoveAt(0);
+	}
+	Around.Ahead.Append(CrowdRoute);
+	if (CrowdRoute.IsEmpty())
+	{
+		Around.Ahead.Add(End);
+	}
+	return Around.Ahead[0] - Feet;
+}
+
+Rules::Sample UAntiStuckComponent::Observe(AntiStuck::FSurroundings& Around)
 {
 	const UCharacterMovementComponent* Movement = Character->GetCharacterMovement();
 	const FVector Feet = AntiStuck::FeetOf(*Character);
@@ -140,42 +249,53 @@ Rules::Sample UAntiStuckComponent::Observe()
 	Now.bGrounded = !Movement->IsFalling();
 
 	const UPathFollowingComponent* Following = PathFollowing.Get();
-	FNavPathSharedPtr Path;
-	if (Following && Following->GetStatus() == EPathFollowingStatus::Moving)
+	const FNavPathSharedPtr Path = Following ? FNavPathSharedPtr(Following->GetPath()) : FNavPathSharedPtr();
+	FVector Direction = GetInput();
+	bWalksByInput = !Direction.IsZero();
+	if (Path.IsValid() && Path->GetPathPoints().Num() > 0 && Following->GetStatus() == EPathFollowingStatus::Moving)
 	{
-		Path = Following->GetPath();
-	}
-	FVector Direction;
-	if (Path.IsValid() && Path->GetPathPoints().Num() > 0)
-	{
-		const TArray<FNavPathPoint>& Points = Path->GetPathPoints();
-		const FVector Target = Following->GetCurrentTargetLocation(), End = Path->GetEndLocation();
-		Direction = Target - Feet;
+		Direction = FollowPath(Around, Feet);
 		Direction.Z = 0;
 		if (Direction.SizeSquared() < 1)
 		{
 			Direction = Character->GetActorForwardVector(); // The target is right above or below.
 		}
-		Now.bHasGoal = Now.bHasPath = true;
-		Now.Goal = AntiStuck::ToCore(End);
-		Now.Target = AntiStuck::ToCore(Target);
+		Around.Goal = Path->GetEndLocation();
+		Now.bHasPath = true;
+		Now.Target = AntiStuck::ToCore(Around.Ahead[0]);
 		FVector At = Feet;
-		for (int32 I = static_cast<int32>(Following->GetNextPathIndex()); Points.IsValidIndex(I); ++I)
+		for (const FVector& Point : Around.Ahead)
 		{
-			Now.Remaining += (Points[I].Location - At).Size();
-			At = Points[I].Location;
+			Now.Remaining += (Point - At).Size();
+			At = Point;
 		}
 		// Unreal updates a path in place, so its address alone does not tell.
-		const FVector Ends[] = {Points[0].Location, End};
-		Now.PathId = FCrc::MemCrc32(Ends, sizeof(Ends), static_cast<uint32>(Points.Num()));
-	}
-	else
-	{
-		const FVector Pending = Movement->GetPendingInputVector();
-		Direction = Pending.IsNearlyZero() ? Movement->GetLastInputVector() : Pending;
-		Direction.Z = 0;
+		const FVector Ends[] = {Path->GetPathPoints()[0].Location, Around.Goal.GetValue()};
+		Now.PathId = FCrc::MemCrc32(Ends, sizeof(Ends), static_cast<uint32>(Path->GetPathPoints().Num())) + (CrowdRoute.IsEmpty() ? 0 : 1);
 	}
 	Now.Desired = AntiStuck::ToCore(Direction.GetSafeNormal() * Movement->GetMaxSpeed());
+
+	if (bWalksByInput && !Now.bHasPath)
+	{
+		// Nobody says where it is going, but if it walks straight towards a player that is no secret.
+		double Closest = TNumericLimits<double>::Max();
+		for (auto It = GetWorld()->GetPlayerControllerIterator(); It; ++It)
+		{
+			const APawn* Player = It->IsValid() ? It->Get()->GetPawn() : nullptr;
+			const FVector PlayerFeet = Player ? Player->GetNavAgentLocation() : FVector::ZeroVector;
+			const double Distance = (PlayerFeet - Feet).SizeSquared();
+			if (Player && Distance < Closest && Rules::HeadsFor(Now.Feet, Now.Desired, AntiStuck::ToCore(PlayerFeet)))
+			{
+				Closest = Distance;
+				Around.Goal = PlayerFeet;
+			}
+		}
+	}
+	if (Around.Goal.IsSet())
+	{
+		Now.bHasGoal = true;
+		Now.Goal = AntiStuck::ToCore(Around.Goal.GetValue());
+	}
 	return Now;
 }
 
@@ -187,7 +307,8 @@ void UAntiStuckComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 		return;
 	}
 	constexpr float Leisurely = 0.1f;
-	FindPathFollowing();
+	FindController();
+	WatchAnimation(DeltaTime);
 	if (IsMovedByTheGame())
 	{
 		LetGo();
@@ -204,11 +325,11 @@ void UAntiStuckComponent::TickComponent(float DeltaTime, ELevelTick TickType, FA
 	Size.Speed = Movement->GetMaxSpeed();
 	Size.Gravity = -Movement->GetGravityZ();
 
-	const Rules::Sample Now = Observe();
-	AntiStuck::FSurroundings Around(*Character, PathFollowing.Get(), *Shared);
-	const Rules::Command Order = Helper.Update(Now, Size, Around, Shared->Places);
+	AntiStuck::FSurroundings Around(*Character, PathFollowing.IsValid() ? FNavPathSharedPtr(PathFollowing->GetPath()) : FNavPathSharedPtr(), *Shared);
+	const Rules::Sample Now = Observe(Around);
+	const Rules::Command Order = Rescue.Update(Now, Size, Around, Shared->Places);
 	Apply(Order);
-	SetComponentTickInterval(Helper.IsRecovering() ? 0.f : Leisurely);
+	SetComponentTickInterval(Rescue.IsRecovering() ? 0.f : Leisurely);
 	Report(Order); // Last, because whoever listens may destroy the character.
 }
 
@@ -217,7 +338,9 @@ void UAntiStuckComponent::Apply(const Rules::Command& Order)
 	UCharacterMovementComponent* Movement = Character->GetCharacterMovement();
 	SetStepHeight(static_cast<float>(Order.StepHeight));
 	PassThroughCharacters(Order.bThroughCharacters);
-	if (Order.What != Rules::Command::Kind::Follow)
+	SetAvoidance(Order.What == Rules::Command::Kind::Follow);
+	bOwnInput = Order.What != Rules::Command::Kind::Follow;
+	if (bOwnInput)
 	{
 		Character->ConsumeMovementInputVector();
 	}
@@ -226,13 +349,21 @@ void UAntiStuckComponent::Apply(const Rules::Command& Order)
 	case Rules::Command::Kind::Follow:
 		break;
 	case Rules::Command::Kind::Steer:
-		Movement->RequestDirectMove(AntiStuck::ToUnreal(Order.Velocity), false);
+		Steer(AntiStuck::ToUnreal(Order.Velocity));
 		break;
 	case Rules::Command::Kind::Hold:
-		if (Movement->IsMovingOnGround())
+		if (Movement->IsMovingOnGround() && !bWalksByInput)
 		{
 			// Almost nothing. StopActiveMovement would abort the path, and a zero request is ignored.
 			Movement->RequestDirectMove(Character->GetActorForwardVector() * 0.1, false);
+		}
+		break;
+	case Rules::Command::Kind::Fly:
+		if (Movement->IsFalling())
+		{
+			// Falling characters may brake (BrakingDecelerationFalling), and would land on the obstacle.
+			Movement->Velocity.X = Order.Velocity.X;
+			Movement->Velocity.Y = Order.Velocity.Y;
 		}
 		break;
 	case Rules::Command::Kind::Launch:
@@ -241,15 +372,45 @@ void UAntiStuckComponent::Apply(const Rules::Command& Order)
 	case Rules::Command::Kind::Teleport:
 		Character->TeleportTo(AntiStuck::ToUnreal(Order.Destination)
 			+ FVector(0, 0, Character->GetCapsuleComponent()->GetScaledCapsuleHalfHeight() + 2), Character->GetActorRotation());
+		Movement->Velocity = FVector::ZeroVector;
 		break;
 	}
 	if (Order.bRepath && PathFollowing.IsValid())
 	{
+		// The same as when the navmesh under the path changes: it is found again from here, and the move goes on.
 		const FNavPathSharedPtr Path = PathFollowing->GetPath();
-		if (ANavigationData* Nav = Path.IsValid() ? Path->GetNavigationDataUsed() : nullptr)
+		if (Path.IsValid() && Path->WillRecalculateOnInvalidation())
 		{
-			Nav->RequestRePath(Path, ENavPathUpdateType::NavigationChanged);
+			Path->Invalidate();
 		}
+	}
+}
+
+void UAntiStuckComponent::Steer(const FVector& Velocity)
+{
+	UCharacterMovementComponent* Movement = Character->GetCharacterMovement();
+	if (bWalksByInput)
+	{
+		// Animation Blueprints often look at the acceleration, which only input causes at once.
+		Character->AddMovementInput(Velocity.GetSafeNormal(), static_cast<float>(Velocity.Size() / Movement->GetMaxSpeed()), true);
+	}
+	else
+	{
+		Movement->RequestDirectMove(Velocity, false);
+	}
+}
+
+void UAntiStuckComponent::SetAvoidance(bool bAllow)
+{
+	if (!Character || bAllow != bAvoidanceOff)
+	{
+		return;
+	}
+	UCharacterMovementComponent* Movement = Character->GetCharacterMovement();
+	if (bAllow || Movement->bUseRVOAvoidance)
+	{
+		Movement->SetAvoidanceEnabled(bAllow);
+		bAvoidanceOff = !bAllow;
 	}
 }
 
@@ -274,30 +435,47 @@ void UAntiStuckComponent::SetStepHeight(float Height)
 
 void UAntiStuckComponent::PassThroughCharacters(bool bPass)
 {
-	const auto Ignore = [this](ACharacter& Other, bool bIgnore)
+	if (!bPass && Passing.IsEmpty())
 	{
-		Character->GetCapsuleComponent()->IgnoreActorWhenMoving(&Other, bIgnore);
-		Other.GetCapsuleComponent()->IgnoreActorWhenMoving(Character, bIgnore);
-	};
+		return;
+	}
+	AntiStuck::FCharacters Near;
+	const float Reach = bPass ? Character->GetCapsuleComponent()->GetScaledCapsuleRadius() : 1.f;
+	AntiStuck::FindCharacters(*Character, AntiStuck::FeetOf(*Character), Reach, Near);
 	if (bPass)
 	{
-		AntiStuck::FCharacters Near;
-		AntiStuck::FindCharacters(*Character, AntiStuck::FeetOf(*Character), Character->GetCapsuleComponent()->GetScaledCapsuleRadius(), Near);
 		for (ACharacter* Other : Near)
 		{
-			if (!Other->IsPlayerControlled() && !Passing.Contains(Other))
+			if (!Other->IsPlayerControlled())
 			{
-				Passing.Add(Other);
-				Ignore(*Other, true);
+				Passing.AddUnique(Other);
+				IgnoreEachOther(*Character, *Other, true);
 			}
 		}
 		return;
 	}
+	// Whoever still overlaps it would be pushed out at once, perhaps into a wall.
+	for (int32 I = Passing.Num() - 1; I >= 0; --I)
+	{
+		ACharacter* Other = Passing[I].Get();
+		if (Other && !Near.Contains(Other))
+		{
+			IgnoreEachOther(*Character, *Other, false);
+		}
+		if (!Other || !Near.Contains(Other))
+		{
+			Passing.RemoveAtSwap(I);
+		}
+	}
+}
+
+void UAntiStuckComponent::StopPassing()
+{
 	for (const TWeakObjectPtr<ACharacter>& Other : Passing)
 	{
-		if (ACharacter* Still = Other.Get())
+		if (Other.IsValid())
 		{
-			Ignore(*Still, false);
+			IgnoreEachOther(*Character, *Other.Get(), false);
 		}
 	}
 	Passing.Reset();
@@ -311,7 +489,7 @@ void UAntiStuckComponent::Report(const Rules::Command& Order)
 		{
 			Shared->NoteChange();
 			UE_LOG(LogAntiStuck, Log, TEXT("%s at %s: %s, cause %s, action %s"), *Character->GetName(), *Character->GetActorLocation().ToCompactString(),
-				What, UTF8_TO_TCHAR(Rules::NameOf(Helper.GetCause())), UTF8_TO_TCHAR(Rules::NameOf(Helper.GetAction())));
+				What, UTF8_TO_TCHAR(Rules::NameOf(Rescue.GetCause())), UTF8_TO_TCHAR(Rules::NameOf(Rescue.GetAction())));
 			Event.Broadcast(this, GetCause(), GetAction());
 		}
 	};

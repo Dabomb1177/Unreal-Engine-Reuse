@@ -16,14 +16,11 @@ struct Outcome
 	double Mean() const { return Seconds / Walkers; }
 };
 
-/** Sanitizers make everything ten times slower, and look for other mistakes than wrong behaviour. */
-#ifdef __SANITIZE_ADDRESS__
-constexpr int Thinning = 2;
-#else
-constexpr int Thinning = 1;
-#endif
+/** What differs from the usual character. */
+using Habit = void (*)(Walker&, int Seed);
 
-Outcome RunAll(Builder Build, int Seeds, bool bHelped, double Dt = 1 / 30.0, double HelpEvery = 0.1, const Vec& Drift = {})
+Outcome RunAll(Builder Build, int Seeds, bool bHelped, double Dt = 1 / 30.0, double HelpEvery = 0.1, const Vec& Drift = {},
+	Habit Change = nullptr)
 {
 	Outcome Sum;
 	for (int Seed = 0; Seed < std::max(Seeds / Thinning, 1); ++Seed)
@@ -34,7 +31,12 @@ Outcome RunAll(Builder Build, int Seeds, bool bHelped, double Dt = 1 / 30.0, dou
 		T.World.HelpEvery = HelpEvery;
 		T.World.Drift = Drift;
 		Build(T, R, bHelped);
+		for (Walker& W : T.World.Walkers)
+		{
+			if (Change) { Change(W, Seed); }
+		}
 		T.World.Run(T.Seconds, Dt);
+		EXPECT(T.World.MostSpent < 650); // In a single frame, however many are in trouble.
 		for (const Walker& W : T.World.Walkers)
 		{
 			++Sum.Walkers;
@@ -46,16 +48,6 @@ Outcome RunAll(Builder Build, int Seeds, bool bHelped, double Dt = 1 / 30.0, dou
 		Sum.Queries = std::max(Sum.Queries, T.World.MaxQueries);
 	}
 	return Sum;
-}
-
-/** A cage that the navmesh does not know, and that players can look into. */
-void Cage(Crowd& World, double X, double Y, double Half)
-{
-	for (const double Side : {-1.0, 1.0})
-	{
-		World.Map.Add(X + Side * Half, Y, 5, Half, 130).bNav = false;
-		World.Map.Add(X, Y + Side * Half, Half, 5, 130).bNav = false;
-	}
 }
 
 int ActionsOf(const Walker& W)
@@ -71,7 +63,7 @@ TEST(HelpedCharactersArrive)
 	struct Row { const char* Name; Builder Build; int Seeds; double Naive, Helped; };
 	std::printf("%-20s %8s %18s %18s %6s\n", "", "walkers", "without help", "with AntiStuck", "stuck");
 	for (const Row& R : {Row{"railing", Railing, 60, 0.4, 0.98}, Row{"low wall", LowWall, 60, 0.05, 0.98},
-		Row{"stairs with railing", Stairs, 40, 0.4, 0.98}, Row{"ledge", HighStep, 30, 0.05, 0.98},
+		Row{"up stairs", Stairs, 40, 0.4, 0.98}, Row{"down stairs", StairsDown, 40, 1, 0.98}, Row{"ledge", HighStep, 30, 0.05, 0.98},
 		Row{"gap too narrow", WrongGap, 25, 0.5, 0.95}, Row{"clutter", Clutter, 50, 0.9, 0.95},
 		Row{"crowd at a door", CrowdDoor, 4, 0.1, 0.97}})
 	{
@@ -82,6 +74,180 @@ TEST(HelpedCharactersArrive)
 		EXPECT(Helped.Share() >= R.Helped);
 		EXPECT(Helped.Mean() < 0.6 * Naive.Mean());
 		EXPECT(Helped.Queries < 400); // In a single update.
+	}
+}
+
+TEST(ItWorksWhateverTheAIDoes)
+{
+	struct Mind { const char* Name; Habit Change; };
+	const auto Naive = [](Builder B, Habit H) { return RunAll(B, 12, false, 1 / 30.0, 0.1, {}, H).Share(); };
+	const auto Helped = [](Builder B, Habit H) { return RunAll(B, 12, true, 1 / 30.0, 0.1, {}, H).Share(); };
+	for (const Mind& M : {Mind{"new request 4 times a second", [](Walker& W, int) { W.Mind = Brain::Timer; }},
+		Mind{"new request every frame", [](Walker& W, int) { W.Mind = Brain::EveryFrame; }},
+		Mind{"straight to the player", [](Walker& W, int) { W.Mind = Brain::Straight; }}})
+	{
+		double Least = 1;
+		for (const Builder B : {Railing, LowWall, Stairs, StairsDown, HighStep, WrongGap, Clutter})
+		{
+			Least = std::min(Least, Helped(B, M.Change));
+		}
+		std::printf("%-30s at least %.0f%% arrive\n", M.Name, 100 * Least);
+		EXPECT(Least >= 0.98);
+		EXPECT(Naive(Railing, M.Change) <= 0.5 && Naive(LowWall, M.Change) == 0);
+		EXPECT(RunAll(CrowdDoor, 2, true, 1 / 30.0, 0.1, {}, M.Change).Share() >= 0.95);
+	}
+	const Habit Straight = [](Walker& W, int) { W.Mind = Brain::Straight; };
+	EXPECT(Naive(Building, Straight) == 0);
+	EXPECT(Helped(Building, Straight) >= 0.98);
+}
+
+TEST(ItWorksForOtherBodies)
+{
+	const Habit Braking = [](Walker& W, int) { W.AirBraking = 1500; W.Size.Gravity = 980 * 1.75; }; // The third person template.
+	const Habit Sluggish = [](Walker& W, int Seed) { W.Acceleration = Seed % 2 ? 300 : 1000; };
+	const Habit Paced = [](Walker& W, int Seed) { W.Size.Speed = std::array{100, 200, 450, 600}[static_cast<std::size_t>(Seed % 4)]; };
+	const Habit Crawler = [](Walker& W, int) { W.Size.Radius = 40; W.Size.Height = 80; };
+	const Habit Brute = [](Walker& W, int) { W.Size.Radius = 48; W.Size.Height = 220; };
+	const Habit Child = [](Walker& W, int) { W.Size.Radius = 20; W.Size.Height = 100; W.Size.StepHeight = 30; };
+	for (const Habit H : {Braking, Sluggish, Paced, Crawler, Brute, Child})
+	{
+		for (const Builder B : {Railing, LowWall, Stairs, HighStep})
+		{
+			EXPECT(RunAll(B, 12, true, 1 / 30.0, 0.1, {}, H).Share() >= 0.98);
+		}
+	}
+	// Small ones interlock at a door, and block each other from the side.
+	EXPECT(RunAll(CrowdDoor, 2, true, 1 / 30.0, 0.1, {}, Child).Share() >= 0.95);
+}
+
+TEST(ARoundRailingCannotBeStoodOn)
+{
+	for (const Builder Build : {Railing, LowWall})
+	{
+		for (int Seed = 0; Seed < 15; ++Seed)
+		{
+			Trial T;
+			Random R(static_cast<std::uint64_t>(Seed));
+			Build(T, R, true);
+			for (Box& B : T.World.Map.Boxes) { B.bRound = !B.bNav; }
+			T.World.Config.bMayRelocate = false;
+			T.World.Run(T.Seconds);
+			EXPECT_EQ(T.World.Arrived(), 1);
+		}
+	}
+}
+
+TEST(ItHopsOntoALedgeWithoutKnowingItsGoal)
+{
+	// The same as the test Reuse.AntiStuck.HopsWhenItBrakesInTheAir inside Unreal.
+	for (const double Height : {70.0, 90.0, 105.0})
+	{
+		Crowd World;
+		World.Map.Fence();
+		World.Map.Add(400, 0, 250, 500, Height);
+		World.Map.BuildNav();
+		Walker& W = World.Add({0, 0, 0}, {5000, 0, 0}, true);
+		W.Mind = Brain::Straight;
+		W.bGoalIsPlayer = false;
+		W.AirBraking = 1500;
+		W.Size.Gravity = 980 * 1.75;
+		while (World.Time < 10 && !(W.bGrounded && W.Feet.Z > Height - 5)) { World.Step(1 / 60.0); }
+		EXPECT(World.Time < 8);
+		EXPECT_EQ(int(W.Helper.GetAction()), int(Action::Hop));
+	}
+}
+
+TEST(AfterAHopItStandsClearOfTheWall)
+{
+	// Coming down with the round end on the far edge, it would stay there: neither on the wall nor behind it.
+	int Num = 0, Arrived = 0, OnEdge = 0;
+	for (double Height = 52; Height < 105; Height += 5.5)
+	{
+		for (double Half = 4; Half < 40; Half += 3)
+		{
+			Crowd World;
+			World.Map.Fence();
+			World.Map.Add(0, 0, Half, 1100, Height, 0.15 * (Num % 3)).bNav = false;
+			World.Map.BuildNav();
+			World.Add({-300, 0, 0}, {600, 40, 0}, true);
+			const Walker& W = World.Walkers[0];
+			bool bWasInAir = false;
+			while (World.Time < 20 && !W.bArrived)
+			{
+				World.Step(1 / 30.0);
+				OnEdge += bWasInAir && W.bGrounded && W.Feet.Z > 6 && W.Feet.Z < Height - 6;
+				bWasInAir = !W.bGrounded;
+			}
+			++Num;
+			Arrived += W.bArrived;
+		}
+	}
+	std::printf("hops over walls of all sizes   %d of %d arrive, %d come down on an edge\n", Arrived, Num, OnEdge);
+	EXPECT_EQ(Arrived, Num);
+	EXPECT_EQ(OnEdge, 0);
+}
+
+TEST(AHordeInTroubleHasABoundedPrice)
+{
+	// Rows of railings between a horde and the players, and one railing that nobody gets past.
+	// There they also look for a place to be moved to, and players see most of them.
+	for (const bool bWayOut : {true, false})
+	{
+		Crowd World;
+		World.Config.bMayRelocate = !bWayOut;
+		World.Map.MinX = World.Map.MinY = -1500;
+		World.Map.MaxX = World.Map.MaxY = 1500;
+		World.Map.Nav.Cell = 50;
+		World.Map.Fence();
+		for (int I = 0; I < 5; ++I) { World.Map.Add(200, -1200 + 600 * I, 5, bWayOut ? 250 : 300, bWayOut ? 95 : 250).bNav = false; }
+		if (!bWayOut)
+		{
+			for (int I = 0; I < 4; ++I) { World.Players.push_back({1200, -900 + 600.0 * I, 165}); }
+			for (int I = 0; I < 7; ++I) { World.Map.Add(700, -1200 + 400 * I, 10, 120, 300); }
+		}
+		World.Map.BuildNav();
+		Random R(5);
+		constexpr int Num = 150 / Thinning;
+		for (int I = 0; I < Num; ++I)
+		{
+			World.Add({100 - 85.0 * (I / 25), -1200 + 96.0 * (I % 25) + R.In(-8, 8), 0}, {1300, R.In(-1200, 1200), 0}, true).Mind = static_cast<Brain>(I % 4);
+		}
+		World.Run(bWayOut ? 60 : 20);
+		int GivenUp = 0;
+		for (const Walker& W : World.Walkers) { GivenUp += W.TimesGivenUp; }
+		std::printf("%d characters stuck at once: %d arrived, at most %d sweeps in a frame, %d for one character\n",
+			Num, World.Arrived(), World.MostSpent, World.MaxQueries);
+		EXPECT(World.MostSpent < 650);
+		EXPECT(bWayOut ? World.Arrived() == Num && GivenUp <= Num / 50 : World.Arrived() == 0);
+	}
+}
+
+TEST(ItWaitsForItsTurn)
+{
+	for (const Brain Mind : {Brain::Tree, Brain::Timer, Brain::Straight})
+	{
+		Crowd World;
+		World.Config.bMayRelocate = false;
+		World.Map.Fence();
+		World.Map.Add(0, 0, 5, 200, 95).bNav = false;
+		World.Map.BuildNav();
+		Walker& W = World.Add({-300, 0, 0}, {600, 40, 0}, true);
+		W.Mind = Mind;
+		// As long as others need all there is, it asks for nothing.
+		World.Elsewhere = budget::Look;
+		while (World.Time < 15) { World.Step(1 / 30.0); }
+		EXPECT(!W.Helper.IsRecovering());
+		EXPECT_EQ(World.MostSpent, budget::Look);
+		// Waiting in the middle of it is no reason to give up.
+		World.Elsewhere = 0;
+		while (World.Time < 30 && !W.Helper.IsRecovering()) { World.Step(1 / 30.0); }
+		EXPECT(W.Helper.IsRecovering());
+		World.Elsewhere = budget::Look;
+		while (World.Time < 70) { World.Step(1 / 30.0); }
+		World.Elsewhere = 0;
+		while (World.Time < 90 && !W.bArrived) { World.Step(1 / 30.0); }
+		EXPECT(W.bArrived);
+		EXPECT_EQ(W.TimesGivenUp, 0);
 	}
 }
 
@@ -106,34 +272,40 @@ TEST(ItWorksOnAMovingPlatform)
 
 TEST(TheTenthAtTheSameRailingKnowsWhatToDo)
 {
-	double First = 0, Later = 0;
+	double Knowing = 0, Forgetful = 0;
 	int Known = 0;
 	for (int Seed = 0; Seed < 12; ++Seed)
 	{
-		Crowd World;
-		World.Config.bMayRelocate = false;
-		World.Map.Fence();
-		World.Map.Add(0, 0, 5, 180, 95).bNav = false;
-		World.Map.BuildNav();
-		Random R(static_cast<std::uint64_t>(Seed));
-		const double Y = R.In(-60, 60);
-		for (int I = 0; I < 10; ++I)
+		for (const bool bForgets : {false, true})
 		{
-			World.Add({-450, Y + R.In(-20, 20), 0}, {450, Y, 0}, true).StartAt = 7 * I;
-		}
-		World.Run(100);
-		EXPECT_EQ(World.Arrived(), 10);
-		EXPECT_EQ(World.Places.Num(), 1);
-		First += World.Walkers[0].ArrivedAt;
-		for (int I = 1; I < 10; ++I)
-		{
-			const Walker& W = World.Walkers[static_cast<std::size_t>(I)];
-			Later += W.ArrivedAt / 9;
-			Known += W.TimesStuck == 1 && ActionsOf(W) == 1;
+			Crowd World;
+			World.Config.bMayRelocate = false;
+			World.Map.Fence();
+			World.Map.Add(0, 0, 5, 180, 95).bNav = false;
+			World.Map.BuildNav();
+			Random R(static_cast<std::uint64_t>(Seed));
+			const double Y = R.In(-60, 60);
+			for (int I = 0; I < 10; ++I)
+			{
+				World.Add({-450, Y + R.In(-20, 20), 0}, {450, Y, 0}, true).StartAt = 7 * I;
+			}
+			for (int I = 1; I <= 10; ++I)
+			{
+				while (World.Time < 7 * I && World.Arrived() < 10) { World.Step(1 / 30.0); }
+				if (!bForgets) { EXPECT_EQ(World.Places.Num(), 1); }
+				else { World.Places = PlaceMemory(); }
+			}
+			EXPECT_EQ(World.Arrived(), 10);
+			for (int I = 1; I < 10; ++I)
+			{
+				const Walker& W = World.Walkers[static_cast<std::size_t>(I)];
+				(bForgets ? Forgetful : Knowing) += W.ArrivedAt / 9 / 12;
+				Known += !bForgets && W.TimesStuck == 1 && ActionsOf(W) == 1;
+			}
 		}
 	}
-	std::printf("same railing: the first needs %.2f s, the others %.2f s\n", First / 12, Later / 12);
-	EXPECT(Later / 12 < First / 12 - 0.5);
+	std::printf("same railing: %.2f s without a memory of it, %.2f s with one\n", Forgetful, Knowing);
+	EXPECT(Knowing < Forgetful - 0.5);
 	EXPECT(Known >= 100);
 }
 
@@ -160,97 +332,49 @@ TEST(WhatFailedIsNotRepeated)
 	EXPECT(ActionsOf(World.Walkers.back()) == 1);
 }
 
-TEST(NobodyIsMovedInViewOfAPlayer)
+TEST(APauseDoesNotMakeItStartAgain)
 {
-	int Moved = 0, Watched = 0;
-	for (int Seed = 0; Seed < 60 / Thinning; ++Seed)
+	// Its behavior stops every few seconds and asks again. What has failed here must not be repeated then.
+	for (const double Period : {1.9, 2.3, 3.1, 5.3})
 	{
-		Random R(static_cast<std::uint64_t>(Seed));
 		Crowd World;
-		World.Map.MinX = -1500;
-		World.Map.MaxX = 1500;
-		World.Map.MinY = -1500;
-		World.Map.MaxY = 1500;
-		World.Map.Nav.Cell = 50;
+		World.Config.bMayRelocate = false;
 		World.Map.Fence();
-		for (int I = 0; I < 6; ++I)
+		for (const double Side : {-1.0, 1.0})
 		{
-			World.Map.Add(R.In(-1200, 1200), R.In(-1200, 1200), R.In(100, 300), 20, 300, R.In(0, 3));
+			World.Map.Add(Side * 150, 0, 5, 150, 200).bNav = false;
+			World.Map.Add(0, Side * 150, 150, 5, 200).bNav = false;
 		}
-		Cage(World, 0, 0, 120);
 		World.Map.BuildNav();
-		World.Config.RelocatePlayerDistance = 300;
-		World.Add({0, 0, 0}, {1300, 1300, 0}, true);
-		const int NumPlayers = 1 + R.Below(4);
-		for (int I = 0; I < NumPlayers; ++I)
+		Walker& W = World.Add({0, 0, 0}, {500, 0, 0}, true);
+		while (World.Time < 300)
 		{
-			World.Players.push_back({{R.In(-1400, 1400), R.In(-1400, 1400), 160}, {1, 0, 0}});
-		}
-		std::vector<double> Turn(World.Players.size());
-		for (double& T : Turn) { T = R.In(-1.5, 1.5); }
-		while (World.Time < 60 && World.Walkers[0].Teleports == 0)
-		{
-			for (std::size_t I = 0; I < Turn.size(); ++I)
-			{
-				const double A = Turn[I] * World.Time + double(I);
-				World.Players[I].Forward = {std::cos(A), std::sin(A), 0};
-			}
-			Watched += World.PlayerSees(World.Walkers[0].Feet, World.Walkers[0].Size);
+			W.bWantsToMove = std::fmod(World.Time, Period) > 0.6;
 			World.Step(1 / 30.0);
 		}
-		EXPECT(!World.bTeleportSeen);
-		Moved += World.Walkers[0].Teleports;
+		std::printf("pause every %.1f s: %d actions, given up %d times\n", Period, ActionsOf(W), W.TimesGivenUp);
+		EXPECT(ActionsOf(W) <= 10);
 	}
-	EXPECT(Watched > 1000 / Thinning);	// They did look at it, just not when it was moved.
-	EXPECT(Moved > 40 / Thinning);
 }
 
-TEST(WithoutAWayOutItStaysCalm)
+TEST(HeadingForAPlayerIsRecognized)
 {
-	Crowd World;
-	World.Map.Fence();
-	Cage(World, 0, 0, 150);
-	World.Map.BuildNav();
-	World.Players = {{{-300, 0, 1200}, {0.3, 0, -0.95}}}; // Never looks away, and is too far off to matter otherwise.
-	World.Add({0, 0, 0}, {500, 0, 0}, true);
-	World.Run(600);
-	const Walker& W = World.Walkers[0];
-	EXPECT(!World.bTeleportSeen);
-	EXPECT_EQ(W.Teleports, 0);
-	EXPECT(W.TimesGivenUp >= 5 && W.TimesGivenUp <= 20);
-	EXPECT(ActionsOf(W) <= 60);
-	EXPECT_EQ(int(W.Helper.GetCause()), int(Cause::Wall));
-	EXPECT(W.Helper.HasGivenUp() && W.Helper.QueueDepth() > World.Config.MaxQueueDepth); // So nobody queues behind it.
-
-	// As soon as nobody looks, it is out.
-	World.Players[0].Forward = {-1, 0, 0};
-	World.Run(100);
-	EXPECT(W.bArrived);
-	EXPECT(W.Teleports >= 1);
-}
-
-TEST(NobodyIsMovedCloseToAPlayer)
-{
-	for (const double Distance : {500.0, 1300.0})
-	{
-		Crowd World;
-		World.Map.Fence();
-		Cage(World, 0, 0, 150);
-		World.Map.BuildNav();
-		World.Players = {{{-Distance, 0, 160}, {-1, 0, 0}}}; // Looks the other way all the time.
-		World.Add({0, 0, 0}, {500, 0, 0}, true);
-		World.Run(60);
-		EXPECT_EQ(World.Walkers[0].Teleports, Distance > World.Config.RelocatePlayerDistance ? 1 : 0);
-	}
+	const Vec Feet{100, 100, 0}, Player{1100, 100, 0};
+	EXPECT(HeadsFor(Feet, {300, 0, 0}, Player));
+	EXPECT(HeadsFor(Feet, {298, 26, 0}, Player));	// 5 degrees beside it.
+	EXPECT(!HeadsFor(Feet, {290, 78, 0}, Player));	// 15 degrees beside it.
+	EXPECT(!HeadsFor(Feet, {-300, 0, 0}, Player));
+	EXPECT(!HeadsFor(Feet, {}, Player));
 }
 
 TEST(TwoBadPlacesDoNotSendItBackAndForthForever)
 {
-	// The navmesh believes in two openings in a wall. Both are closed.
+	// The navmesh believes in two openings in a wall. Both are closed: by doors, or by barricades that
+	// are too high to climb. A character may appear beyond the second kind only.
 	int MostActions = 0;
 	for (const double Apart : {200.0, 250.0, 400.0})
 	{
-		for (int I = 0; I < 25; ++I)
+		for (int I = 0; I < 25; I += Thinning)
 		{
 			const double From = 300 * (I / 5) - 600, To = 300 * (I % 5) - 600;
 			for (const bool bHeld : {true, false})
@@ -263,8 +387,8 @@ TEST(TwoBadPlacesDoNotSendItBackAndForthForever)
 				World.Map.Add(0, -700 + Side, 15, Side, 300);
 				World.Map.Add(0, 0, 15, Apart - 50, 300);
 				World.Map.Add(0, 700 - Side, 15, Side, 300);
-				World.Map.Add(0, -Apart, 15, 50, 300).bNav = false;
-				World.Map.Add(0, Apart, 15, 50, 300).bNav = false;
+				World.Map.Add(0, -Apart, 15, 50, bHeld ? 300 : 113).bNav = false;
+				World.Map.Add(0, Apart, 15, 50, bHeld ? 300 : 113).bNav = false;
 				World.Map.BuildNav();
 				World.Config.bMayRelocate = !bHeld;
 				Walker& W = World.Add({-300, From, 0}, {200, To, 0}, true);
@@ -290,8 +414,19 @@ TEST(AGoalThatCannotBeReachedIsNoReasonToAct)
 	World.Map.BuildNav();
 	Walker& W = World.Add({-300, 0, 0}, {500, 0, 0}, true);
 	W.Path = {W.Feet, {146, 0, 0}, {200, 0, 0}}; // A partial path, as Unreal gives one.
-	W.NextRepath = 1e9;
-	World.Run(60);
+	const std::vector<Vec> Partial = W.Path;
+	while (World.Time < 60)
+	{
+		if (!W.bMoving) // Path following gave up, and the behavior asks again.
+		{
+			W.Path = Partial;
+			W.Index = 1;
+			++W.PathId;
+			W.Samples.clear();
+			W.bMoving = true;
+		}
+		World.Step(1 / 30.0);
+	}
 	EXPECT(W.TimesStuck >= 1);
 	EXPECT_EQ(W.Causes[static_cast<std::size_t>(Cause::GoalUnreachable)], W.TimesStuck);
 	EXPECT_EQ(ActionsOf(W), 0);
@@ -317,7 +452,7 @@ TEST(ItReturnsToTheNavmesh)
 	World.Walkers[0].Feet = {-300, 0, 0};
 	World.Run(2);
 	World.Walkers[0].Feet = {30, 20, 40};
-	World.Walkers[0].Path.clear();
+	World.Walkers[0].bMoving = false;
 	World.Run(30);
 	EXPECT_EQ(World.Arrived(), 1);
 	EXPECT_EQ(World.Walkers[0].Causes[static_cast<std::size_t>(Cause::OffNavmesh)], 1);
@@ -382,9 +517,11 @@ struct Liar final : World
 	bool NearestNav(const Vec&, double, Vec& P) override { P = Point(); return R.Below(2) != 0; }
 	bool FindRoute(const Vec&, const Vec&, std::vector<Vec>& P) override { Points(P); return R.Below(2) != 0; }
 	void PathAhead(double, std::vector<Vec>& P) override { Points(P); }
-	int FindViewers(Viewer* Found, int) override { Found[0] = {Point(), {1, 0, 0}}; return R.Below(2); }
+	int FindEyes(Vec* Found, int) override { Found[0] = Point(); return R.Below(2); }
 	bool SightClear(const Vec&, const Vec&) override { return R.Below(2) != 0; }
 	std::string ObjectName(std::uint64_t) override { return R.Below(2) ? "\"\\\n" : ""; }
+	bool MayLookNow() override { return R.Below(9) != 0; }
+	bool MayPlanNow() override { return R.Below(3) != 0; }
 };
 }
 
@@ -393,7 +530,7 @@ TEST(ALyingWorldDoesNoHarm)
 	Liar Around;
 	Random R(9);
 	PlaceMemory Places(20);
-	int Commands[5] = {};
+	int Commands[6] = {};
 	for (int Run = 0; Run < 60; ++Run)
 	{
 		Unsticker Helper(static_cast<std::uint32_t>(Run));

@@ -44,6 +44,8 @@ struct Plan
 	/** Stand still for this long after the first point of Way. */
 	double Hold = 0;
 	double SpeedScale = 1;
+	/** Part of a long route, of which only the beginning was tested. */
+	bool bRoute = false;
 	double TimeLimit = 0;
 };
 
@@ -62,7 +64,8 @@ public:
 	 * the same arguments in a later update; Search keeps what was done so far.
 	 */
 	Verdict Make(Action What, const Diagnosis& Found, int Round, std::unique_ptr<WaySearch>& Search, Plan& Result);
-	bool MakeRelocation(Plan& Result);
+	/** Looks at some of the possible places. Next is where the following call goes on, and becomes 0 after the last one. */
+	bool MakeRelocation(int& Next, Plan& Result);
 
 	/** Actions worth trying for a cause, best first. Ends with None. */
 	static const Action* Ladder(Cause Why);
@@ -72,7 +75,10 @@ public:
 private:
 	void ProbeObstacle(Diagnosis& Found);
 	void ProbeOpening(Diagnosis& Found);
+	/** Can a player see a body here, now or a moment later? */
 	bool IsSeen(const Vec& Feet);
+	/** Nothing that is too high to climb, such as a closed door, stands on the way between two places. */
+	bool IsOpenBetween(const std::vector<Vec>& Route);
 	/** Of the characters that touch, the one with the shortest way left moves and the others make room. */
 	bool GoesFirst();
 	/** Can the real body walk this route? Moves its corners aside where necessary. */

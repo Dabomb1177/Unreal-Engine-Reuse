@@ -1,7 +1,10 @@
-// A 2.5D world for the tests: upright cylinders with a step height that slide along walls, walk
-// up steps, fall and jump, as a character movement component does, and follow a path as Unreal's
-// path following does. The navmesh is deliberately less exact than the world: it may assume a
-// thinner body, a higher step, or not know about an obstacle at all.
+// A 2.5D world for the tests. Capsules move among boxes by the rules of UCharacterMovementComponent:
+// at most one attempt to step up and two slides per step of at most 0.05 s; a step up needs a walkable
+// top no higher than the step height above the floor, and room; the round lower end sinks at edges
+// and perches on them. They follow paths by the rules of UPathFollowingComponent, which gives up when
+// a character stays within 10 cm for 5 s, and they are driven by several kinds of AI. The navmesh is
+// deliberately less exact than the world: it may assume a thinner body, a higher step, or not know
+// about an obstacle at all.
 #pragma once
 
 #include "Core/Unsticker.h"
@@ -28,6 +31,8 @@ struct Box
 	Vec Center;
 	double HalfX, HalfY, Yaw, Bottom, Top;
 	bool bNav = true;
+	/** Round on top like a handrail: it carries nobody. */
+	bool bRound = false;
 	std::string Name = "Box";
 
 	Vec Local(const Vec& P) const
@@ -46,6 +51,19 @@ struct Box
 		return std::hypot(std::max(0.0, std::fabs(L.X) - HalfX), std::max(0.0, std::fabs(L.Y) - HalfY));
 	}
 	bool Spans(double Low, double High) const { return Low < Top - 1e-3 && High > Bottom + 1e-3; }
+	/** How far from this box the axis of a capsule must stay. Its round ends come closer to an edge. */
+	double Reach(double Low, double Radius, double Height) const
+	{
+		if (!Spans(Low, Low + Height)) { return 0; }
+		const double Off = std::max({0.0, Low + Radius - Top, Bottom - (Low + Height - Radius)});
+		return std::sqrt(std::max(0.0, Radius * Radius - Off * Off));
+	}
+	/** Where the lower end of a capsule comes to rest on this box; far below when it misses it. */
+	double Rest(const Vec& P, double Radius) const
+	{
+		const double D = Distance(P);
+		return D < Radius ? Top - Radius + std::sqrt(Radius * Radius - D * D) : -1e9;
+	}
 };
 
 /** First contact of a moving disc with a rectangle, as a fraction of the way; > 1 when there is none. */
@@ -131,14 +149,15 @@ struct Level
 	bool FloorUnder(const Vec& P, double Up, double Down, Vec& Floor) const
 	{
 		double Best = 0;
+		bool bRound = false;
 		for (const Box& B : Boxes)
 		{
 			if (B.Distance(P) > 0) { continue; }
 			if (P.Z + Up > B.Bottom && P.Z + Up < B.Top) { return false; }
-			if (B.Top <= P.Z + Up) { Best = std::max(Best, B.Top); }
+			if (B.Top <= P.Z + Up && B.Top > Best) { Best = B.Top; bRound = B.bRound; }
 		}
 		Floor = {P.X, P.Y, Best};
-		return Best >= P.Z - Down;
+		return Best >= P.Z - Down && !bRound;
 	}
 	bool Free(const Vec& P, double Radius, double Low, double High, bool bNavOnly = false) const
 	{
@@ -175,7 +194,7 @@ struct Level
 		{
 			const Vec P = CellCenter(C);
 			std::vector<double> Tops{0};
-			for (const Box& B : Boxes) { if (B.bNav && B.Distance(P) <= 0) { Tops.push_back(B.Top); } }
+			for (const Box& B : Boxes) { if (B.bNav && !B.bRound && B.Distance(P) <= 0) { Tops.push_back(B.Top); } }
 			for (const double Z : Tops)
 			{
 				if (Free(P, Nav.Radius, Z + Nav.Step, Z + 170, true) && Free(P, 0.1, Z + 1, Z + 170, true))
@@ -197,11 +216,12 @@ struct Level
 		const int I = static_cast<int>(std::floor((X - MinX) / Nav.Cell)), J = static_cast<int>(std::floor((Y - MinY) / Nav.Cell));
 		return I < 0 || J < 0 || I >= NX || J >= NY ? -1 : J * NX + I;
 	}
-	int NearestSurface(const Vec& P, double Reach) const
+	/** The closest one inside a box, as the engine projects a point to the navmesh. */
+	int NearestSurface(const Vec& P, double Reach, double Vertical) const
 	{
 		const int R = static_cast<int>(std::ceil(Reach / Nav.Cell)) + 1;
 		int Best = -1;
-		double BestDistance = Reach + 0.71 * Nav.Cell;
+		double BestDistance = 1e18;
 		for (int J = -R; J <= R; ++J)
 		{
 			for (int I = -R; I <= R; ++I)
@@ -211,9 +231,9 @@ struct Level
 				for (const int S : CellSurfaces[static_cast<std::size_t>(C)])
 				{
 					const Vec D = SurfacePoint(S) - P;
-					if (std::fabs(D.Z) <= std::clamp(Reach, 60.0, 200.0) && D.Length2() + std::fabs(D.Z) < BestDistance)
+					if (std::fabs(D.Z) <= Vertical && D.Length2() < Reach + 0.71 * Nav.Cell && D.Length() < BestDistance)
 					{
-						BestDistance = D.Length2() + std::fabs(D.Z);
+						BestDistance = D.Length();
 						Best = S;
 					}
 				}
@@ -243,7 +263,8 @@ struct Level
 	bool FindRoute(const Vec& From, const Vec& To, std::vector<Vec>& Points) const
 	{
 		Points.clear();
-		const int Start = NearestSurface(From, 40), Goal = NearestSurface(To, 40);
+		// The engine's default extent for the ends of a path.
+		const int Start = NearestSurface(From, 50, 250), Goal = NearestSurface(To, 50, 250);
 		if (Start < 0 || Goal < 0) { return false; }
 		struct Entry { double F; int S; bool operator<(const Entry& B) const { return F != B.F ? F > B.F : S > B.S; } };
 		std::vector<double> Cost(Surfaces.size(), 1e18);
@@ -298,21 +319,43 @@ struct Level
 	}
 };
 
+/** How the game makes a character walk to its goal. */
+enum class Brain
+{
+	Tree,		// one request; when path following gives up or finds no path, wait a little and ask again
+	Timer,		// a new request every quarter of a second
+	EveryFrame,	// a new request every frame
+	Straight,	// no request at all: movement input straight towards the goal
+};
+
 struct Walker
 {
 	Body Size;
+	/** The lowest point of the capsule, which hovers a little above the floor, as in Unreal. */
 	Vec Feet, Velocity, Spawn;
 	bool bGrounded = true;
-	double Acceleration = 2048;
+	double FloorTop = 0;
+	double Acceleration = 2048, Friction = 8, AirBraking = 0;
 	/** How much of the speed it asks for it really gets. */
 	double Vigor = 1;
 
 	Vec Goal;
 	double Acceptance = 45;
+	Brain Mind = Brain::Tree;
+	bool bGoalIsPlayer = true;
+	/** How long its behavior waits after a failed request. */
+	double Rethink = 0.5;
+	/** A request is being followed. */
+	bool bMoving = false;
+	double AskAt = 0;
 	std::vector<Vec> Path;
 	std::size_t Index = 1;
 	std::uint64_t PathId = 1;
-	double NextRepath = 0;
+	double NextRepath = 1e18;
+	std::vector<Vec> Samples;
+	double NextSample = 0;
+	int TimesBlocked = 0;
+
 	bool bWantsToMove = true, bArrived = false;
 	double ArrivedAt = 0, StartAt = 0;
 
@@ -327,13 +370,20 @@ struct Walker
 	double LastSeen = 0;
 };
 
+/** What the movement component is asked for: a velocity by path following, or an input direction. */
+struct Wish
+{
+	Vec V;
+	bool bInput = false;
+};
+
 struct Crowd;
 
 struct View final : World
 {
 	Crowd* All = nullptr;
 	std::size_t Self = 0;
-	int Queries = 0, Routes = 0;
+	int Queries = 0;
 
 	SweepHit Sweep(const Vec& From, const Vec& To, double Radius, double Height, bool bCharacters) override;
 	bool FindFloor(const Vec& Feet, double Up, double Down, Vec& Floor) override;
@@ -342,44 +392,55 @@ struct View final : World
 	bool NearestNav(const Vec& Feet, double Reach, Vec& Point) override;
 	bool FindRoute(const Vec& From, const Vec& To, std::vector<Vec>& Points) override;
 	void PathAhead(double Distance, std::vector<Vec>& Points) override;
-	int FindViewers(Viewer* Found, int Max) override;
+	int FindEyes(Vec* Found, int Max) override;
 	bool SightClear(const Vec& From, const Vec& To) override;
 	std::string ObjectName(std::uint64_t Object) override;
+	bool MayLookNow() override;
 	bool MayPlanNow() override;
+	void Count(int Cost);
 };
 
 struct Crowd
 {
 	Level Map;
 	std::vector<Walker> Walkers;
-	std::vector<Viewer> Players;
+	/** The eyes of players. */
+	std::vector<Vec> Players;
 	PlaceMemory Places;
 	Settings Config;
-	double Time = 0, RepathEvery = 3;
+	double Time = 0;
+	/** Paths follow a goal that moves. */
+	double RepathEvery = 1e18;
 	double HelpEvery = 0.1;
-	int PlansLeft = 0, MaxQueries = 0, MaxRoutes = 0;
-	bool bTeleportSeen = false;
+	/** World queries, counted in sweeps: in this step, in the worst step, and the most for one character at once. */
+	int Spent = 0, MostSpent = 0, MaxQueries = 0;
+	/** What characters that are not simulated here spend in every step. */
+	int Elsewhere = 0;
+	bool bTeleportSeen = false, bTeleportInside = false;
 	/** Whoever arrives stays there as an obstacle, like a zombie that attacks. */
 	bool bArrivedStay = false;
 	/** Velocity of the platform on which this whole level rides. Only the code under test sees it. */
 	Vec Drift;
 	Vec Ride() const { return Drift * Time; }
 
+	static constexpr double Hover = 2.15, EdgeTolerance = 0.15;
+
 	Walker& Add(const Vec& Feet, const Vec& Goal, bool bHelped, const Body& Size = {})
 	{
 		Walker W;
-		W.Feet = W.Spawn = Feet;
+		W.Feet = W.Spawn = Feet.Up(Hover);
 		W.Goal = Goal;
 		W.Size = Size;
 		W.bHelped = bHelped;
 		W.Helper = Unsticker(static_cast<std::uint32_t>(Walkers.size() * 7919 + 13), Config);
 		W.NextHelp = 0.013 * static_cast<double>(Walkers.size() % 8);
-		W.NextRepath = 0;
+		W.FloorTop = Feet.Z;
 		Walkers.push_back(std::move(W));
 		return Walkers.back();
 	}
 
-	double SweepAll(std::size_t Self, const Vec& From, const Vec& Way, double Radius, double Low, double High, bool bCharacters,
+	/** First contact of a capsule whose lowest point starts at From. */
+	double SweepAll(std::size_t Self, const Vec& From, const Vec& Way, double Radius, double Height, bool bCharacters,
 		Vec& Normal, int& HitBox) const
 	{
 		double Best = 2;
@@ -387,14 +448,15 @@ struct Crowd
 		for (std::size_t I = 0; I < Map.Boxes.size(); ++I)
 		{
 			Vec N;
-			if (!Map.Boxes[I].Spans(Low, High)) { continue; }
-			const double T = SweepDisc(Map.Boxes[I], From, Way, Radius, N);
+			const double Reach = Map.Boxes[I].Reach(From.Z, Radius, Height);
+			if (Reach <= 0) { continue; }
+			const double T = SweepDisc(Map.Boxes[I], From, Way, Reach, N);
 			if (T <= 1 && T < Best) { Best = T; Normal = N; HitBox = static_cast<int>(I); }
 		}
 		for (std::size_t I = 0; bCharacters && I < Walkers.size(); ++I)
 		{
 			const Walker& W = Walkers[I];
-			if (I == Self || (W.bArrived && !bArrivedStay) || W.Feet.Z >= High || W.Feet.Z + W.Size.Height <= Low) { continue; }
+			if (I == Self || (W.bArrived && !bArrivedStay) || W.Feet.Z >= From.Z + Height || W.Feet.Z + W.Size.Height <= From.Z) { continue; }
 			const Vec M = From - W.Feet;
 			const double R = Radius + W.Size.Radius, A = Way.Dot2(Way), B = M.Dot2(Way), C = M.Dot2(M) - R * R;
 			if (B >= 0 || A < 1e-12 || B * B - A * C < 0) { continue; }
@@ -404,79 +466,183 @@ struct Crowd
 		return Best;
 	}
 
-	/** The floor that carries the body: a cylinder stands on the highest thing under any part of it. */
-	double Support(const Walker& W, double Highest) const
+	/** SafeMoveUpdatedComponent: as far as it goes, and a hair less. */
+	double Slip(std::size_t Self, Vec& Feet, const Vec& Way, bool bThrough, Vec& Normal, int& HitBox) const
 	{
-		double Best = 0;
+		const double Length = Way.Length2();
+		HitBox = -1;
+		if (Length < 1e-6) { return 1; }
+		const Walker& W = Walkers[Self];
+		const double T = SweepAll(Self, Feet, Way, W.Size.Radius, W.Size.Height, !bThrough, Normal, HitBox);
+		if (T > 1) { Feet = Feet + Way; return 1; }
+		const double Go = std::max(0.0, T - 0.1 / Length);
+		Feet = Feet + Way * Go;
+		return Go;
+	}
+
+	/** SlideAlongSurface: along the first surface, then once more along a second one. */
+	double Slide(std::size_t Self, Vec& Feet, const Vec& Way, const Vec& Normal, bool bThrough) const
+	{
+		Vec Along = Way - Normal * Way.Dot2(Normal), Second;
+		if (Along.Dot2(Way) <= 0) { return 0; }
+		int Hit;
+		double Done = Slip(Self, Feet, Along, bThrough, Second, Hit);
+		if (Hit != -1 && Normal.Dot2(Second) > 0) // In a sharper corner the way out is up or down.
+		{
+			const Vec Rest = Along * (1 - Done);
+			const Vec Next = Rest - Second * Rest.Dot2(Second);
+			if (Next.Length2() > 1e-4 && Next.Dot2(Way) > 0)
+			{
+				Vec Unused;
+				Done += (1 - Done) * Slip(Self, Feet, Next, bThrough, Unused, Hit);
+			}
+		}
+		return Done;
+	}
+
+	/** UCharacterMovementComponent::StepUp. Nothing happens unless the whole of it succeeds. */
+	bool StepUp(std::size_t Self, const Vec& Way, const Box& Riser, double StepHeight, bool bThrough)
+	{
+		Walker& W = Walkers[Self];
+		const double Radius = W.Size.Radius, Low = W.Feet.Z;
+		const double Contact = std::min(Riser.Top, Low + W.Size.Height);
+		if (StepHeight <= 0 || Contact <= Low - Hover || Riser.Bottom > Low + W.Size.Height - Radius) { return false; }
+		double Up = std::max(0.0, StepHeight - Hover);
 		for (const Box& B : Map.Boxes)
 		{
-			if (B.Top <= Highest + 0.5 && B.Distance(W.Feet) < W.Size.Radius - 1) { Best = std::max(Best, B.Top); }
+			if (B.Bottom >= Low + W.Size.Height - 1e-3 && B.Distance(W.Feet) < Radius) { Up = std::min(Up, B.Bottom - Low - W.Size.Height); }
+		}
+		Vec Feet = W.Feet.Up(Up), Normal;
+		int Hit;
+		const double Forward = Slip(Self, Feet, Way, bThrough, Normal, Hit);
+		if (Hit != -1 && Slide(Self, Feet, Way * (1 - Forward), Normal, bThrough) <= 0 && Forward <= 0) { return false; }
+
+		double Rest = 0, Top = 0, Off = 0;
+		bool bRound = false;
+		for (const Box& B : Map.Boxes)
+		{
+			const double R = B.Rest(Feet, Radius);
+			if (B.Bottom >= Feet.Z + W.Size.Height || R <= Rest) { continue; }
+			if (R > Feet.Z + 0.01) { return false; }
+			Rest = R; Top = B.Top; Off = B.Distance(Feet); bRound = B.bRound;
+		}
+		if (Rest >= Feet.Z - StepHeight - 4.8)
+		{
+			// Measured from the floor, or from the capsule when it touches a vertical face.
+			const bool bVertical = Riser.Reach(Low, Radius, W.Size.Height) >= Radius - EdgeTolerance;
+			if (Top - (bVertical ? Low - Hover : W.FloorTop) > StepHeight || (bRound && Rest > Low) || Off >= Radius - EdgeTolerance)
+			{
+				return false;
+			}
+			W.Feet = {Feet.X, Feet.Y, Rest + Hover};
+		}
+		else { W.Feet = {Feet.X, Feet.Y, Feet.Z - StepHeight - 4.8}; }
+		return true;
+	}
+
+	/** FindFloor. A capsule is carried by whatever is under any part of it, also right at an edge. */
+	double Support(const Walker& W, double& Top, bool& bRound) const
+	{
+		double Best = Top = 0;
+		bRound = false;
+		for (const Box& B : Map.Boxes)
+		{
+			const double R = B.Rest(W.Feet, W.Size.Radius - EdgeTolerance);
+			if (R > Best && R <= W.Feet.Z + 0.5) { Best = R; Top = B.Top; bRound = B.bRound; }
 		}
 		return Best;
 	}
 
-	void MoveOne(std::size_t Self, Vec Wish, bool bFollowInAir, bool bThrough, double StepHeight, double Dt)
+	/** CalcVelocity on the ground. */
+	static void Accelerate(Walker& W, const Wish& Want, double Dt)
+	{
+		const double Speed = W.Velocity.Length2(), Turn = std::min(1.0, Dt * W.Friction);
+		const Vec Way = Want.V.Unit2();
+		const double Asked = std::min(Want.V.Length2(), W.Size.Speed) * W.Vigor;
+		Vec V{W.Velocity.X, W.Velocity.Y, 0};
+		if (Asked < 0.01)
+		{
+			const double Slower = std::max(0.0, Speed - Dt * (2 * W.Friction * Speed + 2048));
+			W.Velocity = V.Unit2() * Slower;
+			return;
+		}
+		if (Speed >= 1.01 * Asked && !Want.bInput) { W.Velocity = Way * Asked; return; } // It slows down at once.
+		V = V - (V - Way * Speed) * Turn;
+		Vec Change = Way * (Want.bInput ? 1e9 : Asked) - V;
+		if (Change.Length2() > W.Acceleration * Dt) { Change = Change.Unit2() * (W.Acceleration * Dt); }
+		V = V + Change;
+		W.Velocity = V.Length2() > Asked ? V.Unit2() * Asked : V;
+	}
+
+	void MoveOne(std::size_t Self, const Wish& Want, bool bThrough, double StepHeight, double Dt)
 	{
 		Walker& W = Walkers[Self];
+		const Vec Start = W.Feet;
+		Vec Normal;
+		int Hit;
 		if (W.bGrounded)
 		{
-			Vec Change = Wish - W.Velocity;
-			Change.Z = 0;
-			const double Limit = W.Acceleration * Dt;
-			if (Change.Length2() > Limit) { Change = Change.Unit2() * Limit; }
-			W.Velocity = {W.Velocity.X + Change.X, W.Velocity.Y + Change.Y, 0};
-		}
-		else
-		{
-			if (bFollowInAir && Wish.Length2() > 1) { W.Velocity.X = Wish.X; W.Velocity.Y = Wish.Y; }
-			W.Velocity.Z -= W.Size.Gravity * Dt;
-		}
-
-		const Vec Start = W.Feet;
-		Vec Rest{W.Velocity.X * Dt, W.Velocity.Y * Dt, 0}, LastNormal;
-		for (int I = 0; I < 5 && Rest.Length2() > 1e-4; ++I)
-		{
-			Vec Normal;
-			int Hit;
-			const double T = SweepAll(Self, W.Feet, Rest, W.Size.Radius, W.Feet.Z + 0.1, W.Feet.Z + W.Size.Height, !bThrough, Normal, Hit);
-			const double Length = Rest.Length2();
-			const double Go = std::min(1.0, std::max(0.0, T - 0.02 / Length));
-			W.Feet = W.Feet + Rest * Go;
-			if (T > 1) { break; }
-			Rest = Rest * (1 - Go);
-			if (W.bGrounded && Hit >= 0)
+			Accelerate(W, Want, Dt);
+			const Vec Way{W.Velocity.X * Dt, W.Velocity.Y * Dt, 0};
+			const double T = Slip(Self, W.Feet, Way, bThrough, Normal, Hit);
+			if (Hit != -1)
 			{
-				const double Top = Map.Boxes[static_cast<std::size_t>(Hit)].Top;
-				if (Top - W.Feet.Z <= StepHeight && Map.Free(W.Feet, W.Size.Radius - 0.1, Top + 0.1, Top + W.Size.Height))
+				const Vec Rest = Way * (1 - T);
+				if (Hit < 0 || !StepUp(Self, Rest, Map.Boxes[static_cast<std::size_t>(Hit)], StepHeight, bThrough))
 				{
-					W.Feet.Z = Top;
-					continue;
+					Slide(Self, W.Feet, Rest, Normal, bThrough);
 				}
 			}
-			Rest = Rest - Normal * Rest.Dot2(Normal);
-			if (LastNormal.Length2() > 0.5 && Rest.Dot2(LastNormal) < -1e-6) { break; }
-			LastNormal = Normal;
-		}
-		if (W.bGrounded)
-		{
-			const double Floor = Support(W, W.Feet.Z);
-			if (W.Feet.Z - Floor <= StepHeight) { W.Feet.Z = Floor; }
-			else { W.bGrounded = false; }
 			W.Velocity = {(W.Feet.X - Start.X) / Dt, (W.Feet.Y - Start.Y) / Dt, 0};
+			bool bRound;
+			const double Floor = Support(W, W.FloorTop, bRound);
+			if (!bRound && W.Feet.Z - Floor <= StepHeight + 2.4) { W.Feet.Z = Floor + Hover; }
+			else { W.bGrounded = false; }
+			return;
 		}
-		else
+
+		// PhysFalling. Path following has no say here.
+		const double Rise = W.Velocity.Z;
+		W.Velocity.Z -= W.Size.Gravity * Dt;
+		if (W.AirBraking > 0)
 		{
-			W.Velocity.X = (W.Feet.X - Start.X) / Dt;
-			W.Velocity.Y = (W.Feet.Y - Start.Y) / Dt;
-			const double Next = W.Feet.Z + W.Velocity.Z * Dt;
-			const double Floor = Support(W, W.Feet.Z);
-			if (W.Velocity.Z > 0)
+			const double Speed = W.Velocity.Length2();
+			const Vec V = W.Velocity.Unit2() * std::max(0.0, Speed - W.AirBraking * Dt);
+			W.Velocity.X = V.X; W.Velocity.Y = V.Y;
+		}
+		const Vec Way{W.Velocity.X * Dt, W.Velocity.Y * Dt, 0};
+		const double T = Slip(Self, W.Feet, Way, bThrough, Normal, Hit);
+		if (Hit != -1) { Slide(Self, W.Feet, Way * (1 - T), Normal, bThrough); }
+		W.Velocity.X = (W.Feet.X - Start.X) / Dt;
+		W.Velocity.Y = (W.Feet.Y - Start.Y) / Dt;
+		double Down = 0.5 * (Rise + W.Velocity.Z) * Dt;
+		if (Down > 0)
+		{
+			for (const Box& B : Map.Boxes)
 			{
-				if (Map.Free(W.Feet, W.Size.Radius - 1, W.Feet.Z + 1, Next + W.Size.Height)) { W.Feet.Z = Next; }
-				else { W.Velocity.Z = 0; }
+				if (B.Bottom >= W.Feet.Z + W.Size.Height - 1e-3 && B.Distance(W.Feet) < W.Size.Radius
+					&& B.Bottom - W.Feet.Z - W.Size.Height < Down)
+				{
+					Down = B.Bottom - W.Feet.Z - W.Size.Height;
+					W.Velocity.Z = 0;
+				}
 			}
-			else if (Next <= Floor) { W.Feet.Z = Floor; W.bGrounded = true; W.Velocity.Z = 0; }
-			else { W.Feet.Z = Next; }
+			W.Feet.Z += Down;
+			return;
+		}
+		bool bRound;
+		const double Floor = Support(W, W.FloorTop, bRound);
+		if (W.Feet.Z + Down > Floor + Hover) { W.Feet.Z += Down; return; }
+		W.Velocity.Z = 0;
+		if (!bRound) { W.Feet.Z = Floor + Hover; W.bGrounded = true; return; }
+		// It cannot stand here, and slides off to the closest side.
+		for (const Box& B : Map.Boxes)
+		{
+			if (!B.bRound || B.Rest(W.Feet, W.Size.Radius) < Floor - 0.01) { continue; }
+			const Vec L = B.Local(W.Feet);
+			const Vec Off = B.World(B.HalfX < B.HalfY ? Vec{L.X < 0 ? -1.0 : 1.0, 0, 0} : Vec{0, L.Y < 0 ? -1.0 : 1.0, 0}) * (200 * Dt);
+			W.Feet.Z = std::max(W.Feet.Z, Floor);
+			Slip(Self, W.Feet, Off, bThrough, Normal, Hit);
 		}
 	}
 
@@ -488,27 +654,67 @@ struct Crowd
 		return Sum;
 	}
 
+	/** MoveToActor: whatever was going on ends, and a new path is found. */
+	void Ask(Walker& W)
+	{
+		W.Samples.clear();
+		W.NextSample = Time;
+		W.bMoving = true;
+		Repath(W);
+	}
+	/** The path of the present request is updated in place. */
 	void Repath(Walker& W)
 	{
 		std::vector<Vec> New;
 		W.NextRepath = Time + RepathEvery;
 		if (Map.FindRoute(W.Feet, W.Goal, New)) { W.Path = std::move(New); }
-		else { W.Path.clear(); }
+		else { Stop(W, W.Rethink); }
 		W.Index = 1;
 		++W.PathId;
 	}
+	void Stop(Walker& W, double Pause) { W.bMoving = false; W.Path.clear(); W.AskAt = Time + Pause; }
 
-	/** What path following asks for now. */
-	Vec Follow(Walker& W)
+	/** UpdateBlockDetection and IsBlocked. */
+	void NoticeBlock(Walker& W)
 	{
-		if (!W.bWantsToMove || W.bArrived) { return {}; }
-		if (Time >= W.NextRepath) { Repath(W); }
-		while (W.Index < W.Path.size())
+		if (Time < W.NextSample) { return; }
+		W.NextSample = Time + 0.5;
+		W.Samples.push_back(W.Feet);
+		if (W.Samples.size() > 10) { W.Samples.erase(W.Samples.begin()); }
+		Vec Middle;
+		for (const Vec& P : W.Samples) { Middle = Middle + P * (1.0 / static_cast<double>(W.Samples.size())); }
+		if (W.Samples.size() == 10 && std::all_of(W.Samples.begin(), W.Samples.end(), [&](const Vec& P) { return (P - Middle).Length() <= 10; }))
+		{
+			++W.TimesBlocked;
+			Stop(W, W.Rethink);
+		}
+	}
+
+	/** What the game and path following ask for now. */
+	Wish Follow(Walker& W, double Dt)
+	{
+		if (!W.bWantsToMove || W.bArrived) { W.bMoving = false; W.AskAt = 0; return {}; }
+		if (W.Mind == Brain::Straight)
+		{
+			return {(W.Goal - W.Feet).Unit2() * W.Size.Speed, true};
+		}
+		if (W.Mind != Brain::Tree && Time >= W.AskAt)
+		{
+			W.AskAt = Time + (W.Mind == Brain::Timer ? 0.25 : 0.0);
+			const double Next = W.AskAt;
+			Ask(W);
+			W.AskAt = Next;
+		}
+		else if (!W.bMoving && Time >= W.AskAt) { Ask(W); }
+		if (W.bMoving && Time >= W.NextRepath) { Repath(W); }
+		while (W.bMoving && W.Index < W.Path.size())
 		{
 			const Vec To = W.Path[W.Index] - W.Feet, Leg = W.Path[W.Index] - W.Path[W.Index - 1];
 			const bool bLast = W.Index + 1 == W.Path.size();
-			if (!bLast && std::fabs(To.Z) < 100 && (To.Length2() < 5 || To.Dot2(Leg) < 0)) { ++W.Index; continue; }
-			return To.Unit2() * W.Size.Speed;
+			const double Past = To.Dot2(Leg) + To.Z * Leg.Z;
+			if (!bLast && (Past < 0 || (To.Length2() < 0.05 * W.Size.Radius && std::fabs(To.Z) < 0.55 * W.Size.Height))) { ++W.Index; continue; }
+			NoticeBlock(W);
+			return W.bMoving ? Wish{bLast ? To * (1 / Dt) : To.Unit2() * W.Size.Speed} : Wish{};
 		}
 		return {};
 	}
@@ -516,7 +722,8 @@ struct Crowd
 	void Step(double Dt)
 	{
 		Time += Dt;
-		PlansLeft = 2;
+		MostSpent = std::max(MostSpent, Spent);
+		Spent = Elsewhere;
 		for (std::size_t I = 0; I < Walkers.size(); ++I)
 		{
 			Walker& W = Walkers[I];
@@ -528,16 +735,17 @@ struct Crowd
 				W.ArrivedAt = Time - W.StartAt;
 				continue;
 			}
-			const Vec Desired = Follow(W);
-			if (W.bHelped && (Time >= W.NextHelp || W.Helper.IsRecovering())) { Help(I, Desired); }
+			const Wish Desired = Follow(W, Dt);
+			if (W.bHelped && (Time >= W.NextHelp || W.Helper.IsRecovering())) { Help(I, Desired.V.Unit2() * W.Size.Speed); }
 
 			const double Step = W.Order.StepHeight > 0 ? W.Order.StepHeight : W.Size.StepHeight;
 			using Kind = Command::Kind;
-			const Vec Wish = (W.Order.What == Kind::Steer ? W.Order.Velocity : W.Order.What == Kind::Follow ? Desired : Vec{}) * W.Vigor;
-			if (W.Order.What == Kind::Launch) { W.Velocity = W.Order.Velocity; W.bGrounded = false; W.Order.What = Kind::Hold; }
+			const Wish Want = W.Order.What == Kind::Steer ? Wish{W.Order.Velocity, W.Mind == Brain::Straight} : W.Order.What == Kind::Follow ? Desired : Wish{};
+			if (W.Order.What == Kind::Launch) { W.Velocity = W.Order.Velocity; W.bGrounded = false; W.Order.What = Kind::Fly; }
 			for (double Left = std::min(Dt, 0.4); Left > 1e-9; Left -= 0.05)
 			{
-				MoveOne(I, Wish, W.Order.What == Kind::Follow, W.Order.bThroughCharacters, Step, std::min(Left, 0.05));
+				if (W.Order.What == Kind::Fly && !W.bGrounded) { W.Velocity.X = W.Order.Velocity.X; W.Velocity.Y = W.Order.Velocity.Y; }
+				MoveOne(I, Want, W.Order.bThroughCharacters, Step, std::min(Left, 0.05));
 			}
 		}
 	}
@@ -546,14 +754,15 @@ struct Crowd
 	{
 		Sample S;
 		S.Time = Time;
-		S.Feet = (W.Feet + Ride()).Up(2.2); // Unreal keeps characters this far above the floor.
+		S.Feet = W.Feet + Ride();
 		S.Desired = Desired;
 		S.Carried = Drift * (Time - W.LastSeen);
 		W.LastSeen = Time;
 		S.bGrounded = W.bGrounded;
-		S.bHasGoal = true;
+		S.bHasPath = W.bMoving && W.Index < W.Path.size();
+		// Nobody tells the goal of a character without a path, but it may head for a player.
+		S.bHasGoal = S.bHasPath || (W.Mind == Brain::Straight && W.bGoalIsPlayer && HeadsFor(W.Feet, Desired, W.Goal));
 		S.Goal = W.Goal + Ride();
-		S.bHasPath = W.Index < W.Path.size();
 		if (S.bHasPath)
 		{
 			S.Remaining = Remaining(W);
@@ -572,7 +781,6 @@ struct Crowd
 		Around.Self = I;
 		W.Order = W.Helper.Update(Observe(W, Desired), W.Size, Around, Places);
 		MaxQueries = std::max(MaxQueries, Around.Queries);
-		MaxRoutes = std::max(MaxRoutes, Around.Routes);
 		++W.Motions[static_cast<std::size_t>(W.Helper.GetMotion())];
 		if (W.Order.bBecameStuck) { ++W.TimesStuck; ++W.Causes[static_cast<std::size_t>(W.Helper.GetCause())]; }
 		if (W.Order.bStartedAction) { ++W.Used[static_cast<std::size_t>(W.Helper.GetAction())]; }
@@ -582,23 +790,26 @@ struct Crowd
 		{
 			++W.Teleports;
 			bTeleportSeen |= PlayerSees(W.Feet, W.Size) || PlayerSees(W.Order.Destination - Ride(), W.Size);
-			W.Feet = W.Order.Destination - Ride();
+			W.Feet = (W.Order.Destination - Ride()).Up(Hover);
+			for (const Box& B : Map.Boxes)
+			{
+				bTeleportInside |= B.Distance(W.Feet) < B.Reach(W.Feet.Z, W.Size.Radius, W.Size.Height) - 1.6; // The probes are that much slimmer.
+			}
 			W.Velocity = {};
 			W.Order.What = Command::Kind::Hold;
 		}
-		if (W.Order.bRepath) { Repath(W); }
+		if (W.Order.bRepath && W.bMoving) { Repath(W); }
 	}
 
 	/** Independent of the code under test, and denser. */
 	bool PlayerSees(const Vec& Feet, const Body& Size) const
 	{
-		for (const Viewer& V : Players)
+		for (const Vec& Eye : Players)
 		{
 			for (int K = 0; K <= 8; ++K)
 			{
-				const Vec P = Feet.Up(5 + (Size.Height - 10) * K / 8), D = P - V.Eye;
-				const double Facing = (D.Dot2(V.Forward) + D.Z * V.Forward.Z) / std::max(1.0, D.Length());
-				if (Facing > std::cos(55 * 0.01745) && Map.SightClear(V.Eye, P)) { return true; }
+				const Vec P = Feet.Up(5 + (Size.Height - 10) * K / 8), Side = (P - Eye).Unit2().Side() * (0.8 * Size.Radius);
+				if (Map.SightClear(Eye, P) || Map.SightClear(Eye, P + Side) || Map.SightClear(Eye, P - Side)) { return true; }
 			}
 		}
 		return false;
@@ -622,54 +833,35 @@ struct Crowd
 	}
 };
 
-/**
- * Unreal sweeps a capsule. Its ends are round, so it comes closer to what only its ends can touch
- * than the upright cylinder that walks here does.
- */
+inline void View::Count(int Cost) { Queries += Cost; All->Spent += Cost; }
 inline SweepHit View::Sweep(const Vec& WorldFrom, const Vec& WorldTo, double Radius, double Height, bool bCharacters)
 {
-	++Queries;
+	Count(1);
 	const Vec From = WorldFrom - All->Ride(), Way = WorldTo - WorldFrom;
-	SweepHit Hit;
-	double Best = 2;
 	for (std::size_t I = 0; I < All->Map.Boxes.size(); ++I)
 	{
-		const Box& B = All->Map.Boxes[I];
-		if (!B.Spans(From.Z, From.Z + Height)) { continue; }
-		const double Above = From.Z + Radius - B.Top, Below = B.Bottom - (From.Z + Height - Radius);
-		const double Off = std::max({0.0, Above, Below});
-		const double Reach = std::sqrt(std::max(0.0, Radius * Radius - Off * Off));
-		if (B.Distance(From) < Reach - 0.01)
-		{
-			return {true, true, 0, {}, I + 1};
-		}
-		Vec Normal;
-		const double T = SweepDisc(B, From, Way, Reach, Normal);
-		if (T <= 1 && T < Best)
-		{
-			Best = T;
-			Hit = {true, false, T, Normal * (Reach / Radius) + Vec{0, 0, (Above > Below ? Off : -Off) / Radius}, I + 1};
-		}
+		if (All->Map.Boxes[I].Distance(From) < All->Map.Boxes[I].Reach(From.Z, Radius, Height) - 0.01) { return {true, true, 0, {}, I + 1}; }
 	}
-	if (bCharacters)
-	{
-		Vec Normal;
-		int Index;
-		const double T = All->SweepAll(Self, From, Way, Radius, From.Z, From.Z + Height, true, Normal, Index);
-		if (Index == -2 && T < Best) { Hit = {true, false, T, Normal, 0}; }
-	}
-	return Hit;
+	Vec Normal;
+	int Hit;
+	const double T = All->SweepAll(Self, From, Way, Radius, Height, bCharacters, Normal, Hit);
+	if (Hit == -1) { return {}; }
+	if (Hit == -2) { return {true, false, T, Normal, 0}; }
+	const Box& B = All->Map.Boxes[static_cast<std::size_t>(Hit)];
+	const double Flat = B.Reach(From.Z, Radius, Height) / Radius;
+	const double Up = std::sqrt(std::max(0.0, 1 - Flat * Flat)) * (From.Z + Radius > B.Top ? 1 : -1);
+	return {true, false, T, Normal * Flat + Vec{0, 0, Up}, static_cast<std::uint64_t>(Hit) + 1};
 }
 inline bool View::FindFloor(const Vec& Feet, double Up, double Down, Vec& Floor)
 {
-	++Queries;
+	Count(1);
 	const bool bFound = All->Map.FloorUnder(Feet - All->Ride(), Up, Down, Floor);
 	Floor = Floor + All->Ride();
 	return bFound;
 }
 inline int View::FindNeighbours(const Vec& WorldFeet, double Reach, Neighbour* Found, int Max)
 {
-	++Queries;
+	Count(1);
 	int Num = 0;
 	const Vec Feet = WorldFeet - All->Ride();
 	const Walker& Me = All->Walkers[Self];
@@ -688,13 +880,14 @@ inline int View::FindNeighbours(const Vec& WorldFeet, double Reach, Neighbour* F
 }
 inline bool View::NearestNav(const Vec& Feet, double Reach, Vec& Point)
 {
-	const int S = All->Map.NearestSurface(Feet - All->Ride(), Reach);
+	Count(1);
+	const int S = All->Map.NearestSurface(Feet - All->Ride(), Reach, std::clamp(Reach, 60.0, 200.0));
 	if (S >= 0) { Point = All->Map.SurfacePoint(S) + All->Ride(); }
 	return S >= 0;
 }
 inline bool View::FindRoute(const Vec& From, const Vec& To, std::vector<Vec>& Points)
 {
-	++Routes;
+	Count(budget::Route);
 	const bool bFound = All->Map.FindRoute(From - All->Ride(), To - All->Ride(), Points);
 	for (Vec& P : Points) { P = P + All->Ride(); }
 	return bFound;
@@ -703,20 +896,21 @@ inline void View::PathAhead(double Distance, std::vector<Vec>& Points)
 {
 	const Walker& W = All->Walkers[Self];
 	Points = {W.Feet + All->Ride()};
-	for (std::size_t I = W.Index; I < W.Path.size() && Distance > 0; ++I)
+	for (std::size_t I = W.Index; W.bMoving && I < W.Path.size() && Distance > 0; ++I)
 	{
 		const Vec P = W.Path[I] + All->Ride();
 		Distance -= (P - Points.back()).Length2();
 		Points.push_back(P);
 	}
 }
-inline int View::FindViewers(Viewer* Found, int Max)
+inline int View::FindEyes(Vec* Found, int Max)
 {
 	const int Num = std::min(Max, static_cast<int>(All->Players.size()));
-	std::copy_n(All->Players.begin(), Num, Found);
+	for (int I = 0; I < Num; ++I) { Found[I] = All->Players[static_cast<std::size_t>(I)] + All->Ride(); }
 	return Num;
 }
-inline bool View::SightClear(const Vec& From, const Vec& To) { return All->Map.SightClear(From, To); }
+inline bool View::SightClear(const Vec& From, const Vec& To) { Count(1); return All->Map.SightClear(From - All->Ride(), To - All->Ride()); }
 inline std::string View::ObjectName(std::uint64_t Object) { return All->Map.Boxes[static_cast<std::size_t>(Object - 1)].Name; }
-inline bool View::MayPlanNow() { return All->PlansLeft-- > 0; }
+inline bool View::MayLookNow() { return All->Spent < budget::Look; }
+inline bool View::MayPlanNow() { return All->Spent < budget::Plan; }
 }

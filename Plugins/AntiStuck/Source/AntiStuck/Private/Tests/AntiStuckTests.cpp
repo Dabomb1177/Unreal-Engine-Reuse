@@ -15,17 +15,17 @@
 
 namespace
 {
-/** A floor, and a ledge 60 cm high that a character with a step height of 45 cm walks against. */
+/** A floor, and a ledge that is too high for the step height of 45 cm of the character that walks against it. */
 struct FLedgeWorld
 {
-	FLedgeWorld()
+	explicit FLedgeWorld(double Height = 60)
 	{
 		World = UWorld::CreateWorld(EWorldType::Game, false);
 		GEngine->CreateNewWorldContext(EWorldType::Game).SetCurrentWorld(World);
 		World->InitializeActorsForPlay(FURL());
 		World->BeginPlay();
 		AddBox(FVector(0, 0, -50), FVector(2000, 2000, 50));
-		AddBox(FVector(700, 0, 30), FVector(500, 1000, 30));
+		AddBox(FVector(700, 0, 0.5 * Height), FVector(500, 1000, 0.5 * Height));
 
 		Character = World->SpawnActor<ACharacter>(ACharacter::StaticClass(), FTransform(FVector(0, 0, 95)));
 		Character->GetCharacterMovement()->bRunPhysicsWithNoController = true;
@@ -104,6 +104,25 @@ bool FAntiStuckLedgeTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAntiStuckHopTest, "Reuse.AntiStuck.HopsWhenItBrakesInTheAir",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FAntiStuckHopTest::RunTest(const FString& Parameters)
+{
+	FLedgeWorld Test(90);
+	UCharacterMovementComponent* Movement = Test.Character->GetCharacterMovement();
+	Movement->BrakingDecelerationFalling = 1500; // As in the third person template.
+	Movement->GravityScale = 1.75f;
+	UAntiStuckComponent* Component = Test.AddHelp();
+	for (int32 I = 0; I < 600 && (Test.FeetHeight() < 85 || !Movement->IsMovingOnGround()); ++I)
+	{
+		Test.Step();
+	}
+	TestTrue(TEXT("it stands on the ledge"), Test.FeetHeight() >= 85 && Movement->IsMovingOnGround());
+	TestTrue(TEXT("it hopped"), Component->GetAction() == EAntiStuckAction::Hop);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAntiStuckPauseTest, "Reuse.AntiStuck.PauseLetsGo",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
 
@@ -111,15 +130,18 @@ bool FAntiStuckPauseTest::RunTest(const FString& Parameters)
 {
 	FLedgeWorld Test;
 	UAntiStuckComponent* Component = Test.AddHelp();
-	const UCharacterMovementComponent* Movement = Test.Character->GetCharacterMovement();
+	UCharacterMovementComponent* Movement = Test.Character->GetCharacterMovement();
+	Movement->SetAvoidanceEnabled(true);
 	for (int32 I = 0; I < 480 && Movement->MaxStepHeight < 46; ++I)
 	{
 		Test.Step();
 	}
 	TestTrue(TEXT("it raises the step height"), Movement->MaxStepHeight > 46);
+	TestFalse(TEXT("avoidance does not turn it away meanwhile"), Movement->bUseRVOAvoidance);
 	Component->SetPaused(true);
 	TestFalse(TEXT("it no longer controls the character"), Component->IsRecovering());
 	TestEqual(TEXT("the step height is the character's own again"), Movement->MaxStepHeight, 45.f);
+	TestTrue(TEXT("avoidance is on again"), Movement->bUseRVOAvoidance);
 	return true;
 }
 

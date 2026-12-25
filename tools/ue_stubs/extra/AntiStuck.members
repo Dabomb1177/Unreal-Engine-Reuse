@@ -1,0 +1,12 @@
+// Members Plugins/AntiStuck uses that the shared stand-ins lack, one class a line.
+FCollisionResponseParams: struct FCollisionResponseContainer { bool SetResponse(ECollisionChannel Channel, ECollisionResponse NewResponse); } CollisionResponse; FCollisionResponseParams(ECollisionResponse DefaultResponse = ECR_Block);
+FCollisionQueryParams: void AddIgnoredComponent(const UPrimitiveComponent* InIgnoreComponent);
+UActorComponent: virtual void AddTickPrerequisiteActor(AActor* PrerequisiteActor); virtual void AddTickPrerequisiteComponent(UActorComponent* PrerequisiteComponent); virtual void RemoveTickPrerequisiteActor(AActor* PrerequisiteActor); virtual void RemoveTickPrerequisiteComponent(UActorComponent* PrerequisiteComponent); bool IsComponentTickEnabled() const;
+USceneComponent: virtual bool IsVisible() const; AActor* GetAttachmentRootActor() const;
+UPrimitiveComponent: virtual void InitSweepCollisionParams(FCollisionQueryParams& OutParams, FCollisionResponseParams& OutResponseParam) const; void IgnoreActorWhenMoving(AActor* Actor, bool bShouldIgnore); virtual int32 GetNumMaterials() const; virtual class UMaterialInterface* GetMaterial(int32 ElementIndex) const;
+UMovementComponent: virtual float GetGravityZ() const;
+UPawnMovementComponent: FVector GetPendingInputVector() const;
+UCharacterMovementComponent: float GetWalkableFloorZ() const; uint8 bRunPhysicsWithNoController : 1; float BrakingDecelerationFalling;
+ACharacter: virtual UPrimitiveComponent* GetMovementBase() const; bool HasAnyRootMotion() const; class UAnimMontage* GetCurrentMontage() const;
+UPathFollowingComponent: UObject* GetCurrentCustomLinkOb() const;
+FNavigationPath: void Invalidate(); bool WillRecalculateOnInvalidation() const; TSharedPtr<const struct FNavigationQueryFilter> GetFilter() const;

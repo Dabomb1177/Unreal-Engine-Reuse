@@ -1,6 +1,6 @@
 # AntiStuck
 
-Add one component to an AI character that walks with ordinary Unreal pathfinding. When it gets stuck on
+Add one component to an AI character that walks by its movement component. When it gets stuck on
 a wall, a railing, a stair edge, a ledge or other characters, it notices within about a second, works out
 why, and frees itself. What helped is remembered per place and shared, so the next character that gets
 stuck there acts after 0.3 s and does the right thing first. Every place is written to a file, so that
@@ -8,19 +8,28 @@ the map can be repaired.
 
 ## Use it
 
-Add **Anti Stuck** to the character, in C++ or in the Blueprint's Components panel. Nothing else has to
-change: `MoveToActor`, `AI MoveTo`, behavior trees and StateTree go on as before.
+In the character's Blueprint: Components panel, **Add**, **Anti Stuck**. In C++:
 
 ```cpp
-// Constructor of the zombie character. #include "AntiStuckComponent.h", and add "AntiStuck" to the
-// game module's dependencies.
+// Zombie.h: UPROPERTY(VisibleAnywhere) TObjectPtr<class UAntiStuckComponent> AntiStuck;
+// Zombie.cpp, in the constructor. #include "AntiStuckComponent.h", and add "AntiStuck" to the
+// dependencies in the game module's Build.cs.
 AntiStuck = CreateDefaultSubobject<UAntiStuckComponent>(TEXT("AntiStuck"));
 ```
 
-Call `SetPaused(true)` while the game itself holds or moves the character with path following still
-running (a grab, a scripted climb), and when a corpse keeps its movement component. Not needed for
-attacks after arriving, root motion montages, smart links, falling, swimming, flying, or a maximum speed
-of 0: these are recognized.
+Nothing else has to change, however the AI asks for its moves: `AI MoveTo`, behavior trees, StateTree,
+`MoveToActor` on a timer or every frame, a Detour crowd, RVO avoidance (off while it frees itself), or
+`AddMovementInput` straight towards the player.
+
+**Root motion.** Many zombie packs walk by root motion, and nothing can steer them. They are left alone,
+`IsMovedByRootMotion()` turns true, and the log warns once per class. To get help: in the Animation
+Blueprint's Class Defaults set *Root Motion Mode* to *Root Motion from Montages Only*, turn on *Force
+Root Lock* in the walk and run animations, and set *Max Walk Speed* to the speed they were made for.
+
+**Barricades.** A character that attacks something in its way while its move request goes on looks stuck,
+and would be led away. Montages up to 5 s are recognized. For anything else, stop the move, or call
+`SetPaused(true)` until it is done. The same goes for a grab, a scripted climb, and a corpse that keeps
+its movement component. Not needed after arriving, on smart links, or with a maximum speed of 0.
 
 Optional: when nothing helps, respawn it instead of waiting.
 
@@ -61,10 +70,13 @@ Fix the map there rather than relying on recovery: each time still costs the cha
 
 Each action has a time limit and counts only if the character really got past the place. Otherwise the
 next one follows, including backing off to come from another angle. When it keeps being sent back to the
-same place, it stops trying the same things. The last action is relocation to a place further along, only
-while no player is near or can see either place. After giving up it waits 5 s, then
-longer each time, up to 60 s. A queue, a slow walk along a wall, a knockback and a moving platform are not
-mistaken for being stuck.
+same place, it stops trying the same things. After giving up it waits 5 s, then longer each time, up to
+60 s. A queue, a slow walk along a wall, a knockback and a moving platform are not mistaken for being stuck.
+
+The last action is relocation to a place further along. Conditions: no player is within
+`RelocatePlayerDistance` of either place or has a free line of sight to it, in whatever direction they
+look; the body fits there; the navmesh connects both places; and the way between them is open above
+`MaxHopHeight`, so a closed door or a wall is never passed, even when the navmesh goes through it.
 
 ## Settings
 
@@ -77,10 +89,10 @@ mistaken for being stuck.
 | `MaxDrop` | 150 cm | deepest drop it may walk off |
 | `bMaySqueeze` | true | pass through other AI characters in a jam |
 | `bMayRelocate` | true | allow relocation |
-| `RelocatePlayerDistance` | 800 cm | never relocate closer to a player |
+| `RelocatePlayerDistance` | 800 cm | never relocate from or to a place closer to a player |
 | `bReturnToNavmesh` | true | walk back after 3 s idle off the navmesh, if it followed a path before |
 
-They are read at BeginPlay. Set `MaxHopHeight` to 0 if low walls are meant to keep the character out.
+They are read at BeginPlay. Set `MaxHopHeight` to 0 if low walls or open windows are meant to keep it out.
 
 ## Multiplayer
 
@@ -92,18 +104,24 @@ character movement. On clients the component does not tick, and its events and g
 - Log category `LogAntiStuck`: `BP_Zombie_C_3 at ...: stuck, cause LowObstacle, action None`, then
   `acts`, then `free` or `gave up`.
 - Events `OnStuck`, `OnRecoveryStarted`, `OnFreed`, `OnGaveUp`; `GetMotion()` for what it sees now.
-- `python3 reuse.py core-test AntiStuck` prints arrivals with and without help. `Reuse.AntiStuck.*` are
-  the tests inside Unreal.
+- Nothing in the log although it is stuck? Look for the root motion warning, then at `IsPaused()`. The
+  component must be on the server's character, which must be possessed by an AI controller.
+- `python3 reuse.py core-test AntiStuck` prints arrivals with and without help, in a simulation of the
+  movement component. `Reuse.AntiStuck.*` are the tests inside Unreal.
 
 A character that is doing well costs one check every 0.1 s without any trace. Traces begin when it slows
-down; at most two characters per frame may search for a way, with up to a few hundred traces each.
+down. All characters of a world share 400 of them per frame (a path query counts as 20); a search that has
+begun may exceed that by up to 250. A large horde that is stuck all at once frees itself more slowly, but
+costs no more.
 
 ## Limits
 
 - Only `ACharacter` with `UCharacterMovementComponent`, upright, gravity along -Z.
-- Not for characters whose walking itself is root motion: they are left alone.
-- Characters moved with `AddMovementInput` are helped too, but without knowledge of their goal there are
-  no detours. Player-controlled characters are never touched.
+- Without path following, a goal is only known when it walks straight towards a player's pawn. Then it is
+  led along the navmesh until the way is free. Otherwise there are no detours, and relocation
+  only leads back to the navmesh.
+- Player-controlled characters are never touched.
 - Hop plays no animation. Use `OnRecoveryStarted` with `EAntiStuckAction::Hop`.
-- Line of sight for relocation uses the Visibility channel. Glass that blocks this channel hides.
+- Sight is tested with a grid of lines on the Visibility channel. Only visible, fully opaque things hide a
+  character; a very thin gap between two lines is missed.
 - What was learned lasts as long as the world, and is not read back from the file.

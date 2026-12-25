@@ -26,9 +26,12 @@ public:
 
 	/** Called by every component that starts to work in this world. Returns a different number each time. */
 	uint32 Join();
-	/** Allows only a few expensive searches per frame. */
-	bool MayPlanNow();
+	/** What the world queries of all characters have cost in this frame, counted in sweeps. */
+	int32 GetSpent();
+	void Spend(int32 Sweeps);
 	void NoteChange() { bChanged = true; }
+	/** True the first time it is called for this class. */
+	bool IsFirstOf(const UClass* Class);
 
 	reuse::antistuck::PlaceMemory Places;
 
@@ -42,7 +45,8 @@ private:
 
 	FTimerHandle WriteTimer;
 	uint32 Members = 0;
-	uint64 PlanFrame = 0;
-	int32 PlansThisFrame = 0;
+	uint64 SpentFrame = 0;
+	int32 Spent = 0;
 	bool bChanged = false;
+	TSet<FName> KnownClasses;
 };

@@ -18,15 +18,26 @@ uint32 UAntiStuckSubsystem::Join()
 	return Members;
 }
 
-bool UAntiStuckSubsystem::MayPlanNow()
+int32 UAntiStuckSubsystem::GetSpent()
 {
-	constexpr int32 PlansPerFrame = 2;
-	if (PlanFrame != GFrameCounter)
+	if (SpentFrame != GFrameCounter)
 	{
-		PlanFrame = GFrameCounter;
-		PlansThisFrame = 0;
+		SpentFrame = GFrameCounter;
+		Spent = 0;
 	}
-	return PlansThisFrame++ < PlansPerFrame;
+	return Spent;
+}
+
+void UAntiStuckSubsystem::Spend(int32 Sweeps)
+{
+	Spent = GetSpent() + Sweeps;
+}
+
+bool UAntiStuckSubsystem::IsFirstOf(const UClass* Class)
+{
+	bool bKnown = false;
+	KnownClasses.Add(Class->GetFName(), &bKnown);
+	return !bKnown;
 }
 
 FString UAntiStuckSubsystem::WriteReport()

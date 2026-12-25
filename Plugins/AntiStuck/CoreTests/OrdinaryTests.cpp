@@ -54,7 +54,7 @@ double FrameTime(Random& R, double Usual)
 
 TEST(WalkingAroundAtAnyTickRate)
 {
-	for (int Seed = 0; Seed < 60; ++Seed)
+	for (int Seed = 0; Seed < 120 / Thinning; ++Seed)
 	{
 		Random R(static_cast<std::uint64_t>(Seed));
 		Crowd World;
@@ -65,6 +65,8 @@ TEST(WalkingAroundAtAnyTickRate)
 		Size.Speed = R.In(40, 700);
 		const Vec Start = Somewhere(World.Map, R);
 		World.Add(Start, Start, true, Size).Acceptance = std::max(45.0, Size.Speed * Usual); // Or it would overshoot for ever.
+		World.Walkers[0].Mind = static_cast<Brain>(Seed / 2 % 3);
+		World.Walkers[0].Acceleration = Seed % 7 ? 2048 : 300;
 		while (World.Time < 40)
 		{
 			World.Step(FrameTime(R, Usual));
@@ -97,7 +99,7 @@ TEST(SlidingAlongALongWallIsProgress)
 		const double Angle = R.In(20, 78) * 0.01745;
 		Walker& W = World.Add({-90, R.In(-80, -45), 0}, {1300, 100, 0}, true);
 		W.Path = {W.Feet, {920 + 600 * std::cos(Angle), 600 * std::sin(Angle), 0}};
-		W.NextRepath = 1e9;
+		W.bMoving = true;
 		while (World.Time < 25 && W.Feet.X < 900)
 		{
 			World.Step(1 / 30.0);
@@ -109,7 +111,7 @@ TEST(SlidingAlongALongWallIsProgress)
 
 TEST(WaitingAroundAPlayer)
 {
-	for (int Seed = 0; Seed < 10; ++Seed)
+	for (int Seed = 0; Seed < 16; ++Seed)
 	{
 		Random R(static_cast<std::uint64_t>(Seed));
 		Crowd World;
@@ -119,7 +121,9 @@ TEST(WaitingAroundAPlayer)
 		const Vec Player{R.In(-200, 200), R.In(-100, 100), 0};
 		for (int I = 0; I < 28; ++I)
 		{
-			World.Add({-560 + 80.0 * (I % 14), (I < 14 ? -350 : 350) + R.In(-20, 20), 0}, Player, true).Acceptance = 105;
+			Walker& W = World.Add({-560 + 80.0 * (I % 14), (I < 14 ? -350 : 350) + R.In(-20, 20), 0}, Player, true);
+			W.Acceptance = 105;
+			W.Mind = static_cast<Brain>(Seed % 4);
 		}
 		World.Run(30);
 		ExpectCalm(World, "waiting around a player", Seed);
@@ -160,7 +164,9 @@ TEST(ChasingAPlayerWhoRunsInCircles)
 		const double Radius = R.In(120, 300), Speed = R.In(300, 420) / Radius;
 		for (int I = 0; I < 14; ++I)
 		{
-			World.Add({-550 + 78.0 * I, R.In(-350, -300), 0}, {}, true).Acceptance = 60;
+			Walker& W = World.Add({-550 + 78.0 * I, R.In(-350, -300), 0}, {}, true);
+			W.Acceptance = 60;
+			W.Mind = static_cast<Brain>(Seed % 4);
 		}
 		while (World.Time < 30)
 		{
@@ -182,6 +188,7 @@ TEST(BeingThrownPushedAndHeld)
 		Random R(static_cast<std::uint64_t>(Seed));
 		Crowd World;
 		Honest(World.Map, R, Seed % 4);
+		World.Config.bReturnToNavmesh = false; // Some land where no path starts, and then need just that.
 		World.Add(Somewhere(World.Map, R), Somewhere(World.Map, R), true);
 		double NextHit = 1, HeldUntil = 0;
 		Vec Push;
@@ -202,7 +209,9 @@ TEST(BeingThrownPushedAndHeld)
 				else { HeldUntil = World.Time + R.In(0.2, 0.55); Push = Seed % 3 == 1 ? Vec{250 * std::cos(A), 250 * std::sin(A), 0} : Vec{}; }
 			}
 			// A flinch or a shove: for a moment the character does not do what it is asked to.
+			// Its path starts anew afterwards, for the old one may now lie behind a wall.
 			const Vec Before = W.Feet;
+			if (World.Time < HeldUntil || !W.bGrounded) { W.NextRepath = std::max(HeldUntil, World.Time + 0.01); }
 			World.Step(1 / 30.0);
 			if (World.Time < HeldUntil && W.bGrounded)
 			{

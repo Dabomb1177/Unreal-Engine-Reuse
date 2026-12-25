@@ -60,6 +60,8 @@ public:
 	PlaceId Confirm(const Vec& Feet, const Vec& Heading, Cause Why, double Time);
 	void Describe(PlaceId Id, double Height, double StepHeight, double Left, double Right, const std::string& Obstacle);
 	void Learn(PlaceId Id, Action What, bool bWorked, const Vec* Hint);
+	/** No way was found to do it here, so the next character should begin with something else. */
+	void RuleOut(PlaceId Id, Action What);
 	void NoteEnd(PlaceId Id, bool bFreed);
 
 	/** Expected chance that an action works here; Prior is what to assume without experience. */

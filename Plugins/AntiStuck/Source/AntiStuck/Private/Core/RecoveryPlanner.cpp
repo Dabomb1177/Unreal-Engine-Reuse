@@ -115,7 +115,7 @@ void Planner::ProbeObstacle(Diagnosis& Found)
 		{
 			TopFrom = T;
 		}
-		if ((bTop && (Found.bLanding || T - TopFrom < 1.05 * Radius)) || !Stands(Floor))
+		if ((bTop && (Found.bLanding || T - TopFrom < 1.05 * Radius)) || !Lands(Floor))
 		{
 			continue;
 		}
@@ -213,10 +213,10 @@ Diagnosis Planner::Diagnose()
 		return Found;
 	}
 	std::vector<Vec> Route;
-	if (Who.bHasGoal && Around.HasNav() && !Around.FindRoute(Who.Feet, Who.Goal, Route))
+	if (Who.bHasPath && Around.HasNav() && !Around.FindRoute(Who.Feet, Who.Goal, Route))
 	{
 		PathPoints(4 * Radius, Radius, Route);
-		if (!Who.bHasPath || (Route.back() - Who.Feet).Length2() < 2.5 * Radius)
+		if ((Route.back() - Who.Feet).Length2() < 2.5 * Radius)
 		{
 			Found.Why = Cause::GoalUnreachable;
 			return Found;
@@ -228,7 +228,7 @@ Diagnosis Planner::Diagnose()
 		return Found;
 	}
 	const double Rise = Who.Target.Z - Who.Feet.Z;
-	const bool bAtTarget = Who.bHasPath && (Who.Target - Who.Feet).Length2() < 2 * Radius;
+	const bool bAtTarget = (Who.bHasPath || !Who.Route.empty()) && (Who.Target - Who.Feet).Length2() < 2 * Radius;
 	Vec Floor;
 	if (Rise > Who.Size.StepHeight && bAtTarget)
 	{
@@ -240,7 +240,16 @@ Diagnosis Planner::Diagnose()
 		Found.Why = Cause::TargetBelow; // It stands at an edge, and does not walk over it.
 		Found.Height = 5;
 		Found.bLanding = Around.FindFloor(Who.Feet + Who.Heading * (2.2 * Radius), 5, Config.MaxDrop, Found.Landing)
-			&& Stands(Found.Landing);
+			&& Lands(Found.Landing);
+	}
+	else
+	{
+		bCharacters = true;
+		if (Move(Who.Feet, Who.Feet + Who.Heading * 8, FloorSkin).bHit)
+		{
+			Found.Why = Cause::CrowdJam;
+		}
+		bCharacters = false;
 	}
 	return Found;
 }
@@ -274,7 +283,8 @@ Verdict Planner::Make(Action What, const Diagnosis& Found, int Round, std::uniqu
 		break;
 	case Action::Detour:
 		// When no known route will do, look for one step by step, much further than SteerClear does.
-		Outcome = Round == DetourRounds - 1 ? PlanSteer(Found.Why, 4 * Config.MaxLocalWalk, Search, Result) : Known(PlanDetour(Round, Result));
+		Outcome = Round == DetourRounds - 1 ? PlanSteer(Found.Why, 4 * Config.MaxLocalWalk, Search, Result)
+			: Known(PlanDetour(Round, Result));
 		break;
 	case Action::StepUp: Outcome = Known(PlanStep(Found, Result)); break;
 	case Action::Hop: Outcome = Known(PlanHop(Found, Result)); break;
@@ -329,6 +339,20 @@ Verdict Planner::PlanSteer(Cause Why, double Reach, std::unique_ptr<WaySearch>& 
 	{
 		return Verdict::Working;
 	}
+	if (Outcome == WaySearch::Outcome::Found && !Who.bHasPath)
+	{
+		// Left alone it would walk straight into the next wall. Lead it on along the route.
+		double Length = 0;
+		for (std::size_t I = 1; I < Who.Route.size(); ++I)
+		{
+			Length += (Who.Route[I] - Who.Route[I - 1]).Length2();
+			if (Length > Search->Rejoined())
+			{
+				Result.Way.push_back(Who.Route[I]);
+				Result.bRoute = true;
+			}
+		}
+	}
 	Search.reset();
 	if (Why == Cause::Orbiting)
 	{
@@ -373,7 +397,7 @@ bool Planner::PlanHop(const Diagnosis& Found, Plan& Result)
 		{
 			Floor = Found.Landing;
 		}
-		else if (!Around.FindFloor((Found.Landing + Side * Aside).Up(5), 5, 10, Floor) || !Stands(Floor))
+		else if (!Around.FindFloor((Found.Landing + Side * Aside).Up(5), 5, 10, Floor) || !Lands(Floor))
 		{
 			continue;
 		}
@@ -513,12 +537,20 @@ bool Planner::PlanDetour(int Round, Plan& Result)
 	{
 		return false;
 	}
-	// The navmesh was wrong once here. Believe it a second time only when nothing better was found.
+	const Place* Here = Places.Get(Who.Where);
+	const ActionRecord* Known = Here ? &Here->Actions[static_cast<std::size_t>(Action::Detour)] : nullptr;
+	// The navmesh was wrong once here. Believe it a second time only when nothing better was found,
+	// and never again when that has failed all the time.
 	const bool bCareful = Round < DetourRounds / 2;
+	if (!bCareful && Known && Known->Tries > 4 && Known->Wins < 0.1 * Known->Tries)
+	{
+		return false;
+	}
 	double BestCost = 1e18;
 	std::vector<Vec> There, Onward;
 	const auto Try = [&](const Vec& Via)
 	{
+		Sweeps += 2 * budget::Route;
 		if (!Around.FindRoute(Via, Who.Goal, Onward) || Places.Crosses(Who.Where, Onward)
 			|| !Around.FindRoute(Who.Feet, Via, There) || There.empty() || Places.Crosses(Who.Where, There))
 		{
@@ -531,11 +563,15 @@ bool Planner::PlanDetour(int Round, Plan& Result)
 		}
 		BestCost = Cost;
 		Result.Way = There;
+		Result.bRoute = true;
+		if (!Who.bHasPath)
+		{
+			// Nobody finds the way on from there for it.
+			Result.Way.insert(Result.Way.end(), Onward.begin(), Onward.end());
+		}
 		return true;
 	};
 
-	const Place* Here = Places.Get(Who.Where);
-	const ActionRecord* Known = Here ? &Here->Actions[static_cast<std::size_t>(Action::Detour)] : nullptr;
 	if (Round == 0 && Known && Known->bHasHint && Try(Known->Hint))
 	{
 		return true;
@@ -569,45 +605,84 @@ bool Planner::PlanDetour(int Round, Plan& Result)
 bool Planner::IsSeen(const Vec& Feet)
 {
 	const double Radius = Who.Size.Radius, Height = Who.Size.Height;
-	const double Cosine = std::cos(std::min(Config.ViewHalfAngle, 180.0) * 0.017453292519943295);
-	Viewer Viewers[128];
-	const int Num = Around.FindViewers(Viewers, 128);
-	if (Num >= 128)
+	Vec Eyes[64];
+	const int Num = Around.FindEyes(Eyes, 64);
+	if (Num >= 64)
 	{
 		return true; // There may be more that it cannot check.
 	}
+	const Vec Middle = Feet.Up(0.5 * Height);
+	const auto Shows = [&](const Vec& Eye, const Vec& P)
+	{
+		++Sweeps;
+		return Around.SightClear(Eye, P);
+	};
 	for (int I = 0; I < Num; ++I)
 	{
-		const Vec Middle = Feet.Up(0.5 * Height), To = Middle - Viewers[I].Eye;
-		if (To.Length() < Config.RelocatePlayerDistance)
+		if ((Middle - Eyes[I]).Length() < Config.RelocatePlayerDistance)
 		{
 			return true;
 		}
-		const Vec Across = To.Unit2().Side() * Radius;
-		for (const Vec& P : {Feet.Up(10), Middle, Feet.Up(Height - 5), Middle + Across, Middle - Across})
+	}
+	for (int I = 0; I < Num; ++I)
+	{
+		// Where a player looks changes faster than the server learns of it, so all directions count.
+		// Neither does it know the exact place, so a step to each side counts as well.
+		const Vec Side = (Middle - Eyes[I]).Unit2().Side();
+		for (const double Step : {0.0, 150.0, -150.0})
 		{
-			const Vec Line = P - Viewers[I].Eye;
-			const double Facing = Line.Dot2(Viewers[I].Forward) + Line.Z * Viewers[I].Forward.Z;
-			if ((Config.ViewHalfAngle >= 180 || Facing >= Cosine * Line.Length()) && Around.SightClear(Viewers[I].Eye, P))
+			const Vec Eye = Eyes[I] + Side * Step;
+			if (Step != 0 && !Shows(Eyes[I], Eye))
 			{
-				return true;
+				continue;
+			}
+			for (int K = 0; K < 15; ++K)
+			{
+				if (Shows(Eye, Feet.Up(5 + (Height - 10) * (K / 3) / 4) + Side * (0.9 * Radius * (K % 3 - 1))))
+				{
+					return true;
+				}
 			}
 		}
 	}
 	return false;
 }
 
-bool Planner::MakeRelocation(Plan& Result)
+bool Planner::IsOpenBetween(const std::vector<Vec>& Route)
+{
+	const double Low = std::max({Config.MaxHopHeight, Config.MaxAssistedStep, Who.Size.StepHeight}) + 5;
+	const double Thin = 0.25 * Who.Size.Radius, Tall = std::max(Who.Size.Height - Low, 2 * Thin);
+	for (std::size_t I = 1; I < Route.size(); ++I)
+	{
+		++Sweeps;
+		if (Around.Sweep(Route[I - 1].Up(Low), Route[I].Up(Low), Thin, Tall, false).bHit)
+		{
+			return false;
+		}
+	}
+	return Route.size() > 1;
+}
+
+bool Planner::MakeRelocation(int& Next, Plan& Result)
 {
 	Result.What = Action::Relocate;
 	bCharacters = false;
+	Sweeps = 0;
 	const double Radius = Who.Size.Radius;
 	Vec Nav, P;
-	if (!Config.bMayRelocate || !Around.HasNav() || IsSeen(Who.Feet)
-		|| (!Who.bHasGoal && Around.NearestNav(Who.Feet, 1.5 * Radius, Nav))) // Nobody knows where it wants to go.
+	if (!Config.bMayRelocate || !Around.HasNav())
 	{
 		return false;
 	}
+	// It may only appear where it could have walked, if it were slim and could climb: not behind a
+	// closed door, and not on another part of the navmesh.
+	const bool bOnNav = Around.NearestNav(Who.Feet, 1.5 * Radius, Nav);
+	if ((!bOnNav && !Who.bHasAnchor) || (bOnNav && !Who.bHasGoal) || IsSeen(Who.Feet))
+	{
+		return false; // Nobody knows where it belongs, or where it wants to go.
+	}
+	const Vec From = bOnNav ? Nav : Who.Anchor;
+
 	std::vector<Vec> Candidates, Route;
 	PathPoints(900, 1.5 * Radius, Candidates);
 	Candidates.erase(Candidates.begin(), Candidates.begin() + (Candidates.size() > 2 ? 2 : 0));
@@ -618,30 +693,37 @@ bool Planner::MakeRelocation(Plan& Result)
 			Candidates.push_back(Who.Feet + Turned(Who.Heading, 45 * I) * Distance);
 		}
 	}
-	int Tests = 0;
-	Neighbour Other;
-	for (const Vec& C : Candidates)
+	if (!bOnNav)
 	{
-		if (!Around.NearestNav(C, 2 * Radius, Nav) || (Nav - Who.Feet).Length2() < 2 * Radius
-			|| !Around.FindFloor(Nav, Who.Size.StepHeight, Who.Size.StepHeight, P) || !Stands(P)
+		Candidates.push_back(Who.Anchor);
+	}
+	const int Num = static_cast<int>(Candidates.size());
+	for (int I = std::min(Next, Num - 1); I < Num; ++I)
+	{
+		if (Sweeps > MaxDetourSweeps)
+		{
+			Next = I; // Later.
+			return false;
+		}
+		Sweeps += 4;
+		Neighbour Other;
+		if (!Around.NearestNav(Candidates[static_cast<std::size_t>(I)], 2 * Radius, Nav) || (Nav - Who.Feet).Length2() < 2 * Radius
+			|| !Around.FindFloor(Nav, Who.Size.StepHeight, Who.Size.StepHeight, P) || Move(P, P, FloorSkin).bHit
 			|| Around.FindNeighbours(P, 0.5 * Radius, &Other, 1) > 0 || IsSeen(P))
 		{
 			continue;
 		}
-		if (Who.bHasGoal)
+		Sweeps += 2 * budget::Route;
+		if (!Around.FindRoute(From, P, Route) || !IsOpenBetween(Route)
+			|| (Who.bHasGoal && (!Around.FindRoute(P, Who.Goal, Route) || Places.Crosses(Who.Where, Route))))
 		{
-			if (++Tests > 8)
-			{
-				return false;
-			}
-			if (!Around.FindRoute(P, Who.Goal, Route) || Places.Crosses(Who.Where, Route))
-			{
-				continue;
-			}
+			continue;
 		}
+		Next = 0;
 		Result.Way = {P};
 		return true;
 	}
+	Next = 0;
 	return false;
 }
 }

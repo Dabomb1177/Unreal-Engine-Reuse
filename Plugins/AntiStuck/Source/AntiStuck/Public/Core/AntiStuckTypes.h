@@ -79,8 +79,6 @@ struct Settings
 	bool bReturnToNavmesh = true;
 	/** A character is never moved from or to a place closer to a player than this. */
 	double RelocatePlayerDistance = 800;
-	/** Half the angle of view, in degrees, in which a player is assumed to see. 180 means all round. */
-	double ViewHalfAngle = 80;
 	/** Queue length beyond which waiting characters count as jammed. */
 	int MaxQueueDepth = 48;
 	/** Seconds it waits behind a character that stands still for another reason than its own goal. */
@@ -149,11 +147,11 @@ struct Neighbour
 	bool bParked = false;
 };
 
-struct Viewer
-{
-	Vec Eye;
-	Vec Forward;
-};
+/**
+ * True when a character that is asked to move with Desired heads straight for Target. A character
+ * without a path that does so has a goal, although nobody says so.
+ */
+bool HeadsFor(const Vec& Feet, const Vec& Desired, const Vec& Target);
 
 /** The questions the algorithms ask about the surroundings. Only asked when something looks wrong. */
 class World
@@ -175,11 +173,23 @@ public:
 	virtual bool FindRoute(const Vec& From, const Vec& To, std::vector<Vec>& Points) = 0;
 	/** The next part of the path being followed, starting at the character. */
 	virtual void PathAhead(double Distance, std::vector<Vec>& Points) = 0;
-	virtual int FindViewers(Viewer* Found, int Max) = 0;
+	/** From where players see. */
+	virtual int FindEyes(Vec* Found, int Max) = 0;
 	virtual bool SightClear(const Vec& From, const Vec& To) = 0;
 	/** What to call an object in the report. */
 	virtual std::string ObjectName(std::uint64_t Object) = 0;
-	/** Return false to put off expensive work until a later update. */
+	/** Return false to put off a few queries, or the many of planning, until a later update. */
+	virtual bool MayLookNow() { return true; }
 	virtual bool MayPlanNow() { return true; }
 };
+
+/** What the queries of all characters may cost in a frame, counted in sweeps. */
+namespace budget
+{
+/** Beyond these nobody looks around, or plans, until the next frame. What has begun is finished. */
+constexpr int Look = 400;
+constexpr int Plan = 250;
+/** FindRoute costs about as much as this many sweeps; every other query costs one. */
+constexpr int Route = 20;
+}
 }
