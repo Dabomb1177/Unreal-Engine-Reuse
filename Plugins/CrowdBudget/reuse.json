@@ -1,7 +1,7 @@
 {
 	"name": "CrowdBudget",
 	"summary": "Keeps frame rate steady with hundreds of characters by spending detail only where players notice it.",
-	"multiplayer": "TODO: say what the server owns, what clients may ask for, and what they see",
-	"tags": [],
+	"multiplayer": "Nothing is replicated and clients ask for nothing. The server budgets AI, movement and network rate of AI characters and serves all players; each client budgets animation, shadows and mesh detail for its own view.",
+	"tags": ["performance", "ai", "animation", "movement", "network", "crowd", "significance", "level-of-detail"],
 	"requires": []
 }
