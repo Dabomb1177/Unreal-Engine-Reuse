@@ -1,7 +1,7 @@
 {
 	"name": "BlackBox",
-	"summary": "Records what happened and why each AI decided what it did, so agents can ask questions afterwards.",
-	"multiplayer": "TODO: say what the server owns, what clients may ask for, and what they see",
-	"tags": [],
+	"summary": "Flight recorder: records events, AI decisions with scores and causes, positions, damage, frame times and errors at low cost, survives crashes, and answers questions from the command line.",
+	"multiplayer": "Server and clients each write their own files of what they see; nothing recorded crosses the network and clients can ask the server for nothing. The server owns one always-relevant actor that replicates the identity and clock of its recording once a second as a property, so late joiners get it too and files of all machines can be read on one time line.",
+	"tags": ["debugging", "recording", "telemetry", "ai decisions", "crash", "performance", "multiplayer", "command line", "agents"],
 	"requires": []
 }

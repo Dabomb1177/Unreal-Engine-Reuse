@@ -8,7 +8,6 @@
 #define InitializeStandalone() AddToRoot()                                                     // void UGameInstance::InitializeStandalone(FName = NAME_None, UPackage* = nullptr)
 #define Shutdown() RemoveFromRoot()                                                            // virtual void UGameInstance::Shutdown()
 using FOnActorSpawned = TStubMulticast<AActor*>;
-class UDamageType : public UObject { public: static UClass* StaticClass(); };
 
 namespace ELogVerbosity { enum Type : uint8 { NoLogging, Fatal, Error, Warning, Display, Log, Verbose, VeryVerbose, All = VeryVerbose, NumVerbosity, VerbosityMask = 0xf }; }
 class FOutputDevice { public: virtual ~FOutputDevice(); virtual void Serialize(const TCHAR* V, ELogVerbosity::Type Verbosity, const FName& Category) = 0; virtual void Flush(); virtual bool CanBeUsedOnAnyThread() const; virtual bool CanBeUsedOnMultipleThreads() const; };

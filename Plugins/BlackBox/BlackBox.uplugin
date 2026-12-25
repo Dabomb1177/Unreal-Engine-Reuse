@@ -3,9 +3,9 @@
 	"Version": 1,
 	"VersionName": "0.1.0",
 	"FriendlyName": "BlackBox",
-	"Description": "Records what happened and why each AI decided what it did, so agents can ask questions afterwards.",
+	"Description": "Flight recorder: what happened and why each AI decided what it did, with answers from the command line.",
 	"Category": "Reuse",
-	"CanContainContent": true,
+	"CanContainContent": false,
 	"Modules": [
 		{
 			"Name": "BlackBox",
