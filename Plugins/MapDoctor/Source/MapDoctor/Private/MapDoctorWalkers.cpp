@@ -1,6 +1,7 @@
 #include "MapDoctorWalkers.h"
 
 #include "AIController.h"
+#include "BrainComponent.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/World.h"
@@ -8,6 +9,7 @@
 #include "GameFramework/CharacterMovementComponent.h"
 #include "MapDoctorConvert.h"
 #include "MapDoctorProbe.h"
+#include "NavFilters/NavigationQueryFilter.h"
 #include "NavigationData.h"
 #include "Navigation/PathFollowingComponent.h"
 
@@ -20,12 +22,14 @@ constexpr double StuckSeconds = 6;
 constexpr double LongestEntrance = 10;
 }
 
-void FMapDoctorWalkers::Start(UWorld& World, UClass& CharacterClass, const reuse::mapdoctor::Survey& Survey, const std::vector<reuse::mapdoctor::NavPoly>& Nav)
+int32 FMapDoctorWalkers::Start(UWorld& World, UClass& CharacterClass, const reuse::mapdoctor::Survey& Survey, const std::vector<reuse::mapdoctor::NavPoly>& Nav)
 {
 	Remove();
 	Results.clear();
 	Links.Reset();
 	Body = Survey.Character;
+	const AAIController* Own = Cast<AAIController>(CharacterClass.GetDefaultObject<ACharacter>()->AIControllerClass.GetDefaultObject());
+	Filter = Own ? Own->GetDefaultNavigationFilterClass() : nullptr;
 	for (const reuse::mapdoctor::NavPoly& Poly : Nav)
 	{
 		if (Poly.Corners.size() == 2)
@@ -44,9 +48,23 @@ void FMapDoctorWalkers::Start(UWorld& World, UClass& CharacterClass, const reuse
 		{
 			continue;
 		}
-		// Only the body is the game's own. Its behaviour would attack, wander or wait.
+		// Only the body is the game's own. Its behaviour would attack, wander or wait, so a plain controller moves
+		// it, also if the character asks for its controller itself.
 		Character->AutoPossessAI = EAutoPossessAI::Disabled;
+		Character->AIControllerClass = AAIController::StaticClass();
 		Character->FinishSpawning(Place);
+		if (!IsValid(Character))
+		{
+			continue;
+		}
+		if (!Character->GetController())
+		{
+			Character->SpawnDefaultController();
+		}
+		if (UBrainComponent* Brain = Character->FindComponentByClass<UBrainComponent>())
+		{
+			Brain->StopLogic(TEXT("Map Doctor"));
+		}
 		Character->SetCanBeDamaged(false);
 		UCapsuleComponent* Capsule = Character->GetCapsuleComponent();
 		Capsule->SetCollisionResponseToChannel(ECC_Pawn, ECR_Ignore);
@@ -59,19 +77,18 @@ void FMapDoctorWalkers::Start(UWorld& World, UClass& CharacterClass, const reuse
 			// Without this, root motion stands still where nothing is rendered.
 			Character->GetMesh()->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
 		}
-		if (Character->GetCharacterMovement()->MaxWalkSpeed <= 0)
+		UCharacterMovementComponent* Movement = Character->GetCharacterMovement();
+		Movement->SetAvoidanceEnabled(false);
+		if (Movement->MaxWalkSpeed <= 0)
 		{
-			Character->GetCharacterMovement()->MaxWalkSpeed = static_cast<float>(Body.Speed);
+			Movement->MaxWalkSpeed = static_cast<float>(Body.Speed);
 		}
-		AAIController* Controller = World.SpawnActor<AAIController>();
-		if (Controller)
-		{
-			Controller->Possess(Character);
-		}
+		AAIController* Controller = Cast<AAIController>(Character->GetController());
 		const double Now = World.GetTimeSeconds();
 		Walking.Add({Character, Controller, Index, Feet, Feet, Goal, Now, Now, false, false,
 			reuse::mapdoctor::WalkerWatch(StuckRadius, StuckSeconds, 20 + 3 * Route.Length / Body.Speed)});
 	}
+	return Walking.Num();
 }
 
 bool FMapDoctorWalkers::Update(UWorld& World)
@@ -100,7 +117,7 @@ bool FMapDoctorWalkers::Update(UWorld& World)
 		if (Controller->GetMoveStatus() == EPathFollowingStatus::Idle && Now >= One.NextTry)
 		{
 			One.NextTry = Now + 0.5;
-			const EPathFollowingRequestResult::Type Answer = Controller->MoveToLocation(One.Goal, ArrivalDistance / 2, false, true, true, true, nullptr, false);
+			const EPathFollowingRequestResult::Type Answer = Controller->MoveToLocation(One.Goal, ArrivalDistance / 2, false, true, true, true, Filter, false);
 			One.bNoPath = Answer == EPathFollowingRequestResult::Failed;
 			if (Answer == EPathFollowingRequestResult::AlreadyAtGoal)
 			{

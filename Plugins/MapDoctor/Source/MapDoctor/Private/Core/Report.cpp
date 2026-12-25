@@ -272,7 +272,7 @@ std::vector<KnownFinding> Compare(Survey& Now, const std::vector<KnownFinding>& 
 
 bool Passes(const Survey& Result, const Gate& Rule)
 {
-	return Result.bComplete && std::none_of(Result.Findings.begin(), Result.Findings.end(), [&Rule](const Finding& One) {
+	return Result.bComplete && !Result.bPartial && std::none_of(Result.Findings.begin(), Result.Findings.end(), [&Rule](const Finding& One) {
 		return One.Level >= Rule.FailAt && !(Rule.bHasBaseline && One.Status == Change::Unchanged);
 	});
 }
@@ -284,7 +284,7 @@ std::string ToJson(const Survey& Result, const ReportInfo& Info)
 	Out.Field("format", 1);
 	Out.Field("map", Info.Map);
 	Out.Field("date", Info.Date);
-	Out.Field("complete", Result.bComplete);
+	Out.Field("complete", Result.bComplete && !Result.bPartial);
 	Out.Field("passed", Passes(Result, Info.Rule));
 	Out.Field("compared_with_baseline", Info.Rule.bHasBaseline);
 	Out.Field("fails_at", ToText(Info.Rule.FailAt));
@@ -373,6 +373,7 @@ std::string ToMarkdown(const Survey& Result, const ReportInfo& Info)
 	Text += Format(". %d of %d walkers arrived. ", static_cast<int>(Arrived), static_cast<int>(Info.Walkers.size()));
 	Text += Info.Rule.bHasBaseline ? Format("The map fails on new findings that are %s or worse.\n", ToText(Info.Rule.FailAt))
 								   : Format("The map fails on findings that are %s or worse.\n", ToText(Info.Rule.FailAt));
+	Text += Result.bPartial ? "\n**Only a part of the map was examined.**\n" : "";
 	for (const std::string& Note : Result.Notes)
 	{
 		Text += "\n> " + OneLine(Note) + "\n";

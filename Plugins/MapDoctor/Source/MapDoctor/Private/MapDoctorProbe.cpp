@@ -13,6 +13,7 @@
 #include "GameFramework/Actor.h"
 #include "GameFramework/Pawn.h"
 #include "MapDoctorConvert.h"
+#include "NavMesh/RecastNavMesh.h"
 
 namespace
 {
@@ -66,7 +67,8 @@ int32 FMapDoctorProbe::IdOf(const UPrimitiveComponent* Component) const
 	{
 		return *Id;
 	}
-	const int32 Id = Known.Add({MapDoctor::ToCore(NameOf(*Component)), IsInvisible(*Component), Component->IsSimulatingPhysics()});
+	const int32 Id = static_cast<int32>(Known.size());
+	Known.push_back({MapDoctor::ToCore(NameOf(*Component)), IsInvisible(*Component), Component->IsSimulatingPhysics(), Component->Mobility == EComponentMobility::Movable});
 	Ids.Add(Component, Id);
 	return Id;
 }
@@ -151,5 +153,18 @@ reuse::mapdoctor::Contact FMapDoctorProbe::Sweep(const reuse::mapdoctor::Vec& Fr
 
 reuse::mapdoctor::Object FMapDoctorProbe::Describe(std::int32_t Id) const
 {
-	return Known.IsValidIndex(Id) ? reuse::mapdoctor::Object{Known[Id].Name, Known[Id].bHidden} : reuse::mapdoctor::Object{};
+	return Id >= 0 && Id < static_cast<int32>(Known.size()) ? reuse::mapdoctor::Object{Known[Id].Name, Known[Id].bHidden, Known[Id].bMovable} : reuse::mapdoctor::Object{};
+}
+
+void FMapDoctorProbe::SetNavmesh(const ARecastNavMesh& InMesh, TArray<NavNodeRef> InPolys)
+{
+	Mesh = &InMesh;
+	Polys = MoveTemp(InPolys);
+}
+
+double FMapDoctorProbe::NavHeight(std::int32_t Poly, const reuse::mapdoctor::Vec& OnPlane) const
+{
+	FVector Closest;
+	const bool bFound = Mesh && Polys.IsValidIndex(Poly) && Mesh->GetClosestPointOnPoly(Polys[Poly], MapDoctor::ToUnreal(OnPlane), Closest);
+	return bFound ? Closest.Z : OnPlane.Z;
 }

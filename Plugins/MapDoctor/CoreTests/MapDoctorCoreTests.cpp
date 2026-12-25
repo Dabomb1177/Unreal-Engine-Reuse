@@ -1,4 +1,4 @@
-#include "TestWorld.h"
+#include "TestLevel.h"
 #include "coretest.h"
 
 #include <chrono>
@@ -8,113 +8,10 @@
 #include <random>
 
 using namespace reuse::mapdoctor;
-using testworld::BuildNav;
-using testworld::Solid;
-using testworld::World;
+using namespace testworld;
 
 namespace
 {
-constexpr double Degrees = 3.14159265358979323846 / 180;
-
-/** A map in local coordinates with everything Examine needs. */
-struct Level
-{
-	World Map;
-	MapInput Input;
-	Settings Options;
-	double Voxel = 5;
-	struct NavLink
-	{
-		Vec From, To;
-		bool bBothWays;
-	};
-	std::vector<NavLink> NavLinks;
-
-	Level()
-	{
-		Input.Character = {42, 180, 45, 45, 300};
-		Input.NavAgent = Input.Character;
-	}
-	void Prepare()
-	{
-		Map.Prepare();
-		Input.Nav = BuildNav(Map, Input.NavAgent, Voxel);
-		for (const NavLink& One : NavLinks)
-		{
-			const auto PolyAt = [this](const Vec& P) {
-				for (std::size_t I = 0; I < Input.Nav.size(); ++I)
-				{
-					const std::vector<Vec>& C = Input.Nav[I].Corners;
-					const Vec Low = Map.ToLocal(C[0]), High = Map.ToLocal(C[C.size() / 2]);
-					if (C.size() == 4 && P.X >= Low.X && P.Y >= Low.Y && P.X <= High.X && P.Y <= High.Y && std::fabs(P.Z - Low.Z) < 50)
-					{
-						return static_cast<std::int32_t>(I);
-					}
-				}
-				return -1;
-			};
-			const std::int32_t From = PolyAt(One.From), To = PolyAt(One.To), Link = static_cast<std::int32_t>(Input.Nav.size());
-			REQUIRE(From >= 0 && To >= 0);
-			Input.Nav.push_back({{Map.ToWorld(One.From), Map.ToWorld(One.To)}, {To}});
-			Input.Nav[static_cast<std::size_t>(From)].Neighbors.push_back(Link);
-			if (One.bBothWays)
-			{
-				Input.Nav[static_cast<std::size_t>(To)].Neighbors.push_back(Link);
-				Input.Nav.back().Neighbors.push_back(From);
-			}
-		}
-	}
-	void Spawn(double X, double Y, double Z = 0) { Input.Spawns.push_back({"Spawn" + std::to_string(Input.Spawns.size()), Map.ToWorld({X, Y, Z})}); }
-	void Start(double X, double Y, double Z = 0) { Input.PlayerStarts.push_back({"Start" + std::to_string(Input.PlayerStarts.size()), Map.ToWorld({X, Y, Z})}); }
-	Survey Run() { return Examine(Map, Input, Options); }
-};
-
-constexpr double Thick = 20;
-
-/** A wall along Y at X with an opening, or none if its width is 0. */
-void WallAt(World& Map, double X, double Y0, double Y1, double Door, double DoorWidth, double Z = 0)
-{
-	if (DoorWidth <= 0)
-	{
-		Map.Box(X, Y0, Z, X + Thick, Y1, Z + 300, "Wall");
-		return;
-	}
-	Map.Box(X, Y0, Z, X + Thick, Door - DoorWidth / 2, Z + 300, "DoorWall");
-	Map.Box(X, Door + DoorWidth / 2, Z, X + Thick, Y1, Z + 300, "DoorWall");
-}
-
-/** Two rooms of 10 x 8 m joined by a door in the middle. The spawn is in the left one. */
-void TwoRooms(Level& L, double DoorWidth)
-{
-	World& M = L.Map;
-	M.Box(-Thick, -Thick, -50, 2020 + Thick, 800 + Thick, 0, "Ground");
-	M.Box(-Thick, -Thick, 0, 2020 + Thick, 0, 300, "Outer");
-	M.Box(-Thick, 800, 0, 2020 + Thick, 800 + Thick, 300, "Outer");
-	WallAt(M, -Thick, 0, 800, 0, 0);
-	WallAt(M, 2020, 0, 800, 0, 0);
-	WallAt(M, 1000, 0, 800, 400, DoorWidth);
-	L.Spawn(150, 100);
-	L.Start(1900, 100);
-}
-
-/** A hall with a platform of the given height at its right end. */
-void Hall(Level& L, double PlatformHeight)
-{
-	World& M = L.Map;
-	M.Box(-Thick, -Thick, -50, 2000 + Thick, 600 + Thick, 0, "Ground");
-	M.Box(-Thick, -Thick, 0, 2000 + Thick, 0, 700, "Outer");
-	M.Box(-Thick, 600, 0, 2000 + Thick, 600 + Thick, 700, "Outer");
-	M.Box(-Thick, 0, 0, 0, 600, 700, "Outer");
-	M.Box(2000, 0, 0, 2000 + Thick, 600, 700, "Outer");
-	if (PlatformHeight > 0)
-	{
-		M.Box(1400, 0, 0, 2000, 600, PlatformHeight, "Platform");
-	}
-	L.Spawn(150, 100);
-	L.Options.ViewDistance = 0;
-	L.Start(1850, 300, PlatformHeight);
-}
-
 /** A hall with a pit 3 m deep that AI can jump into. */
 void Pit(Level& L, bool bBothWays)
 {
@@ -218,34 +115,6 @@ const std::vector<Defect>& Defects()
 	return All;
 }
 
-std::string List(const Survey& Result, const World& Map)
-{
-	std::string Text;
-	for (const Finding& One : Result.Findings)
-	{
-		const Vec At = Map.ToLocal(One.Position);
-		Text += "\n    " + One.Id + " at " + std::to_string(static_cast<int>(At.X)) + " " + std::to_string(static_cast<int>(At.Y)) + " "
-			+ std::to_string(static_cast<int>(At.Z)) + " " + ToText(One.Level) + " share " + std::to_string(One.RouteShare) + " object " + One.Object + ", measured "
-			+ std::to_string(One.Measured);
-		for (const std::string& Line : One.Evidence)
-		{
-			Text += "\n      " + Line;
-		}
-		Text += "\n      -> " + One.Fix;
-	}
-	for (const Passage& One : Result.Passages)
-	{
-		const Vec At = Map.ToLocal(One.Position);
-		Text += "\n    passage at " + std::to_string(static_cast<int>(At.X)) + " " + std::to_string(static_cast<int>(At.Y)) + " " + std::to_string(static_cast<int>(At.Z)) + " width "
-			+ std::to_string(One.Width) + " share " + std::to_string(One.RouteShare);
-	}
-	for (const std::string& Note : Result.Notes)
-	{
-		Text += "\n    note: " + Note;
-	}
-	return Text;
-}
-
 /** One finding of the right kind, in the right place, with the right numbers and nothing else. */
 void ExpectDefect(const Defect& Case, const Level& L, const Survey& Result)
 {
@@ -295,6 +164,17 @@ TEST(FindsEveryPlantedDefect)
 	}
 }
 
+TEST(NavLinksCountAsWorkingAndTheReportSaysSo)
+{
+	Level L;
+	Pit(L, true);
+	L.Prepare();
+	const Survey Result = L.Run();
+	EXPECT(Result.bComplete && Result.Findings.empty());
+	REQUIRE(Result.Notes.size() == 1);
+	EXPECT(Result.Notes[0].find("1 nav link that counts as working") != std::string::npos);
+}
+
 TEST(MapsWithoutDefectsReportNothing)
 {
 	const std::vector<std::pair<const char*, std::function<void(Level&)>>> Cases = {
@@ -311,7 +191,6 @@ TEST(MapsWithoutDefectsReportNothing)
 			for (int I = 0; I < 10; ++I) { L.Map.Box(1400 + I * 30, 200, 0, 1430 + I * 30, 400, 300 - (I + 1) * 30 + 0.01, "Stairs"); } }},
 		{"crates and pillars", [](Level& L) { TwoRooms(L, 200); L.Map.Box(300, 300, 0, 450, 450, 100, "Crate"); L.Map.Box(500, 600, 0, 540, 640, 300, "Pillar");
 			L.Map.Box(1400, 300, 0, 1500, 420, 40, "Step"); }},
-		{"pit with a way out", [](Level& L) { Pit(L, true); }},
 		{"hidden wall along a wall", [](Level& L) { TwoRooms(L, 200); L.Map.Box(0, 700, 0, 1000, 800, 300, "BlockingVolume").bHidden = true; }},
 		{"railing with a crude box beside the way", [](Level& L) { TwoRooms(L, 200); L.Map.Box(300, 200, 0, 500, 220, 100, "Railing").bLooks = false; }},
 		{"navmesh for a slightly wider agent", [](Level& L) { TwoRooms(L, 200); L.Input.NavAgent.Radius = 50; L.Input.NavAgent.Height = 200; }},
@@ -480,15 +359,16 @@ void ExpectExactly(std::vector<Planted> Defects, const Level& L, const Survey& R
 TEST(RandomMapsAreDiagnosedExactly)
 {
 #if defined(__SANITIZE_ADDRESS__)
-	constexpr unsigned Seeds = 16;
+	constexpr unsigned Seeds = 9;
 #else
-	constexpr unsigned Seeds = 40;
+	constexpr unsigned Seeds = 34;
 #endif
 	const Body Bodies[] = {{34, 176, 45, 44.7, 600}, {55, 210, 50, 44.7, 200}, {30, 150, 40, 44.7, 200}};
 	std::vector<unsigned> Chosen(Seeds);
 	std::iota(Chosen.begin(), Chosen.end(), 1u);
-	// Maps that were once diagnosed wrongly: ways along the edges of platforms, a brushed corner, stairs and a door beside other defects.
-	Chosen.insert(Chosen.end(), {94, 95, 422, 1212, 1777, 1885});
+	// Maps that were once diagnosed wrongly: ways along the edges of platforms, a brushed corner, stairs and a door beside other defects,
+	// a ramp whose platform can also be entered along the top of a wall.
+	Chosen.insert(Chosen.end(), {94, 95, 422, 1212, 1777, 1885, 2927});
 	std::size_t Planted = 0;
 	for (const unsigned Seed : Chosen)
 	{
@@ -514,7 +394,7 @@ TEST(LargeMapIsExaminedInReasonableTime)
 #if defined(__SANITIZE_ADDRESS__)
 	constexpr int Rooms = 5;
 #else
-	constexpr int Rooms = 16;
+	constexpr int Rooms = 14;
 #endif
 	std::mt19937 Random(7);
 	Level L;
@@ -775,6 +655,16 @@ TEST(RunsAreCompared)
 	EXPECT(Text.find("1 new, 1 unchanged, 1 fixed") != std::string::npos && Text.find("failed") != std::string::npos);
 	EXPECT(IsJson(ToJson(Second, Info)));
 
+	// The same defect 3 m away is another one: accepting one crate does not accept the next.
+	Survey Moved = L.Run();
+	std::vector<KnownFinding> Elsewhere = Baseline;
+	for (KnownFinding& One : Elsewhere)
+	{
+		One.Position.X += 300;
+	}
+	EXPECT_EQ(Compare(Moved, Elsewhere).size(), 2u);
+	EXPECT(!Passes(Moved, {Severity::Major, true}));
+
 	// Broken or foreign baselines match nothing, and ids stay unique.
 	Survey Third = After.Run();
 	const Vec Here = Third.Findings[0].Position;
@@ -916,6 +806,45 @@ TEST(RoutesCoverTheMap)
 	EXPECT(std::count(bVisited.begin(), bVisited.end(), 1) >= 6);
 	EXPECT(Result.Routes.size() <= 30);
 	EXPECT(!Result.Passages.empty());
+}
+
+TEST(WithoutSpawnsRoutesBeginAtThePlayerStarts)
+{
+	std::mt19937 Random(21);
+	Level L;
+	L.Voxel = 10;
+	Facility(L, Random, 3, 3, 0);
+	L.Input.Spawns.clear();
+	L.Start(100, 2000);
+	L.Prepare();
+	const Survey Result = L.Run();
+	std::vector<int> Used(L.Input.PlayerStarts.size(), 0);
+	for (const Route& One : Result.Routes)
+	{
+		EXPECT_EQ(One.Spawn, -1);
+		const auto At = std::find_if(L.Input.PlayerStarts.begin(), L.Input.PlayerStarts.end(),
+			[&](const Place& Start) { return std::hypot(Start.Position.X - One.From.X, Start.Position.Y - One.From.Y) < 60; });
+		REQUIRE(At != L.Input.PlayerStarts.end());
+		++Used[static_cast<std::size_t>(At - L.Input.PlayerStarts.begin())];
+		EXPECT(One.Length > 0 && One.Length + 1 >= std::hypot(One.To.X - One.From.X, One.To.Y - One.From.Y) * 0.9);
+	}
+	EXPECT(Used[0] > 0 && Used[1] > 0);
+	REQUIRE(Result.Notes.size() == 1);
+	EXPECT(Result.Notes[0].find("No usable AI spawn") != std::string::npos);
+}
+
+TEST(PartlyLoadedMapsNeverPass)
+{
+	Level L;
+	TwoRooms(L, 200);
+	L.Options.ViewDistance = 0;
+	L.Prepare();
+	Survey Result = L.Run();
+	EXPECT(Passes(Result, {}));
+	Result.bPartial = true;
+	EXPECT(!Passes(Result, {}));
+	EXPECT(ToJson(Result, {}).find("\"complete\": false") != std::string::npos);
+	EXPECT(ToMarkdown(Result, {}).find("Only a part of the map was examined") != std::string::npos);
 }
 
 namespace

@@ -1,0 +1,19 @@
+// Members Plugins/MapDoctor uses that the shared stand-ins lack, one class a line.
+FApp: static void SetFixedDeltaTime(double Seconds); static void SetUseFixedTimeStep(bool bVal);
+FCollisionResponseParams: FCollisionResponseParams(ECollisionResponse DefaultResponse = ECR_Block); FCollisionResponseParams(const struct FCollisionResponseContainer& ResponseContainer);
+FCollisionQueryParams: bool bFindInitialOverlaps; void AddIgnoredComponent(const UPrimitiveComponent* InIgnoreComponent);
+IFileManager: void FindFilesRecursive(TArray<FString>& FileNames, const TCHAR* StartDirectory, const TCHAR* Filename, bool Files, bool Directories, bool bClearFileNames = true);
+USceneComponent: struct FStubMobility { bool operator==(int) const; } Mobility; void SetMobility(int NewMobility); // Both EComponentMobility::Type.
+USceneComponent: virtual bool IsVisible() const; FVector GetRelativeScale3D() const;
+UPrimitiveComponent: const struct FCollisionResponseContainer& GetCollisionResponseToChannels() const;
+UCapsuleComponent: float GetUnscaledCapsuleHalfHeight() const;
+AActor: void SetCanBeDamaged(bool bInCanBeDamaged);
+APawn: struct FStubAutoPossess { template <class T> void operator=(T Value); } AutoPossessAI; // EAutoPossessAI
+ARecastNavMesh: float GetCellHeight(ENavigationDataResolution Resolution) const; bool GetClosestPointOnPoly(NavNodeRef PolyID, const FVector& TestPt, FVector& PointOnPoly) const;
+AAIController: TSubclassOf<UNavigationQueryFilter> GetDefaultNavigationFilterClass() const;
+ULevelStreaming: bool IsLevelVisible() const;
+UWorld: class UWorldPartition* GetWorldPartition() const; const TArray<class ULevelStreaming*>& GetStreamingLevels() const;
+UTickableWorldSubsystem: virtual bool IsTickableWhenPaused() const;
+UGameplayStatics: static void OpenLevel(const UObject* WorldContextObject, FName LevelName, bool bAbsolute = true, FString Options = FString()); static bool IsGamePaused(const UObject* WorldContextObject); static bool SetGamePaused(const UObject* WorldContextObject, bool bPaused);
+TSoftClassPtr: FString ToString() const;
+FString: int32 ReplaceInline(const TCHAR* SearchText, const TCHAR* ReplacementText);

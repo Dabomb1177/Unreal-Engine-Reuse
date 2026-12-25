@@ -35,6 +35,8 @@ struct Steps
 	double Highest = 0;
 	double Tread = 0;
 	Vec HighestAt;
+	/** What one steps up to there. */
+	std::int32_t Object = -1;
 };
 /** Follows the floor along a line and counts sudden rises. */
 Steps CountSteps(const WorldProbe& World, const std::vector<Vec>& Line, double MaxRise);

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -12,7 +13,26 @@ namespace testworld
 {
 using namespace reuse::mapdoctor;
 
-/** A box whose top may slope along X or Y. */
+/** A triangle of a landscape or of a mesh whose collision is its triangles. It has no inside. */
+struct Facet
+{
+	Vec A, B, C;
+	/** Height above X,Y of the plane it lies in. */
+	double Height(double X, double Y) const
+	{
+		const Vec U{B.X - A.X, B.Y - A.Y, B.Z - A.Z}, V{C.X - A.X, C.Y - A.Y, C.Z - A.Z};
+		return A.Z - ((U.Y * V.Z - U.Z * V.Y) * (X - A.X) + (U.Z * V.X - U.X * V.Z) * (Y - A.Y)) / (U.X * V.Y - U.Y * V.X);
+	}
+	double Slope() const { return std::atan(std::hypot(Height(1, 0) - Height(0, 0), Height(0, 1) - Height(0, 0))) * 57.29577951308232; }
+	bool Covers(double X, double Y) const
+	{
+		const auto Side = [&](const Vec& P, const Vec& Q) { return (Q.X - P.X) * (Y - P.Y) - (Q.Y - P.Y) * (X - P.X); };
+		const double D = Side(A, B), E = Side(B, C), F = Side(C, A);
+		return (D >= 0 && E >= 0 && F >= 0) || (D <= 0 && E <= 0 && F <= 0);
+	}
+};
+
+/** A box that can be turned about its centre and whose top may slope along its X or Y, or a set of facets. */
 struct Solid
 {
 	double X0, Y0, Z0, X1, Y1, TopLow, TopHigh;
@@ -23,6 +43,45 @@ struct Solid
 	bool bHidden = false;  // belongs to an object that is hidden in game
 	bool bNav = true;      // was there when the navmesh was built
 	bool bNavFloor = true; // and counted as floor
+	bool bMovable = false; // belongs to a door
+	double Yaw = 0;
+	std::vector<Facet> Facets{};
+
+	/** Into the frame in which its sides are straight, and back. */
+	Vec Turned(double X, double Y, double Way = -1) const
+	{
+		if (Yaw == 0)
+		{
+			return {X, Y, 0};
+		}
+		const double CX = (X0 + X1) / 2, CY = (Y0 + Y1) / 2, C = std::cos(Yaw), S = Way * std::sin(Yaw);
+		return {CX + (X - CX) * C - (Y - CY) * S, CY + (X - CX) * S + (Y - CY) * C, 0};
+	}
+	/** Half the size of the upright box around it. */
+	double ReachX() const { return (std::fabs(std::cos(Yaw)) * (X1 - X0) + std::fabs(std::sin(Yaw)) * (Y1 - Y0)) / 2; }
+	double ReachY() const { return (std::fabs(std::sin(Yaw)) * (X1 - X0) + std::fabs(std::cos(Yaw)) * (Y1 - Y0)) / 2; }
+	double LowX() const { return (X0 + X1) / 2 - ReachX(); }
+	double LowY() const { return (Y0 + Y1) / 2 - ReachY(); }
+	double HighX() const { return (X0 + X1) / 2 + ReachX(); }
+	double HighY() const { return (Y0 + Y1) / 2 + ReachY(); }
+
+	/** Calls Visit(Height, SlopeDegrees) for every surface above a point. */
+	template <class F>
+	void ForSurfaces(double X, double Y, F Visit) const
+	{
+		for (const Facet& One : Facets)
+		{
+			if (One.Covers(X, Y))
+			{
+				Visit(One.Height(X, Y), One.Slope());
+			}
+		}
+		const Vec P = Turned(X, Y);
+		if (Facets.empty() && Covers(P.X, P.Y))
+		{
+			Visit(Top(P.X, P.Y), Slope());
+		}
+	}
 
 	double Top(double X, double Y) const
 	{
@@ -47,6 +106,23 @@ public:
 		Solids.push_back({std::min(X0, X1), std::min(Y0, Y1), Z0, std::max(X0, X1), std::max(Y0, Y1), Z1, Z1, Name});
 		return Solids.back();
 	}
+	/** Triangles over a grid of points whose heights a function gives, like a landscape. */
+	template <class F>
+	Solid& Surface(double X0, double Y0, double X1, double Y1, double Quad, const std::string& Name, F Height)
+	{
+		Solids.push_back({X0, Y0, 0, X1, Y1, 0, 0, Name});
+		for (double Y = Y0; Y < Y1 - 1; Y += Quad)
+		{
+			for (double X = X0; X < X1 - 1; X += Quad)
+			{
+				const auto At = [&](double PX, double PY) { return Vec{std::min(PX, X1), std::min(PY, Y1), Height(std::min(PX, X1), std::min(PY, Y1))}; };
+				const Vec A = At(X, Y), B = At(X + Quad, Y), C = At(X + Quad, Y + Quad), D = At(X, Y + Quad);
+				Solids.back().Facets.push_back({A, B, C});
+				Solids.back().Facets.push_back({A, C, D});
+			}
+		}
+		return Solids.back();
+	}
 	/** Steps up along +X from X at height Z, solid down to the ground at Base. */
 	void Stairs(double X, double Y0, double Y1, double Z, int Count, double Rise, double Tread, double Base, const std::string& Name)
 	{
@@ -61,17 +137,27 @@ public:
 	{
 		for (const Solid& One : Solids)
 		{
-			Low.X = std::min(Low.X, One.X0);
-			Low.Y = std::min(Low.Y, One.Y0);
-			High.X = std::max(High.X, One.X1);
-			High.Y = std::max(High.Y, One.Y1);
+			Low.X = std::min(Low.X, One.LowX());
+			Low.Y = std::min(Low.Y, One.LowY());
+			High.X = std::max(High.X, One.HighX());
+			High.Y = std::max(High.Y, One.HighY());
 		}
 		Wide = static_cast<int>((High.X - Low.X) / Tile) + 1;
 		Deep = static_cast<int>((High.Y - Low.Y) / Tile) + 1;
 		Tiles.assign(static_cast<std::size_t>(Wide * Deep), {});
 		for (std::size_t I = 0; I < Solids.size(); ++I)
 		{
-			ForTiles(Solids[I].X0, Solids[I].Y0, Solids[I].X1, Solids[I].Y1, [&](std::size_t One) { Tiles[One].push_back(static_cast<int>(I)); });
+			const Solid& S = Solids[I];
+			for (std::size_t N = 0; N < S.Facets.size(); ++N)
+			{
+				const auto [Left, Right] = std::minmax({S.Facets[N].A.X, S.Facets[N].B.X, S.Facets[N].C.X});
+				const auto [Near, Far] = std::minmax({S.Facets[N].A.Y, S.Facets[N].B.Y, S.Facets[N].C.Y});
+				ForTiles(Left, Near, Right, Far, [&](std::size_t One) { Tiles[One].push_back({static_cast<int>(I), static_cast<int>(N)}); });
+			}
+			if (S.Facets.empty())
+			{
+				ForTiles(S.LowX(), S.LowY(), S.HighX(), S.HighY(), [&](std::size_t One) { Tiles[One].push_back({static_cast<int>(I), -1}); });
+			}
 		}
 	}
 
@@ -91,13 +177,23 @@ public:
 		Floors.clear();
 		const Vec P = ToLocal({X, Y, 0});
 		ForTiles(P.X, P.Y, P.X, P.Y, [&](std::size_t One) {
-			for (const int I : Tiles[One])
+			for (const Part& It : Tiles[One])
 			{
-				const Solid& S = Solids[static_cast<std::size_t>(I)];
-				const double Z = S.Top(P.X, P.Y) + Offset.Z;
-				if (S.bCollides && S.Covers(P.X, P.Y) && Z >= Bottom && Z <= Top)
+				const Solid& S = Solids[static_cast<std::size_t>(It.Solid)];
+				const auto Add = [&](double Local, double Slope) {
+					const double Z = Local + Offset.Z;
+					if (S.bCollides && Z >= Bottom && Z <= Top)
+					{
+						Floors.push_back({Z, Slope, It.Solid});
+					}
+				};
+				if (It.Facet < 0)
 				{
-					Floors.push_back({Z, S.Slope(), I});
+					S.ForSurfaces(P.X, P.Y, Add);
+				}
+				else if (const Facet& F = S.Facets[static_cast<std::size_t>(It.Facet)]; F.Covers(P.X, P.Y))
+				{
+					Add(F.Height(P.X, P.Y), F.Slope());
 				}
 			}
 		});
@@ -113,9 +209,9 @@ public:
 		double First = 2;
 		ForTiles(std::min(From.X, To.X) - Radius, std::min(From.Y, To.Y) - Radius, std::max(From.X, To.X) + Radius,
 			std::max(From.Y, To.Y) + Radius, [&](std::size_t One) {
-			for (const int I : Tiles[One])
+			for (const Part& It : Tiles[One])
 			{
-				const Solid& S = Solids[static_cast<std::size_t>(I)];
+				const Solid& S = Solids[static_cast<std::size_t>(It.Solid)];
 				if (Shapes == Geometry::Collision ? !S.bCollides : (!S.bLooks || S.bHidden))
 				{
 					continue;
@@ -124,11 +220,12 @@ public:
 				{
 					Vec Touched;
 					const Vec At{From.X + Move.X * T, From.Y + Move.Y * T, From.Z + Move.Z * T};
-					const double Gap = Separation(S, At, Radius, Height, Touched);
+					const double Gap = It.Facet < 0 ? Separation(S, At, Radius, Height, Touched)
+						: Separation(S.Facets[static_cast<std::size_t>(It.Facet)], At, Radius, Height, Touched);
 					if (Gap <= 0)
 					{
 						First = T;
-						Hit = {true, T == 0, At.Z + Offset.Z, ToWorld(Touched), I};
+						Hit = {true, T == 0, At.Z + Offset.Z, ToWorld(Touched), It.Solid};
 						break;
 					}
 					if (Length <= 0 || T == 1)
@@ -142,17 +239,25 @@ public:
 		return Hit;
 	}
 
+	/** Set when the polygons of the navmesh do not follow the floor closely. */
+	std::function<double(std::int32_t, const Vec&)> HeightOnNav;
+	double NavHeight(std::int32_t Poly, const Vec& OnPlane) const override { return HeightOnNav ? HeightOnNav(Poly, OnPlane) : OnPlane.Z; }
+
 	Object Describe(std::int32_t Id) const override
 	{
 		const Solid& One = Solids[static_cast<std::size_t>(Id)];
-		return {One.Name, One.bHidden};
+		return {One.Name, One.bHidden, One.bMovable};
 	}
 
 private:
 	static constexpr double Tile = 200;
 	Vec Low{1e30, 1e30, 0}, High{-1e30, -1e30, 0};
 	int Wide = 0, Deep = 0;
-	std::vector<std::vector<int>> Tiles;
+	struct Part
+	{
+		int Solid, Facet;
+	};
+	std::vector<std::vector<Part>> Tiles;
 
 	template <class F>
 	void ForTiles(double X0, double Y0, double X1, double Y1, F Visit) const
@@ -168,9 +273,76 @@ private:
 		}
 	}
 
-	/** Free space between a capsule and a solid, and the solid's nearest point. */
-	static double Separation(const Solid& S, const Vec& Feet, double Radius, double Height, Vec& Touched)
+	/** Free space between a capsule and a triangle, and the triangle's nearest point. */
+	static double Separation(const Facet& F, const Vec& Feet, double Radius, double Height, Vec& Touched)
 	{
+		const double Low = Feet.Z + Radius, High = std::max(Low, Feet.Z + Height - Radius);
+		const auto Minus = [](const Vec& P, const Vec& Q) { return Vec{P.X - Q.X, P.Y - Q.Y, P.Z - Q.Z}; };
+		const auto Dot = [](const Vec& P, const Vec& Q) { return P.X * Q.X + P.Y * Q.Y + P.Z * Q.Z; };
+		if (F.Covers(Feet.X, Feet.Y))
+		{
+			const double Z = F.Height(Feet.X, Feet.Y);
+			if (Z >= Low && Z <= High)
+			{
+				Touched = {Feet.X, Feet.Y, Z};
+				return -Radius;
+			}
+		}
+		double Best = 1e30;
+		const auto Consider = [&](const Vec& On, const Vec& Axis) {
+			const Vec Away = Minus(On, Axis);
+			if (const double D = Dot(Away, Away); D < Best)
+			{
+				Best = D;
+				Touched = On;
+			}
+		};
+		// The inside of the triangle against the ends of the capsule's axis.
+		const Vec U = Minus(F.B, F.A), V = Minus(F.C, F.A);
+		const Vec N{U.Y * V.Z - U.Z * V.Y, U.Z * V.X - U.X * V.Z, U.X * V.Y - U.Y * V.X};
+		for (const double End : {Low, High})
+		{
+			const Vec Axis{Feet.X, Feet.Y, End};
+			const double T = Dot(Minus(Axis, F.A), N) / Dot(N, N);
+			const Vec On{Axis.X - N.X * T, Axis.Y - N.Y * T, Axis.Z - N.Z * T};
+			if (F.Covers(On.X, On.Y))
+			{
+				Consider(On, Axis);
+			}
+		}
+		// Its edges against the whole axis.
+		const Vec Corners[3] = {F.A, F.B, F.C};
+		for (int E = 0; E < 3; ++E)
+		{
+			const Vec& P = Corners[E];
+			const Vec D = Minus(Corners[(E + 1) % 3], P);
+			const auto At = [&](double T) { T = std::clamp(T, 0.0, 1.0); return Vec{P.X + D.X * T, P.Y + D.Y * T, P.Z + D.Z * T}; };
+			const double Flat = D.X * D.X + D.Y * D.Y;
+			const Vec Side = At(Flat > 0 ? ((Feet.X - P.X) * D.X + (Feet.Y - P.Y) * D.Y) / Flat : 0);
+			Consider(Side, {Feet.X, Feet.Y, std::clamp(Side.Z, Low, High)});
+			for (const double End : {Low, High})
+			{
+				const Vec Axis{Feet.X, Feet.Y, End}, On = At(Dot(Minus(Axis, P), D) / Dot(D, D));
+				Consider(On, {Feet.X, Feet.Y, std::clamp(On.Z, Low, High)});
+			}
+		}
+		return std::sqrt(Best) - Radius;
+	}
+
+	/** Free space between a capsule and a solid, and the solid's nearest point. */
+	static double Separation(const Solid& S, const Vec& At, double Radius, double Height, Vec& Touched)
+	{
+		if (S.Yaw != 0)
+		{
+			Solid Straight = {S.X0, S.Y0, S.Z0, S.X1, S.Y1, S.TopLow, S.TopHigh, {}};
+			Straight.bAlongY = S.bAlongY;
+			const Vec Local = S.Turned(At.X, At.Y);
+			const double Gap = Separation(Straight, {Local.X, Local.Y, At.Z}, Radius, Height, Touched);
+			const Vec Back = S.Turned(Touched.X, Touched.Y, 1);
+			Touched = {Back.X, Back.Y, Touched.Z};
+			return Gap;
+		}
+		const Vec& Feet = At;
 		const double Low = Feet.Z + Radius, High = std::max(Low, Feet.Z + Height - Radius);
 		Touched = {std::clamp(Feet.X, S.X0, S.X1), std::clamp(Feet.Y, S.Y0, S.Y1), 0};
 		if (S.TopLow == S.TopHigh)

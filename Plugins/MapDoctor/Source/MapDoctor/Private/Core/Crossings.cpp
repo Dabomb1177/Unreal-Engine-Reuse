@@ -220,7 +220,10 @@ bool Examiner::IsBrush(const std::vector<std::int32_t>& Path) const
 void Examiner::FindBlockedWays()
 {
 	const auto OnNav = [](std::int32_t, const Link& L) { return L.Has(LinkNav); };
-	const auto IsGround = [this](std::int32_t I) { return Map[I].OnNav() && Map[I].Fits() && bMatters[static_cast<std::size_t>(I)]; };
+	// At the foot of a ledge a capsule rests on its edge once it got up there elsewhere, but it cannot walk in from the floor.
+	const auto IsGround = [this](std::int32_t I) {
+		return Map[I].OnNav() && Map[I].Fits() && !Map[I].IsPerched(Map.Character.StepHeight) && bMatters[static_cast<std::size_t>(I)];
+	};
 	const auto BodyPasses = [](std::int32_t, const Link& L) { return L.Has(LinkBodyBoth); };
 	std::vector<std::uint8_t> bHandled(static_cast<std::size_t>(Map.Num()), 0);
 	// Characters slide round the corners that a navmesh cuts, which are shorter detours than this.
@@ -294,7 +297,7 @@ void Examiner::FindBlockedPockets(const std::vector<std::uint8_t>& Handled)
 void Examiner::FindMissingWays()
 {
 	const auto IsGround = [this](std::int32_t I) { return Map[I].OnNav() && Map[I].Fits() && bMatters[static_cast<std::size_t>(I)]; };
-	const auto BodyWalks = [](std::int32_t, const Link& L) { return L.Has(LinkBodyBoth); };
+	const auto BodyWalks = [this](std::int32_t From, const Link& L) { return L.Has(LinkBodyBoth) && !OnLedge(From) && !OnLedge(L.To); };
 	const auto OnNav = [](std::int32_t, const Link& L) { return L.Has(LinkNav); };
 	for (const Crossing& Way : FindCrossings(IsGround, BodyWalks, OnNav, true, Map.CmToCost(3000), Map.CmToCost(std::max(Options.MinDetour, 0.0))))
 	{
@@ -307,7 +310,7 @@ void Examiner::FindMissingWays()
 void Examiner::FindClosedOpenings()
 {
 	const auto IsGround = [this](std::int32_t I) { return Map[I].OnNav() && Map[I].Fits() && bMatters[static_cast<std::size_t>(I)]; };
-	const auto LooksOpen = [](std::int32_t, const Link& L) { return L.Has(LinkSight); };
+	const auto LooksOpen = [this](std::int32_t From, const Link& L) { return L.Has(LinkSight) && !OnLedge(From) && !OnLedge(L.To); };
 	const auto BodyPasses = [](std::int32_t, const Link& L) { return L.Has(LinkBodyBoth); };
 	const double Detour = std::min(std::max(Options.MinDetour, 0.0), 300.0);
 	for (const Crossing& Way : FindCrossings(IsGround, LooksOpen, BodyPasses, false, Map.CmToCost(3000), Map.CmToCost(Detour)))
@@ -331,13 +334,24 @@ void Examiner::FindClosedOpenings()
 		{
 			Levels += Heights[I] - Heights[I - 1] > SharpRise;
 		}
-		// Two or three levels beside a way to walk down are the side of good stairs.
-		const bool bReal = IsRise(Way.Path) ? Levels >= 4 || !WalksDown(World, Map.Position(*High), Map[*Low].Z, Map.Character.StepHeight + 1)
-											: UnseenObject(LineOf(Way.Path)) >= 0;
+		// One ledge is no stair, and two between places that are connected elsewhere are mostly the side of good stairs.
+		const bool bApart = Piece[static_cast<std::size_t>(Way.Middle.U)] != Piece[static_cast<std::size_t>(Way.Middle.V)];
+		const int Rises = std::min(Levels - 1, StepsAlong(Way.Path, 150).Count);
+		const bool bStairs = Rises >= 3 || (Rises == 2 && bApart && !WalksDown(World, Map.Position(*High), Map[*Low].Z, Map.Character.StepHeight + 1));
+		const bool bReal = IsRise(Way.Path) ? bStairs : UnseenObject(LineOf(Way.Path)) >= 0;
 		if (!bKnown && bReal)
 		{
 			AddCrossing(Way, Lead::Kind::Missing);
-			ExplainClosed(Leads.back().Found, Way.Path);
+			Lead& One = Leads.back();
+			ExplainClosed(One.Found, Way.Path);
+			constexpr double WidestOpening = 1000;
+			if (One.Found.Why == Cause::InvisibleWall && Length2D(One.Found.High - One.Found.Low) > WidestOpening)
+			{
+				// Nobody forgets a wall this long. It is the edge of the playable area.
+				One.Is = Lead::Kind::Other;
+				One.Found.Level = Severity::Minor;
+				One.Found.Fix = Format("Nothing to do if %s marks the edge of the playable area. If not, delete it.", One.Found.Object.c_str());
+			}
 		}
 	}
 }

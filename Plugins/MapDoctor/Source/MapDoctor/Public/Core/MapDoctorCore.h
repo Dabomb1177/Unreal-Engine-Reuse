@@ -41,7 +41,10 @@ struct Contact
 struct Object
 {
 	std::string Name;
+	/** Nothing is seen where it is. */
 	bool bHidden = false;
+	/** It can move in play, as doors do. */
+	bool bMovable = false;
 };
 
 /** The map, as the engine answers questions about it. */
@@ -58,6 +61,10 @@ public:
 	virtual Contact Sweep(const Vec& From, const Vec& To, double Radius, double Height, Geometry Shapes) const = 0;
 
 	virtual Object Describe(std::int32_t Id) const = 0;
+
+	/** Height of the navmesh at a point on the plane of a polygon. Polygons are large and flat, and the floor
+	 *  under them has bumps and steps that only the engine's detail mesh follows. */
+	virtual double NavHeight(std::int32_t /*Poly*/, const Vec& OnPlane) const { return OnPlane.Z; }
 };
 
 struct Body
@@ -83,16 +90,27 @@ struct Place
 	Vec Position;
 };
 
+/** A door or barricade that counts as open. */
+struct Opening
+{
+	std::string Name;
+	Vec Low, High;
+};
+
 struct MapInput
 {
 	/** The capsule and movement limits of the character that has to get around. */
 	Body Character;
 	/** What the navmesh was built for. Speed is not used. */
 	Body NavAgent;
+	/** Size and height of the cells it was built from, or 0 if unknown. */
+	double NavCellSize = 0, NavCellHeight = 0;
 	std::vector<NavPoly> Nav;
 	/** Where AI appears. */
 	std::vector<Place> Spawns;
 	std::vector<Place> PlayerStarts;
+	/** Not solid during the examination, but possibly closed when the navmesh was built. */
+	std::vector<Opening> Opened;
 };
 
 struct Settings
@@ -102,7 +120,8 @@ struct Settings
 	/** How far from the navmesh to look for floor the navmesh misses, in cm. At least 150. */
 	double Reach = 400;
 	/** Navmesh islands smaller than this are ignored unless a spawn or player start is on them, in square
-	 *  metres. Every crate has a little navmesh on top that nobody needs. */
+	 *  metres. Every crate has a little navmesh on top that nobody needs. Larger ones that nothing suggests a
+	 *  way to, such as roofs, are listed together in one minor finding. */
 	double MinArea = 5;
 	/** A missing connection is only a defect if going round it is this much longer, in cm. */
 	double MinDetour = 1000;
@@ -196,6 +215,8 @@ struct Survey
 {
 	/** False when the map could not be examined; Notes say why. */
 	bool bComplete = false;
+	/** Set by the caller when parts of the map were not loaded. Such a map does not pass. */
+	bool bPartial = false;
 	std::vector<std::string> Notes;
 	std::vector<Finding> Findings;
 	std::vector<Passage> Passages;

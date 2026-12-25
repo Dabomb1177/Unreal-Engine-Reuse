@@ -86,21 +86,21 @@ void Examiner::FindRooms()
 	std::vector<std::int32_t> RoomIndex(Peaks.size(), -1);
 	for (const std::int32_t I : Order)
 	{
-		std::int32_t& Room = RoomOf[static_cast<std::size_t>(I)];
-		const std::int32_t Root = Basins.Find(Room);
+		std::int32_t& Mine = RoomOf[static_cast<std::size_t>(I)];
+		const std::int32_t Root = Basins.Find(Mine);
 		std::int32_t& Index = RoomIndex[static_cast<std::size_t>(Root)];
 		if (Index < 0)
 		{
 			Index = static_cast<std::int32_t>(Rooms.size());
 			Rooms.push_back({Peaks[static_cast<std::size_t>(Root)], 0});
 		}
-		Room = Index;
-		Rooms[static_cast<std::size_t>(Room)].Area += Map[I].NavArea / 1e4;
+		Mine = Index;
+		Rooms[static_cast<std::size_t>(Mine)].Area += Map[I].NavArea / 1e4;
 	}
 
 	// A door is a connected stretch of the border between two rooms.
-	const auto Meets = [&](std::int32_t I, std::int32_t Room) {
-		return std::any_of(Map.LinksBegin(I), Map.LinksEnd(I), [&](const Link& L) { return L.Has(LinkNav) && RoomOf[static_cast<std::size_t>(L.To)] == Room; });
+	const auto Meets = [&](std::int32_t I, std::int32_t Other) {
+		return std::any_of(Map.LinksBegin(I), Map.LinksEnd(I), [&](const Link& L) { return L.Has(LinkNav) && RoomOf[static_cast<std::size_t>(L.To)] == Other; });
 	};
 	for (std::int32_t I = 0; I < Map.Num(); ++I)
 	{
@@ -126,9 +126,9 @@ void Examiner::FindRooms()
 			{
 				for (const Link* M = Map.LinksBegin(Border[Next]); M != Map.LinksEnd(Border[Next]); ++M)
 				{
-					const std::int32_t Room = RoomOf[static_cast<std::size_t>(M->To)];
+					const std::int32_t Side = RoomOf[static_cast<std::size_t>(M->To)];
 					if (M->Has(LinkNav) && DoorOf[static_cast<std::size_t>(M->To)] < 0
-						&& ((Room == Mine && Meets(M->To, Theirs)) || (Room == Theirs && Meets(M->To, Mine))))
+						&& ((Side == Mine && Meets(M->To, Theirs)) || (Side == Theirs && Meets(M->To, Mine))))
 					{
 						DoorOf[static_cast<std::size_t>(M->To)] = static_cast<std::int32_t>(Doors.size());
 						Border.push_back(M->To);
@@ -187,14 +187,15 @@ void Examiner::MeasureTraffic()
 	}
 	if (Starts.empty())
 	{
-		Starts = Goals;
-		SpawnIds.assign(Goals.size(), -1);
+		Starts = Home;
+		Starts.resize(std::min(Starts.size(), MaxSpawns));
+		SpawnIds.assign(Starts.size(), -1);
 	}
 	const double Pairs = std::max<double>(1, static_cast<double>(Starts.size() * Goals.size()));
 
 	const auto OnNav = [](std::int32_t, const Link& L) { return L.Has(LinkNav); };
 	const auto Never = [](std::int32_t) { return false; };
-	const auto Room = [this](std::int32_t I) { return RoomOf[static_cast<std::size_t>(I)]; };
+	const auto RoomAt = [this](std::int32_t I) { return RoomOf[static_cast<std::size_t>(I)]; };
 	std::vector<int> DoorTrips(Doors.size(), 0), LeadTrips(Leads.size(), 0);
 	std::vector<std::vector<std::int32_t>> Costs(Goals.size(), std::vector<std::int32_t>(Starts.size(), -1));
 	Search Walk(Map);
@@ -210,7 +211,7 @@ void Examiner::MeasureTraffic()
 				continue;
 			}
 			Costs[G][S] = Walk.Cost(Starts[S]);
-			Trip One{SpawnIds[S], Goals[G], Costs[G][S], {}};
+			Trip One{SpawnIds[S], Starts[S], Goals[G], Costs[G][S], {}};
 			const auto Pass = [&One](std::int32_t What) {
 				if (std::find(One.Passes.begin(), One.Passes.end(), What) == One.Passes.end())
 				{
@@ -225,8 +226,8 @@ void Examiner::MeasureTraffic()
 			for (std::size_t W = 0; W + 1 < Way.size(); ++W)
 			{
 				const std::int32_t At = Way[W], Next = Way[W + 1];
-				Pass(Room(At));
-				if (Room(At) != Room(Next) && DoorOf[static_cast<std::size_t>(At)] >= 0)
+				Pass(RoomAt(At));
+				if (RoomAt(At) != RoomAt(Next) && DoorOf[static_cast<std::size_t>(At)] >= 0)
 				{
 					Door& Through = Doors[static_cast<std::size_t>(DoorOf[static_cast<std::size_t>(At)])];
 					for (std::size_t N = W - std::min(W, Stride); Through.Share == 0 && N < std::min(W + 1 + Stride, Way.size()); ++N)
@@ -246,7 +247,7 @@ void Examiner::MeasureTraffic()
 					}
 				}
 			}
-			Pass(Room(Goals[G]));
+			Pass(RoomAt(Goals[G]));
 			for (const std::int32_t What : One.Passes)
 			{
 				if (What >= LeadBase)
@@ -323,7 +324,7 @@ void Examiner::MeasureTraffic()
 		}
 		else if (One.Found.Why == Cause::NavmeshIsland)
 		{
-			const std::int32_t Island = Map.Nearest(One.Found.Position, Map.Cell, 50, [this](std::int32_t I) { return Map[I].OnNav(); });
+			const std::int32_t Island = One.U;
 			for (std::size_t G = 0; Island >= 0 && G < Goals.size(); ++G)
 			{
 				for (std::size_t S = 0; S < Starts.size(); ++S)
@@ -337,12 +338,12 @@ void Examiner::MeasureTraffic()
 }
 
 /** Whether there is no way round a door. */
-bool Examiner::IsOnlyWay(std::size_t Door) const
+bool Examiner::IsOnlyWay(std::size_t Which) const
 {
 	Groups Joined(static_cast<std::int32_t>(Rooms.size()));
 	for (std::size_t D = 0; D < Doors.size(); ++D)
 	{
-		if (D != Door)
+		if (D != Which)
 		{
 			Joined.Join(Doors[D].RoomA, Doors[D].RoomB);
 		}
@@ -351,7 +352,7 @@ bool Examiner::IsOnlyWay(std::size_t Door) const
 	{
 		Joined.Join(RoomOf[static_cast<std::size_t>(One.From)], RoomOf[static_cast<std::size_t>(One.To)]);
 	}
-	return Joined.Find(Doors[Door].RoomA) != Joined.Find(Doors[Door].RoomB);
+	return Joined.Find(Doors[Which].RoomA) != Joined.Find(Doors[Which].RoomB);
 }
 
 /** The direction in which the floor stays level the longest: along the tread of a stair. */
@@ -439,7 +440,14 @@ void Examiner::FindChokePoints()
 		if (bUneven && One.NavWidth < 200)
 		{
 			const Vec Middle = Map.Position(One.Center), Side = AlongTread(Middle), Up{-Side.Y, Side.X, 0};
-			if (CountSteps(World, {Middle, Middle - Up * 100}, Map.MaxRise).Count > 0 && CountSteps(World, {Middle, Middle + Up * 100}, Map.MaxRise).Count > 0)
+			const auto RiseTo = [&](double Away) {
+				const Vec At = Middle + Up * Away;
+				Floor Found;
+				return NearestFloor(World, At.X, At.Y, Middle.Z, Map.MaxRise, Found) ? Found.Z - Middle.Z : 0;
+			};
+			// On a stair the floor rises on one side and falls on the other, not so between two stairs that face each other.
+			if (RiseTo(50) * RiseTo(-50) < 0 && CountSteps(World, {Middle, Middle - Up * 100}, Map.MaxRise).Count > 0
+				&& CountSteps(World, {Middle, Middle + Up * 100}, Map.MaxRise).Count > 0)
 			{
 				const Body& Who = Map.Character;
 				Strip = WidthAcross(Middle, Side, Map.NavAgent.Radius, [this](const Vec& At) {
@@ -469,7 +477,8 @@ void Examiner::FindChokePoints()
 		}
 		Finding& Found = AddLead(bPinched ? Cause::StairsNavmeshPinched : Cause::ChokePoint, At, {One.Center}).Found;
 		Found.RouteShare = One.Share;
-		const std::string Rate = Format("About %.1f characters per second pass, so %d need %.0f seconds.", One.Rate, Options.HordeSize, Seconds);
+		const std::string Rate = One.Rate > 0 ? Format("About %.1f characters per second pass, so %d need %.0f seconds.", One.Rate, Options.HordeSize, Seconds)
+			: std::string("That is no wider than the character, so hardly any get through.");
 		if (bPinched)
 		{
 			Found.Unit = "cm";
@@ -477,8 +486,8 @@ void Examiner::FindChokePoints()
 			Found.Required = Walkable;
 			Found.Object = NameOf(Map[One.Center].Object);
 			Found.Evidence.push_back(Format("The stairs are %.0f cm wide but the navmesh uses only about %.0f cm of that.", Walkable, Strip));
-			Found.Fix = Format("Look for a railing or trim whose collision is wider than it looks and simplify it or turn off 'Can Ever Affect Navigation' on it. "
-				"If there is none, lower the navmesh Cell Size to %.0f cm, then rebuild.", std::max(5.0, std::floor(Map.Character.Radius / 4)));
+			Found.Fix = Format("Look for a railing or trim whose collision is wider than it looks and simplify it. If there is none, lower the Cell Size of the map's "
+				"RecastNavMesh actor to %.0f cm. Then build paths again.", std::max(5.0, std::floor(Map.Character.Radius / 4)));
 			Found.Evidence.push_back(Rate);
 		}
 		else
@@ -518,12 +527,11 @@ void Examiner::PlanRoutes()
 		{
 			bCovered[static_cast<std::size_t>(What)] = 1;
 		}
-		Vec From = One.Spawn >= 0 ? Map.Position(SpawnGround[static_cast<std::size_t>(One.Spawn)]) : Map.Position(Home.front());
 		if (One.Spawn >= 0)
 		{
 			bStarted[static_cast<std::size_t>(One.Spawn)] = 1;
 		}
-		Result.Routes.push_back({One.Spawn, From, Map.Position(One.Goal), Map.CostToCm(One.Cost)});
+		Result.Routes.push_back({One.Spawn, Map.Position(One.From), Map.Position(One.Goal), Map.CostToCm(One.Cost)});
 	};
 	// What a trip adds only shrinks, so an old count that is too small needs no recount.
 	std::vector<std::size_t> Adds(Trips.size(), SIZE_MAX);

@@ -122,6 +122,9 @@ public:
 
 	/** Visits the samples of the four columns next to a sample. */
 	template <class F> void ForNeighbors(std::int32_t Index, F Visit) const;
+	/** The floor falls away on two opposite sides less than three quarters of the character's width apart, as on
+	 *  top of a wall or a railing. One can balance there, but it is no way. */
+	bool IsNarrowLedge(std::int32_t Index) const;
 	/** Whether some other body fits, and where in the cell. */
 	bool OtherFits(std::int32_t Index, const Body& Who, Vec& Where) const;
 

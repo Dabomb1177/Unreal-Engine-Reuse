@@ -50,8 +50,9 @@ public:
 	virtual TStatId GetStatId() const override;
 
 private:
-	enum class EPhase : uint8 { Idle, Settling, Walking };
+	enum class EPhase : uint8 { Idle, Opening, Settling, Walking };
 
+	void OpenDoors();
 	bool HasSettled(float DeltaTime);
 	void ExamineMap();
 	void Finish();

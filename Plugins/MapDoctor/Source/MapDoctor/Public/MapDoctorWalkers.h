@@ -2,16 +2,19 @@
 
 #include "Core/MapDoctorCore.h"
 #include "CoreMinimal.h"
+#include "Templates/SubclassOf.h"
 
 class AAIController;
 class ACharacter;
+class UNavigationQueryFilter;
 class UWorld;
 
 /** Characters that travel the routes of a survey with ordinary pathfinding. Used by UMapDoctorSubsystem. */
 class FMapDoctorWalkers
 {
 public:
-	void Start(UWorld& World, UClass& CharacterClass, const reuse::mapdoctor::Survey& Survey, const std::vector<reuse::mapdoctor::NavPoly>& Nav);
+	/** Sends one walker along every route. Returns how many could be created. */
+	int32 Start(UWorld& World, UClass& CharacterClass, const reuse::mapdoctor::Survey& Survey, const std::vector<reuse::mapdoctor::NavPoly>& Nav);
 
 	/** True when nobody is walking any more. */
 	bool Update(UWorld& World);
@@ -39,6 +42,8 @@ private:
 	TArray<FWalker> Walking;
 	/** Ends of the nav links on the map. */
 	TArray<TPair<FVector, FVector>> Links;
+	/** What the paths of the game's own AI controller avoid. */
+	TSubclassOf<UNavigationQueryFilter> Filter;
 	reuse::mapdoctor::Body Body;
 	std::vector<reuse::mapdoctor::WalkerResult> Results;
 };

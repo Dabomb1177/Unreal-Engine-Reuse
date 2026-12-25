@@ -1,3 +1,4 @@
+#include "AIController.h"
 #include "Components/BoxComponent.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -5,6 +6,7 @@
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/Character.h"
 #include "HAL/FileManager.h"
@@ -12,7 +14,9 @@
 #include "MapDoctorFiles.h"
 #include "MapDoctorInput.h"
 #include "MapDoctorProbe.h"
+#include "MapDoctorSettings.h"
 #include "MapDoctorSubsystem.h"
+#include "MapDoctorWalkers.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/Paths.h"
 
@@ -197,6 +201,8 @@ bool FMapDoctorNoNavmeshTest::RunTest(const FString& Parameters)
 {
 	FMapDoctorTestWorld Test;
 	Test.AddBlock(FVector(0, 0, -20), FVector(2000, 600, 0));
+	AActor* Door = Test.AddInvisibleBlock(FVector(1000, 0, 0), FVector(1020, 600, 300));
+	Door->Tags.Add(GetDefault<UMapDoctorSettings>()->OpenTag);
 	UMapDoctorSubsystem* Doctor = Test.World->GetSubsystem<UMapDoctorSubsystem>();
 	if (!TestNotNull(TEXT("subsystem"), Doctor))
 	{
@@ -204,11 +210,14 @@ bool FMapDoctorNoNavmeshTest::RunTest(const FString& Parameters)
 	}
 	TestTrue(TEXT("started"), Doctor->StartRun());
 	TestFalse(TEXT("only one run at a time"), Doctor->StartRun());
+	Doctor->Tick(0.1f);
+	TestFalse(TEXT("the door is open"), Door->GetActorEnableCollision());
 	for (int32 Step = 0; Step < 100 && Doctor->IsRunning(); ++Step)
 	{
 		Doctor->Tick(0.1f);
 	}
 	TestFalse(TEXT("finished"), Doctor->IsRunning());
+	TestTrue(TEXT("the door is closed again"), Door->GetActorEnableCollision());
 	FMapDoctorReport Report;
 	if (TestTrue(TEXT("report"), Doctor->GetReport(Report)))
 	{
@@ -217,6 +226,41 @@ bool FMapDoctorNoNavmeshTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("and the report says why"), Report.Notes.Num() > 0);
 		IFileManager::Get().Delete(*Report.File);
 		IFileManager::Get().Delete(*Report.File.Replace(TEXT(".json"), TEXT(".md")));
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMapDoctorWalkersTest, "Reuse.MapDoctor.WalkersUseTheirBodyOnlyAndGiveUp",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FMapDoctorWalkersTest::RunTest(const FString& Parameters)
+{
+	FMapDoctorTestWorld Test;
+	Test.AddBlock(FVector(0, 0, -20), FVector(2000, 600, 0));
+	UClass& Class = *ACharacter::StaticClass();
+	reuse::mapdoctor::Survey Survey;
+	Survey.Character = MapDoctor::ReadBody(*Class.GetDefaultObject<ACharacter>());
+	Survey.Routes.push_back({-1, {100, 300, 0}, {1900, 300, 0}, 1800});
+
+	FMapDoctorWalkers Walkers;
+	TestEqual(TEXT("one walker per route"), Walkers.Start(*Test.World, Class, Survey, {}), 1);
+	int32 Found = 0;
+	for (TActorIterator<ACharacter> It(Test.World); It; ++It)
+	{
+		++Found;
+		TestTrue(TEXT("a plain controller moves it"), It->GetController() && It->GetController()->GetClass() == AAIController::StaticClass());
+	}
+	TestEqual(TEXT("walkers in the world"), Found, 1);
+	bool bDone = false;
+	for (int32 Step = 0; Step < 600 && !bDone; ++Step)
+	{
+		Test.World->Tick(LEVELTICK_All, 0.1f);
+		bDone = Walkers.Update(*Test.World);
+	}
+	TestTrue(TEXT("done"), bDone);
+	if (TestEqual(TEXT("results"), static_cast<int32>(Walkers.GetResults().size()), 1))
+	{
+		TestTrue(TEXT("without a navmesh there is no path"), Walkers.GetResults()[0].Result == reuse::mapdoctor::Outcome::NoPath);
 	}
 	return true;
 }

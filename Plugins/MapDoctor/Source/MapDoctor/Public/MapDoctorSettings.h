@@ -31,7 +31,8 @@ public:
 	UPROPERTY(Config, EditAnywhere, Category = "Map")
 	FString MapFolder = TEXT("/Game/Maps");
 
-	/** Doors and barricades that open in play. Their collision is off during a run. */
+	/** Doors and barricades that open in play. Their collision is off during a run. For the navmesh to lead through
+	 *  them, it has to be built without them or with dynamic modifiers: see the README. */
 	UPROPERTY(Config, EditAnywhere, Category = "Map")
 	TArray<TSoftClassPtr<AActor>> OpenClasses;
 
@@ -39,9 +40,10 @@ public:
 	UPROPERTY(Config, EditAnywhere, Category = "Map")
 	FName OpenTag = TEXT("OpensInPlay");
 
-	/** Added to the map name when -MapDoctor opens it, for example "game=/Script/Engine.GameModeBase" to keep the game's rules out. */
+	/** Added to the name of every map that -MapDoctor=... opens. The default is a game mode without rules, so that no
+	 *  round starts and no menu appears. Empty: the map's own game mode. */
 	UPROPERTY(Config, EditAnywhere, Category = "Map")
-	FString TravelOptions;
+	FString TravelOptions = TEXT("game=/Script/Engine.GameModeBase");
 
 	/** Characters sent across the map to confirm the findings. They ignore each other. 0: only examine. */
 	UPROPERTY(Config, EditAnywhere, Category = "Limits", meta = (ClampMin = "0", ClampMax = "256"))

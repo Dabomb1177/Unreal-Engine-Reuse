@@ -198,7 +198,7 @@ bool MapSamples::RasterizeNav(std::vector<std::string>& Notes)
 	}
 	if (Low.X > High.X)
 	{
-		Notes.push_back("There is no navmesh. Add a NavMeshBoundsVolume around the floor and build navigation.");
+		Notes.push_back("There is no navmesh for this character. Put a NavMeshBoundsVolume around the floor, build paths and save the map.");
 		return false;
 	}
 	MinX = static_cast<std::int32_t>(std::floor((Low.X - Reach) / Cell)) - 1;
@@ -210,8 +210,8 @@ bool MapSamples::RasterizeNav(std::vector<std::string>& Notes)
 	if (static_cast<std::int64_t>(Width) * Depth > MaxColumns)
 	{
 		char Text[200];
-		std::snprintf(Text, sizeof(Text), "The navmesh spans %.0f x %.0f m, too much for samples %.0f cm apart. Raise "
-			"the cell size or look for a stray navmesh tile.", (High.X - Low.X) / 100, (High.Y - Low.Y) / 100, Cell);
+		std::snprintf(Text, sizeof(Text), "The navmesh spans %.0f x %.0f m, too much for samples %.0f cm apart. Look for a stray piece of "
+			"navmesh far away, or examine the map in parts.", (High.X - Low.X) / 100, (High.Y - Low.Y) / 100, Cell);
 		Notes.push_back(Text);
 		return false;
 	}
@@ -263,11 +263,13 @@ bool MapSamples::RasterizeNav(std::vector<std::string>& Notes)
 				{
 					continue;
 				}
-				const double Z = Shape[0].Z - ((CenterX - Shape[0].X) * Normal.X + (CenterY - Shape[0].Y) * Normal.Y) / Normal.Z;
+				const double OnPlane = Shape[0].Z - ((CenterX - Shape[0].X) * Normal.X + (CenterY - Shape[0].Y) * Normal.Y) / Normal.Z;
+				const Vec Flat{CenterX, CenterY, std::clamp(OnPlane, PolyLow.Z, PolyHigh.Z)};
+				const double Exact = World->NavHeight(static_cast<std::int32_t>(I), Flat), Z = IsUsable({0, 0, Exact}) ? Exact : Flat.Z;
 				const std::int32_t Column = (Y - MinY) * Width + X - MinX;
 				const Vec Middle = CellCenter(Column);
 				NavCells.push_back({Column, static_cast<std::int32_t>(I), static_cast<float>(CenterX - Middle.X),
-					static_cast<float>(CenterY - Middle.Y), static_cast<float>(std::clamp(Z, PolyLow.Z, PolyHigh.Z)),
+					static_cast<float>(CenterY - Middle.Y), static_cast<float>(Z),
 					static_cast<float>(Area)});
 			}
 		}
@@ -427,6 +429,38 @@ bool MapSamples::TryBetter(Sample& Spot, const Vec& Where, const Body& Who) cons
 	return true;
 }
 
+bool MapSamples::IsNarrowLedge(std::int32_t Index) const
+{
+	constexpr double Stride = 6, Pi = 3.14159265358979323846;
+	const double Drop = std::max(Character.StepHeight, SharpRise) + 1;
+	const Vec Here = Position(Index);
+	std::vector<Floor> Floors;
+	const double Wide = 1.5 * Character.Radius;
+	const auto ToDrop = [&](double Angle) {
+		double Z = Here.Z;
+		for (double Away = Stride; Away <= Wide; Away += Stride)
+		{
+			// The next step of a stair is no drop, however high it is.
+			Floors.clear();
+			World->FindFloors(Here.X + std::cos(Angle) * Away, Here.Y + std::sin(Angle) * Away, Z - Drop, Z + MaxRise, Floors);
+			if (Floors.empty())
+			{
+				return Away - Stride / 2;
+			}
+			Z = std::min_element(Floors.begin(), Floors.end(), [Z](const Floor& A, const Floor& B) { return std::fabs(A.Z - Z) < std::fabs(B.Z - Z); })->Z;
+		}
+		return Wide;
+	};
+	for (int Turn = 0; Turn < 8; ++Turn)
+	{
+		if (ToDrop(Turn * Pi / 8) + ToDrop(Turn * Pi / 8 + Pi) < Wide)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 bool MapSamples::OtherFits(std::int32_t Index, const Body& Who, Vec& Where) const
 {
 	Sample Spot = (*this)[Index];
@@ -521,7 +555,7 @@ bool MapSamples::SampleColumns(std::int32_t MaxSamples, std::vector<std::string>
 		}
 		if (Num() > MaxSamples)
 		{
-			Notes.push_back("The map needs more than " + std::to_string(MaxSamples) + " samples. Raise the cell size.");
+			Notes.push_back("The map needs more than " + std::to_string(MaxSamples) + " samples. Examine it in parts.");
 			return false;
 		}
 	}

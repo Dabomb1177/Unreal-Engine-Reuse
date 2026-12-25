@@ -22,6 +22,11 @@
 
 namespace
 {
+/** Travelling begins one frame after it was asked for, and loading a map blocks the game. */
+constexpr int32 MaxFramesWaited = 300;
+/** A game that restarts its map again and again would keep an unattended run going forever. */
+constexpr int32 MaxStarts = 3;
+
 /** Every map in a folder such as "/Game/Maps", and below it. */
 TArray<FString> FindMaps(const FString& Folder)
 {
@@ -47,13 +52,24 @@ TArray<FString> FindMaps(const FString& Folder)
 
 bool UMapDoctorTour::ShouldCreateSubsystem(UObject* Outer) const
 {
+#if UE_BUILD_SHIPPING
+	return false;
+#else
 	FString Choice;
 	return FParse::Param(FCommandLine::Get(), TEXT("MapDoctor")) || FParse::Value(FCommandLine::Get(), TEXT("-MapDoctor="), Choice);
+#endif
+}
+
+void UMapDoctorTour::Deinitialize()
+{
+	FTSTicker::GetCoreTicker().RemoveTicker(Watchdog);
+	Super::Deinitialize();
 }
 
 void UMapDoctorTour::MapStarted(UMapDoctorSubsystem& Doctor)
 {
 	const FString Map = MapDoctor::MapNameOf(*Doctor.GetWorld());
+	FTSTicker::GetCoreTicker().RemoveTicker(Watchdog);
 	if (Current == INDEX_NONE)
 	{
 		// Steps of a fixed length make walkers repeatable, and the game does not wait between them.
@@ -61,6 +77,7 @@ void UMapDoctorTour::MapStarted(UMapDoctorSubsystem& Doctor)
 		FApp::SetUseFixedTimeStep(true);
 		FString Choice;
 		FParse::Value(FCommandLine::Get(), TEXT("-MapDoctor="), Choice);
+		Choice.ReplaceInline(TEXT("\""), TEXT("")); // left over if the whole argument was quoted
 		if (!Choice.IsEmpty())
 		{
 			TArray<FString> Names;
@@ -92,6 +109,12 @@ void UMapDoctorTour::MapStarted(UMapDoctorSubsystem& Doctor)
 	if (Map != Visits[Current].Map)
 	{
 		Visits[Current].Problem = FString::Printf(TEXT("The game went to %s instead: the map did not open, or the game's rules left it."), *Map);
+		Next();
+		return;
+	}
+	if (++Visits[Current].Starts > MaxStarts)
+	{
+		Visits[Current].Problem = TEXT("The game started this map again before the run was over, several times.");
 		Next();
 		return;
 	}
@@ -137,6 +160,9 @@ void UMapDoctorTour::Next()
 	SaveIndex();
 	if (Visits.IsValidIndex(Current))
 	{
+		FramesWaited = 0;
+		FTSTicker::GetCoreTicker().RemoveTicker(Watchdog);
+		Watchdog = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateUObject(this, &UMapDoctorTour::IsStillTravelling), 0.f);
 		UGameplayStatics::OpenLevel(GetGameInstance(), FName(*Visits[Current].Map), true, GetDefault<UMapDoctorSettings>()->TravelOptions);
 		return;
 	}
@@ -144,6 +170,18 @@ void UMapDoctorTour::Next()
 	UE_LOG(LogMapDoctor, Display, TEXT("%d maps examined, %s: %s"), Visits.Num(), bPassed ? TEXT("all passed") : TEXT("not all passed"),
 		*(MapDoctor::ReportFolder() / TEXT("index.json")));
 	FPlatformMisc::RequestExitWithStatus(false, bPassed ? 0 : 1);
+}
+
+bool UMapDoctorTour::IsStillTravelling(float DeltaTime)
+{
+	if (++FramesWaited <= MaxFramesWaited || !Visits.IsValidIndex(Current))
+	{
+		return FramesWaited <= MaxFramesWaited;
+	}
+	Visits[Current].Problem = TEXT("The map did not open. The log says why.");
+	Watchdog.Reset();
+	Next();
+	return false;
 }
 
 /** Saved after every map, so a crash on one of them does not lose the others and shows which it was. */

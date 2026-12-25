@@ -216,13 +216,13 @@ void AddWalkers(Survey& Static, const std::vector<WalkerResult>& Walkers)
 		if (Here.NoPath * 2 > Here.Count)
 		{
 			Found.Evidence.push_back("Pathfinding gave no route from here although the navmesh looks connected.");
-			Found.Fix = "Rebuild navigation, and check that this character uses the navmesh that was examined and no query filter that excludes this area.";
+			Found.Fix = "Build paths again, and check that this character uses the navmesh that was examined and no query filter that excludes this area.";
 		}
 		else if (Here.HugsWall * 2 >= Here.Count)
 		{
 			Found.Why = Cause::PathHugsWall;
 			Found.Evidence.push_back(Format("The navmesh comes closer to a wall here than the character's radius of %.0f cm.", Static.Character.Radius));
-			Found.Fix = Format("Rebuild the navmesh with an Agent Radius of at least %.0f, or smooth the collision of %s.", std::ceil(Static.Character.Radius), Name.c_str());
+			Found.Fix = Format("Smooth the collision of %s, or ", Name.c_str()) + SetAgentSize("Radius", Static.Character.Radius + 1) + ".";
 		}
 		else
 		{

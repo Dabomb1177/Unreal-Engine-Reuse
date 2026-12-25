@@ -14,6 +14,10 @@ std::string Format(const char* Pattern, ...)
 #endif
 	;
 
+/** How to change "Radius" or "Height" of the navmesh agent. The fields for them on the RecastNavMesh actor are
+ *  overwritten from the project settings, and the actor keeps the size it was made with. */
+std::string SetAgentSize(const char* What, double Value);
+
 /** One examination of one map. The steps run in the order in which they are declared. */
 class Examiner
 {
@@ -55,7 +59,8 @@ private:
 	};
 	struct Trip
 	{
-		std::int32_t Spawn, Goal, Cost;
+		/** Spawn is -1 for a trip that begins at a player start. */
+		std::int32_t Spawn, From, Goal, Cost;
 		/** Rooms, then doors, then blocking findings that it passes. */
 		std::vector<std::int32_t> Passes;
 	};
@@ -66,7 +71,17 @@ private:
 	void FindBlockedWays();
 	void FindMissingWays();
 	void FindClosedOpenings();
-	void FindIslandsAndTraps();
+	void FindIslands();
+	void FindTraps();
+	std::vector<std::uint8_t> Spread(std::vector<std::uint8_t> Reached, bool bExplain);
+	bool AddWayOut(const std::vector<std::int32_t>& Region, const std::vector<std::uint8_t>& Goal);
+	std::int32_t FindDoor(const std::vector<std::int32_t>& Region, const std::vector<std::uint8_t>& Reached, Vec& Where) const;
+	void AddIsland(const std::vector<std::int32_t>& Region, const std::vector<std::uint8_t>& Goal, std::int32_t Obstacle, const Vec& Where, bool bCanEnter);
+	void AddSolidRoom(const std::vector<std::int32_t>& Region);
+	void ListUnreached(const std::vector<std::vector<std::int32_t>>& Islands);
+	void DropLeads(const std::vector<std::uint8_t>& Reached);
+	bool Holds(const std::vector<std::int32_t>& Places, const std::vector<std::int32_t>& Region) const;
+	bool OnLedge(std::int32_t Index);
 	std::vector<std::int32_t> WayOut(const Body& Who, const std::vector<std::int32_t>& Region, const std::vector<std::uint8_t>& Goal) const;
 	void FindSpawnsInView();
 	void FindRooms();
@@ -87,6 +102,8 @@ private:
 	void ExplainMissing(Finding& Found, const std::vector<std::int32_t>& Path);
 	void ExplainClosed(Finding& Found, const std::vector<std::int32_t>& Path);
 	void ExplainRise(Finding& Found, const std::vector<std::int32_t>& Path);
+	const Opening* DoorAlong(const std::vector<std::int32_t>& Path) const;
+	double NeededWidth(double CellSize) const;
 	std::vector<Vec> LineOf(const std::vector<std::int32_t>& Path) const;
 	Steps StepsAlong(const std::vector<std::int32_t>& Path, double Beyond) const;
 	bool IsRise(const std::vector<std::int32_t>& Path) const;
@@ -95,9 +112,10 @@ private:
 	std::string NameOf(std::int32_t Object) const;
 	void CheckPlace(const Place& Where, std::int32_t Spawn, std::vector<std::int32_t>& Grounds);
 	double AreaOf(const std::vector<std::int32_t>& Region) const;
+	std::int32_t CenterOf(const std::vector<std::int32_t>& Region) const;
 	Vec AlongTread(const Vec& OnFloor) const;
 	template <class F> double WidthAcross(const Vec& Center, const Vec& Sideways, double Radius, F Holds) const;
-	bool IsOnlyWay(std::size_t Door) const;
+	bool IsOnlyWay(std::size_t Which) const;
 
 	const WorldProbe& World;
 	const MapInput& Input;
@@ -109,10 +127,12 @@ private:
 	/** Nav samples of every spawn and player start, -1 when it is not on the navmesh. */
 	std::vector<std::int32_t> SpawnGround, StartGround;
 	std::vector<std::int32_t> Home;
-	/** Per sample: the piece of navmesh it is on, ignoring the direction of links. */
-	std::vector<std::int32_t> Piece;
+	/** Per sample: the piece of navmesh it is on, ignoring the direction of links, and the piece without nav links. */
+	std::vector<std::int32_t> Piece, Patch;
+	/** Per sample: whether it is a narrow ledge, or -1 if nobody asked yet. */
+	std::vector<std::int8_t> Ledge;
 	std::vector<std::uint8_t> bFromSpawn, bToHome;
-	/** Per sample: not on an island that is too small to care about. */
+	/** Per sample: on navmesh that somebody can get to or should be able to. */
 	std::vector<std::uint8_t> bMatters;
 	/** Per sample: the blocking lead whose crossing it is part of, or -1. */
 	std::vector<std::int32_t> Blocker;

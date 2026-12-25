@@ -82,16 +82,22 @@ bool UMapDoctorSubsystem::StartRun()
 		UE_LOG(LogMapDoctor, Warning, TEXT("Not started: a run needs a map that is being played, on the server, and no other run."));
 		return false;
 	}
-	const UMapDoctorSettings& Settings = *GetDefault<UMapDoctorSettings>();
 	CharacterClass = ChooseCharacter();
+	Phase = EPhase::Opening;
+	return true;
+}
 
+/** Not in StartRun, since doors that begin play after it could close again. */
+void UMapDoctorSubsystem::OpenDoors()
+{
+	const UMapDoctorSettings& Settings = *GetDefault<UMapDoctorSettings>();
 	TArray<UClass*> OpenClasses;
 	for (const TSoftClassPtr<AActor>& Class : Settings.OpenClasses)
 	{
 		OpenClasses.Add(Class.LoadSynchronous());
 	}
 	Opened.Reset();
-	for (TActorIterator<AActor> It(World); It; ++It)
+	for (TActorIterator<AActor> It(GetWorld()); It; ++It)
 	{
 		AActor* Actor = *It;
 		const bool bOpens = (!Settings.OpenTag.IsNone() && Actor->ActorHasTag(Settings.OpenTag))
@@ -104,8 +110,6 @@ bool UMapDoctorSubsystem::StartRun()
 	}
 	SettledFor = 0.f;
 	StartedAt = FPlatformTime::Seconds();
-	Phase = EPhase::Settling;
-	return true;
 }
 
 void UMapDoctorSubsystem::Tick(float DeltaTime)
@@ -117,7 +121,12 @@ void UMapDoctorSubsystem::Tick(float DeltaTime)
 		// A menu that pauses the game would make an unattended run wait forever.
 		UGameplayStatics::SetGamePaused(&World, false);
 	}
-	if (Phase == EPhase::Settling && HasSettled(DeltaTime))
+	if (Phase == EPhase::Opening)
+	{
+		OpenDoors();
+		Phase = EPhase::Settling;
+	}
+	else if (Phase == EPhase::Settling && HasSettled(DeltaTime))
 	{
 		ExamineMap();
 		Phase = EPhase::Walking;
@@ -147,17 +156,34 @@ void UMapDoctorSubsystem::ExamineMap()
 	{
 		Notes.push_back("Loading or building navigation did not finish within 5 minutes, so the result may be wrong.");
 	}
-	const reuse::mapdoctor::MapInput Input = MapDoctor::ReadMap(World, Character, Settings, Notes);
+	const bool bWhole = MapDoctor::IsWhole(World, Notes);
+	FMapDoctorProbe Probe(World, *Character.GetCapsuleComponent());
+	reuse::mapdoctor::MapInput Input = MapDoctor::ReadMap(World, Character, Settings, Probe, Notes);
+	for (const TWeakObjectPtr<AActor>& Weak : Opened)
+	{
+		if (const AActor* Actor = Weak.Get())
+		{
+			// Also what does not collide now, since the collision is off.
+			const FBox Box = Actor->GetComponentsBoundingBox(true);
+			if (Box.IsValid)
+			{
+				Input.Opened.push_back({MapDoctor::ToCore(Actor->GetActorNameOrLabel()), MapDoctor::ToCore(Box.Min), MapDoctor::ToCore(Box.Max)});
+			}
+		}
+	}
 	reuse::mapdoctor::Settings Options;
 	Options.CellSize = Settings.CellSize;
 	Options.HordeSize = Settings.HordeSize;
 	Options.MaxHordeSeconds = Settings.MaxHordeSeconds;
 	Options.ViewDistance = Settings.ViewDistance;
 	Options.MaxRoutes = Settings.Walkers;
-	Survey = reuse::mapdoctor::Examine(FMapDoctorProbe(World, *Character.GetCapsuleComponent()), Input, Options);
+	Survey = reuse::mapdoctor::Examine(Probe, Input, Options);
+	Survey.bPartial = !bWhole;
+	if (Walkers.Start(World, *CharacterClass.Get(), Survey, Input.Nav) == 0 && !Survey.Routes.empty())
+	{
+		Notes.push_back("No walker could be created, so nothing was confirmed by walking. Is the Character Class abstract, or does it destroy itself when it begins play?");
+	}
 	Survey.Notes.insert(Survey.Notes.begin(), Notes.begin(), Notes.end());
-
-	Walkers.Start(World, *CharacterClass.Get(), Survey, Input.Nav);
 }
 
 void UMapDoctorSubsystem::Finish()
@@ -175,6 +201,9 @@ void UMapDoctorSubsystem::Finish()
 	if (Survey.bComplete)
 	{
 		reuse::mapdoctor::AddWalkers(Survey, Info.Walkers);
+	}
+	if (Survey.bComplete && !Survey.bPartial)
+	{
 		FMapDoctorReport Before;
 		const FString Baseline = FPaths::ProjectDir() / Settings.BaselineFolder / MapDoctor::FileNameOf(Map);
 		Info.Rule.bHasBaseline = !Settings.BaselineFolder.IsEmpty() && MapDoctor::LoadReport(Baseline, Before);

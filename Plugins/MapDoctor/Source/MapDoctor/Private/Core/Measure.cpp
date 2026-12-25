@@ -175,6 +175,7 @@ Steps CountSteps(const WorldProbe& World, const std::vector<Vec>& Line, double M
 	} Ways[2]; // up, down
 	bool bOnFloor = false;
 	double Z = 0, Walked = 0;
+	std::int32_t Object = -1;
 	std::vector<Floor> Floors;
 	for (std::size_t I = 0; I + 1 < Line.size(); ++I)
 	{
@@ -204,13 +205,16 @@ Steps CountSteps(const WorldProbe& World, const std::vector<Vec>& Line, double M
 				Same.First = Same.Found.Count ? Same.First : Walked;
 				Same.Last = Walked;
 				++Same.Found.Count;
-				if (std::fabs(Rise) > Same.Found.Highest)
+				// The lowest of many equal steps, whatever the rounding: the highest one ends on another object.
+				if (std::fabs(Rise) > Same.Found.Highest + (Rise > 0 ? 0.1 : -0.1))
 				{
+					Same.Found.Object = Rise > 0 ? Next->Object : Object;
 					Same.Found.Highest = std::fabs(Rise);
 					Same.Found.HighestAt = {At.X, At.Y, std::min(Z, Next->Z)};
 				}
 			}
 			Z = Next->Z;
+			Object = Next->Object;
 			bOnFloor = true;
 		}
 	}

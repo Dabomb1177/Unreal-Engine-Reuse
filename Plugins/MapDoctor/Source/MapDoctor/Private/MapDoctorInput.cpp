@@ -1,6 +1,7 @@
 #include "MapDoctorInput.h"
 
 #include "Components/CapsuleComponent.h"
+#include "Engine/LevelStreaming.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/Actor.h"
@@ -8,13 +9,15 @@
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/PlayerStart.h"
 #include "MapDoctorConvert.h"
+#include "MapDoctorProbe.h"
 #include "MapDoctorSettings.h"
 #include "NavigationSystem.h"
 #include "NavMesh/RecastNavMesh.h"
+#include "WorldPartition/WorldPartition.h"
 
 namespace
 {
-void ReadNavmesh(UWorld& World, reuse::mapdoctor::MapInput& Input)
+void ReadNavmesh(UWorld& World, reuse::mapdoctor::MapInput& Input, FMapDoctorProbe& Probe)
 {
 	UNavigationSystemV1* Navigation = FNavigationSystem::GetCurrent<UNavigationSystemV1>(&World);
 	const FNavAgentProperties Agent(static_cast<float>(Input.Character.Radius), static_cast<float>(Input.Character.Height));
@@ -27,6 +30,8 @@ void ReadNavmesh(UWorld& World, reuse::mapdoctor::MapInput& Input)
 	Input.NavAgent.Height = Mesh->AgentHeight;
 	Input.NavAgent.MaxSlopeDegrees = Mesh->AgentMaxSlope;
 	Input.NavAgent.StepHeight = Mesh->GetAgentMaxStepHeight(ENavigationDataResolution::Default);
+	Input.NavCellSize = Mesh->GetCellSize(ENavigationDataResolution::Default);
+	Input.NavCellHeight = Mesh->GetCellHeight(ENavigationDataResolution::Default);
 
 	TArray<NavNodeRef> Refs;
 	TMap<NavNodeRef, int32> IndexOf;
@@ -69,6 +74,7 @@ void ReadNavmesh(UWorld& World, reuse::mapdoctor::MapInput& Input)
 		}
 		Input.Nav.push_back(MoveTemp(Poly));
 	}
+	Probe.SetNavmesh(*Mesh, MoveTemp(Refs));
 }
 
 void AddPlace(const AActor& Actor, std::vector<reuse::mapdoctor::Place>& Places)
@@ -91,11 +97,32 @@ reuse::mapdoctor::Body MapDoctor::ReadBody(const ACharacter& Character)
 	return Body;
 }
 
-reuse::mapdoctor::MapInput MapDoctor::ReadMap(UWorld& World, const ACharacter& Character, const UMapDoctorSettings& Settings, std::vector<std::string>& Notes)
+bool MapDoctor::IsWhole(const UWorld& World, std::vector<std::string>& Notes)
+{
+	if (const UWorldPartition* Partition = World.GetWorldPartition(); Partition && Partition->IsStreamingEnabled())
+	{
+		Notes.push_back("World Partition loads only what is near a player, so most of the map was not examined. Turn off Enable Streaming in World Settings > World Partition Setup, "
+			"save the map, and turn it on again after the run.");
+		return false;
+	}
+	int32 Hidden = 0;
+	for (const ULevelStreaming* Level : World.GetStreamingLevels())
+	{
+		Hidden += Level && !Level->IsLevelVisible();
+	}
+	if (Hidden > 0)
+	{
+		Notes.push_back(MapDoctor::ToCore(FString::Printf(TEXT("%d of the map's sublevels were not loaded, so nothing on them was examined."), Hidden)));
+	}
+	return true;
+}
+
+reuse::mapdoctor::MapInput MapDoctor::ReadMap(UWorld& World, const ACharacter& Character, const UMapDoctorSettings& Settings, FMapDoctorProbe& Probe,
+	std::vector<std::string>& Notes)
 {
 	reuse::mapdoctor::MapInput Input;
 	Input.Character = ReadBody(Character);
-	ReadNavmesh(World, Input);
+	ReadNavmesh(World, Input, Probe);
 
 	const UClass* SpawnClass = Settings.SpawnPointClass.LoadSynchronous();
 	for (TActorIterator<AActor> It(&World); It; ++It)
@@ -114,10 +141,13 @@ reuse::mapdoctor::MapInput MapDoctor::ReadMap(UWorld& World, const ACharacter& C
 	{
 		Notes.push_back("No Character Class is set in Project Settings > Game > Map Doctor, so the engine's default character was used.");
 	}
-	if (Input.Spawns.empty() && !Input.PlayerStarts.empty())
+	if (!SpawnClass && !Settings.SpawnPointClass.IsNull())
 	{
-		Notes.push_back("No actor has the Spawn Point Class or Spawn Point Tag, so routes start at the player starts.");
-		Input.Spawns.swap(Input.PlayerStarts);
+		Notes.push_back("The Spawn Point Class in Project Settings > Game > Map Doctor does not exist: " + MapDoctor::ToCore(Settings.SpawnPointClass.ToString()));
+	}
+	if (Input.Spawns.empty())
+	{
+		Notes.push_back("No actor on this map has the Spawn Point Class or the Spawn Point Tag from Project Settings > Game > Map Doctor.");
 	}
 	return Input;
 }

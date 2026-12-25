@@ -1,6 +1,10 @@
+AI/Navigation/NavigationTypes.h
 Components/BrushComponent.h UBrushComponent
 Components/ShapeComponent.h UShapeComponent
+Containers/Ticker.h FTSTicker FTickerDelegate
+Engine/LevelStreaming.h ULevelStreaming
 Engine/StaticMesh.h UStaticMesh
 Engine/StaticMeshActor.h AStaticMeshActor
 HAL/PlatformMisc.h FPlatformMisc
 Misc/PackageName.h FPackageName
+WorldPartition/WorldPartition.h UWorldPartition

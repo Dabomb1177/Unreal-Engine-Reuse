@@ -1,10 +1,12 @@
 #pragma once
 
+#include "AI/Navigation/NavigationTypes.h"
 #include "CollisionQueryParams.h"
 #include "Core/MapDoctorCore.h"
 #include "CoreMinimal.h"
 #include "Engine/EngineTypes.h"
 
+class ARecastNavMesh;
 class UCapsuleComponent;
 class UPrimitiveComponent;
 class UWorld;
@@ -22,12 +24,16 @@ public:
 	virtual reuse::mapdoctor::Contact Sweep(const reuse::mapdoctor::Vec& From, const reuse::mapdoctor::Vec& To, double Radius, double Height,
 		reuse::mapdoctor::Geometry Shapes) const override;
 	virtual reuse::mapdoctor::Object Describe(std::int32_t Id) const override;
+	virtual double NavHeight(std::int32_t Poly, const reuse::mapdoctor::Vec& OnPlane) const override;
+
+	/** The navmesh whose heights NavHeight reports, and its polygons in the order in which the core got them. */
+	void SetNavmesh(const ARecastNavMesh& InMesh, TArray<NavNodeRef> InPolys);
 
 private:
 	struct FKnown
 	{
 		std::string Name;
-		bool bHidden = false, bLoose = false;
+		bool bHidden = false, bLoose = false, bMovable = false;
 	};
 
 	bool Trace(FHitResult& Hit, const FVector& From, const FVector& To, const FCollisionShape& Shape, const FCollisionQueryParams& Params, bool bVisible) const;
@@ -38,5 +44,7 @@ private:
 	FCollisionResponseParams Responses;
 	FCollisionQueryParams Solid, Visible, Floor;
 	mutable TMap<const UPrimitiveComponent*, int32> Ids;
-	mutable TArray<FKnown> Known;
+	mutable std::vector<FKnown> Known;
+	const ARecastNavMesh* Mesh = nullptr;
+	TArray<NavNodeRef> Polys;
 };
