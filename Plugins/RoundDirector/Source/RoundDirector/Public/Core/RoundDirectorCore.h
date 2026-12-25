@@ -66,7 +66,7 @@ struct RoundLedger
 	int Pending = 0;
 	int Alive = 0;
 	int Killed = 0;
-	/** Written off: too few players now, or impossible to spawn. */
+	/** Written off: too few players now, impossible to spawn, or lost too often. */
 	int Refunded = 0;
 	int Spawned = 0;
 	/** Lost and owed again, or refunded when that happened too often. */
@@ -94,6 +94,8 @@ struct Event
 	EventType Type = EventType::RoundStarted;
 	int Round = 0;
 	EnemyId Enemy = 0;
+	/** False only when a round ended because too many of its enemies had to be let go. It will be played again. */
+	bool bWon = true;
 	/** Of the enemy, or -1. */
 	int Archetype = -1;
 	/** Index of the special round or of the drop kind, or -1. */
@@ -155,6 +157,8 @@ public:
 	bool PopEvent(Event& Result);
 
 	RoundPhase GetPhase() const { return Phase; }
+	/** During an intermission: the last round did not count, and the next one is the same round again. */
+	bool WillRepeat() const { return bRepeat && Phase == RoundPhase::Intermission; }
 	MatchEnd GetMatchEnd() const { return Ending; }
 	int GetRound() const { return Round; }
 	/** Index of this round's special, or -1. */
@@ -193,6 +197,8 @@ private:
 	{
 		PlayerId Id = 0;
 		PlayerCondition Condition = PlayerCondition::Absent;
+		/** Arrived and has not stood yet, so probably still loading or choosing. */
+		bool bExpected = false;
 		bool bHasView = false;
 		int Slot = -1;
 		PlayerView View;
@@ -210,9 +216,12 @@ private:
 		std::uint32_t PathEpoch = 0;
 		Vec3 EpochPosition;
 		double EpochAt = 0;
+		/** Distance covered since paths were last forgotten. */
+		double Travelled = 0;
 		/** Recounted every tick. */
 		int Enemies = 0;
 		int CloseEnemies = 0;
+		int Searches = 0;
 	};
 	struct Enemy
 	{
@@ -231,6 +240,8 @@ private:
 		double WindowAt = 0;
 		double WindowDistance = 0;
 		double CheckAt = 0;
+		/** It has fought nobody for long, and no path leads to the players near it. */
+		bool bCutOff = false;
 	};
 	struct KindState
 	{
@@ -265,6 +276,11 @@ private:
 	/** Part of the budget not delivered yet. Kept as a fraction so joins and leaves never add rounding errors. */
 	double Share = 0;
 	int BudgetPoints = 0;
+	/** Of the budget, what this round began with. Less than 1 when the rest of a round is played again. */
+	double RoundShare = 1;
+	/** Enemies let go in this round. A boss counts for more than the whole round. */
+	int LetGo = 0;
+	bool bRepeat = false;
 	double SpeedSpread = 0;
 	EnemyId NextEnemy = 1;
 	std::uint32_t NextEpoch = 1;
@@ -302,7 +318,9 @@ private:
 	void StartRound();
 	void FitToPlayers();
 	double PurchaseWeight(int Archetype, int Affordable) const;
+	bool AnyPurchase() const;
 	void Buy(int Archetype, bool bReserved);
+	void CountLetGo(int Count, int Bosses);
 	void WriteOff(int Archetype);
 
 	void OweAgain(const Enemy& Foe);
@@ -310,6 +328,7 @@ private:
 	void RejectSpawn(int Index);
 	void WatchEnemies(WorldQuery& Query);
 	bool IsHopeless(Enemy& Foe, double PlayerDistance, WorldQuery& Query) const;
+	bool HasWayToAnyoneNear(const Enemy& Foe, WorldQuery& Query) const;
 	void AdvancePlayers(double DeltaSeconds);
 	void SpawnDue(double DeltaSeconds, WorldQuery& Query);
 	bool SpawnFor(Player& Target, int ViewerIndex, WorldQuery& Query, bool& bNothingReady);

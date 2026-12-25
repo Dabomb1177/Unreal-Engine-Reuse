@@ -9,7 +9,7 @@ namespace reuse::rounddirector
 {
 namespace
 {
-constexpr std::uint32_t StateMagic = 0x52444931; // "RDI1"
+constexpr std::uint32_t StateMagic = 0x52444932; // "RDI2"
 
 std::uint64_t HashBytes(std::span<const std::uint8_t> Bytes, std::uint64_t Hash = 14695981039346656037ull)
 {
@@ -151,7 +151,7 @@ template <class ArchiveType> void Director::Transfer(ArchiveType& Archive)
 	Archive.Enum(Ending, int(MatchEnd::Completed));
 	Many(Now, TimeLeft, NobodySeconds, EmptySeconds, StarvedSeconds, Round, Special, NextSpecial, LastSpecialRound, MatchSeed);
 	Many(Ledger.Total, Ledger.Owed, Ledger.Pending, Ledger.Alive, Ledger.Killed, Ledger.Refunded, Ledger.Spawned, Ledger.Recycled);
-	Many(Share, BudgetPoints, SpeedSpread, NextEnemy, ScheduleRandom.State, SpawnRandom.State, DropRandom.State);
+	Many(Share, RoundShare, BudgetPoints, LetGo, bRepeat, SpeedSpread, NextEnemy, ScheduleRandom.State, SpawnRandom.State, DropRandom.State);
 	Many(DropMisses, DropsDue, DropsThisRound, NextDropAt);
 	Archive.List(SpecialDue, 100000, Archive);
 	Archive.List(DropBag, 25600, Archive);
@@ -162,7 +162,7 @@ template <class ArchiveType> void Director::Transfer(ArchiveType& Archive)
 	{
 		Many(P.Id);
 		Archive.Enum(P.Condition, int(PlayerCondition::Spectating));
-		Many(P.bHasView, P.Slot);
+		Many(P.bExpected, P.bHasView, P.Slot);
 		Vector(P.View.Position);
 		Vector(P.View.Eye);
 		Vector(P.View.Forward);
@@ -176,19 +176,19 @@ template <class ArchiveType> void Director::Transfer(ArchiveType& Archive)
 		Many(Foe.Id, Foe.Archetype, Foe.bPending, Foe.bReserved, Foe.Target, Foe.Point);
 		Vector(Foe.Position);
 		Vector(Foe.Anchor);
-		Many(Foe.PendingUntil, Foe.AnchorAt, Foe.ActiveAt, Foe.EngagedAt, Foe.WindowAt, Foe.WindowDistance, Foe.CheckAt);
+		Many(Foe.PendingUntil, Foe.AnchorAt, Foe.ActiveAt, Foe.EngagedAt, Foe.WindowAt, Foe.WindowDistance, Foe.CheckAt, Foe.bCutOff);
 	});
 	Archive.List(Events, 1000000, [&](Event& E)
 	{
 		Archive.Enum(E.Type, int(EventType::GameOver));
-		Archive.Enum(E.Tier, int(SpawnTier::Visible));
-		Many(E.Round, E.Enemy, E.Archetype, E.Index, E.Point, E.Player, E.Health, E.Speed);
+		Archive.Enum(E.Tier, int(SpawnTier::Exposed));
+		Many(E.Round, E.bWon, E.Enemy, E.Archetype, E.Index, E.Point, E.Player, E.Health, E.Speed);
 		Vector(E.Position);
 	});
 	std::vector<ZoneId> Zones = Selector.GetClosedZones();
 	Archive.List(Zones, 100000, Archive);
 	std::vector<SpawnSelector::Memory> Memory = Selector.SaveMemory();
-	Archive.List(Memory, 1000000, [&](SpawnSelector::Memory& M) { Many(M.Id, M.ReadyAt, M.LastUsed, M.SeenUntil); });
+	Archive.List(Memory, 1000000, [&](SpawnSelector::Memory& M) { Many(M.Id, M.ReadyAt, M.LastUsed, M.SeenUntil, M.FailedUntil); });
 	if constexpr (ArchiveType::bLoading)
 	{
 		Selector.SetClosedZones(std::move(Zones));
@@ -204,9 +204,11 @@ void Director::Save(std::vector<std::uint8_t>& Bytes)
 	Writer.Bits(NamesHash());
 	Transfer(Writer);
 	Writer.Bits(HashBytes(std::span(Bytes).subspan(Start)));
+	Selector.ForgetPaths();
 	for (Player& P : Players)
 	{
 		P.PathEpoch = 0;
+		P.Travelled = 0;
 	}
 }
 
@@ -231,6 +233,7 @@ bool Director::Load(std::span<const std::uint8_t> Bytes)
 		return false;
 	}
 	Restored.CountPlayers();
+	Restored.Selector.ForgetPaths();
 	Restored.NextEnemy = std::max(Restored.NextEnemy, NextEnemy);
 	*this = std::move(Restored);
 	return true;
@@ -245,9 +248,9 @@ bool Director::IsConsistent() const
 		Kinds.size() != Rules.Archetypes.size() || SpecialDue.size() != Rules.Specials.size() ||
 		DropKindCounts.size() != Rules.Drops.Kinds.size() || Round < 0 || Round > MaxRound ||
 		Special < -1 || Special >= int(SpecialDue.size()) || NextSpecial < -1 || NextSpecial >= int(SpecialDue.size()) ||
-		L.Total > 1000000000 || std::min({DropMisses, DropsDue, DropsThisRound, LastSpecialRound, BudgetPoints}) < 0 ||
-		std::max({DropMisses, DropsDue, DropsThisRound}) > 1000000000 || LastSpecialRound > MaxRound + 1 ||
-		NextEnemy >> 62 || !std::isfinite(Share) || SpeedSpread < 0 || SpeedSpread >= 1 ||
+		L.Total > 1000000000 || std::min({DropMisses, DropsDue, DropsThisRound, LastSpecialRound, BudgetPoints, LetGo}) < 0 ||
+		std::max({DropMisses, DropsDue, DropsThisRound, LetGo}) > 1000000000 || LastSpecialRound > MaxRound + 1 ||
+		NextEnemy >> 62 || !std::isfinite(Share) || !(RoundShare >= 0 && RoundShare <= 1) || SpeedSpread < 0 || SpeedSpread >= 1 ||
 		(Phase != RoundPhase::Active && Phase != RoundPhase::GameOver && !Enemies.empty()))
 	{
 		return false;

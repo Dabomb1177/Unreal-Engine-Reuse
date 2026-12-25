@@ -56,6 +56,8 @@ struct MatchSim : WorldQuery
 	std::map<EnemyId, SimEnemy> Enemies;
 	std::map<PointId, SpawnPoint> Points;
 	std::set<PointId> Unreachable;
+	/** This player stands where no path leads. */
+	PlayerId Island = 0;
 	Faults Fault;
 	double Size = 5000;
 	double Time = 0;
@@ -66,7 +68,7 @@ struct MatchSim : WorldQuery
 
 	int Spawns = 0, Kills = 0, Losses = 0, RoundsEnded = 0, GamesOver = 0, Drops = 0, Starved = 0, Removed = 0;
 	int BadSpawns = 0, OverLimit = 0, Inconsistent = 0, Mismatched = 0;
-	int Tiers[3] = {};
+	int Tiers[4] = {};
 	std::set<int> ChurnPhases;
 	std::vector<Event> Log;
 	bool bKeepLog = false;
@@ -117,7 +119,7 @@ struct MatchSim : WorldQuery
 	{
 		++PathQueries;
 		const SimPlayer* P = Find(Player);
-		return !P || Unreachable.count(Point.Id) ? -1 : 1.15 * Distance(Point.Position, P->Position);
+		return !P || Player == Island || Unreachable.count(Point.Id) ? -1 : 1.15 * Distance(Point.Position, P->Position);
 	}
 	bool Sees(const SimPlayer& P, const Vec3& At) const
 	{
@@ -157,7 +159,7 @@ struct MatchSim : WorldQuery
 			++RoundsEnded;
 			for (SimPlayer& P : Players)
 			{
-				if (P.Condition == PlayerCondition::Dead) { P.Health = 1; Set(P, PlayerCondition::Fighting); }
+				if (E.bWon && P.Condition == PlayerCondition::Dead) { P.Health = 1; Set(P, PlayerCondition::Fighting); }
 			}
 			break;
 		case EventType::SpawnEnemy:
@@ -173,7 +175,8 @@ struct MatchSim : WorldQuery
 				const SpawnTuning& Rules = D.GetTuning().Spawning;
 				const bool bSeen = InViewCone(V, E.Position, Rules) && Sees(P, E.Position);
 				BadSpawns += Distance(P.Position, E.Position) < Rules.MinDistance ||
-					(bSeen && (E.Tier != SpawnTier::Visible || Distance(V.Eye, E.Position) < Rules.VisibleMinDistance));
+					(bSeen && E.Tier != SpawnTier::Exposed &&
+						(E.Tier != SpawnTier::Visible || Distance(V.Eye, E.Position) < Rules.VisibleMinDistance));
 			}
 			BadSpawns += Unreachable.count(E.Point) != 0 || !(E.Health >= 1) || !(E.Speed > 0);
 			const double Roll = Random.Unit();
@@ -323,3 +326,11 @@ struct MatchSim : WorldQuery
 		Fight(Dt);
 	}
 };
+
+inline void ExpectSound(const MatchSim& Sim)
+{
+	EXPECT_EQ(Sim.BadSpawns, 0);
+	EXPECT_EQ(Sim.OverLimit, 0);
+	EXPECT_EQ(Sim.Inconsistent, 0);
+	EXPECT_EQ(Sim.Mismatched, 0);
+}

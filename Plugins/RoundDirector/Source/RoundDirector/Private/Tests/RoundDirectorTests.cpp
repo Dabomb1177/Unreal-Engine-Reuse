@@ -96,6 +96,8 @@ bool FRoundDirectorDefaultsTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("ideal distance"), Asset.Spawning.IdealMax, Default.Spawning.IdealMax, 0.001);
 	TestEqual(TEXT("relief"), Asset.Pacing.MaxReliefSeconds, Default.Pacing.MaxReliefSeconds, 0.001);
 	TestEqual(TEXT("stuck time"), Asset.Watch.StuckSeconds, Default.Watch.StuckSeconds, 0.001);
+	TestEqual(TEXT("free share"), Asset.Watch.FreeShare, Default.Watch.FreeShare, 0.001);
+	TestEqual(TEXT("searches"), Asset.Spawning.PathQueriesPerTick, Default.Spawning.PathQueriesPerTick);
 	return true;
 }
 
@@ -204,6 +206,55 @@ bool FRoundDirectorPlayerTest::RunTest(const FString& Parameters)
 	Game.Run(2.f);
 	TestTrue(TEXT("game over"), Game.Director->GetInfo().Phase == ERoundDirectorPhase::GameOver);
 	TestTrue(TEXT("defeated"), Game.Director->GetInfo().Result == ERoundDirectorResult::Defeated);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRoundDirectorRestartTest, "Reuse.RoundDirector.NewPlayersBeginANewMatch",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FRoundDirectorRestartTest::RunTest(const FString& Parameters)
+{
+	FRoundDirectorTestGame Game;
+	Game.Director->StartMatch();
+	Game.Run(3.f);
+	Game.Director->SetPlayerCondition(Game.State, ERoundDirectorPlayerCondition::Dead);
+	Game.Run(10.f);
+	TestTrue(TEXT("the match is lost and stays so while its player is there"), Game.Director->GetInfo().Phase == ERoundDirectorPhase::GameOver);
+	Game.GameState->PlayerArray.Remove(Game.State);
+	Game.Run(1.f);
+	TestTrue(TEXT("an empty server waits"), Game.Director->GetInfo().Phase == ERoundDirectorPhase::GameOver);
+	Game.GameState->PlayerArray.Add(Game.State);
+	Game.Run(0.2f);
+	TestTrue(TEXT("the next player gets a new match"), Game.Director->GetInfo().Phase == ERoundDirectorPhase::Warmup);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRoundDirectorAbuseTest, "Reuse.RoundDirector.HidingAndSelfHarmEarnNothing",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FRoundDirectorAbuseTest::RunTest(const FString& Parameters)
+{
+	FRoundDirectorTestGame Game;
+	Game.Tuning->Watch.StarveSeconds = 2.f;
+	for (ARoundSpawnPoint* Point : Game.Points)
+	{
+		Point->SpawnPoint->SetPointEnabled(false);
+	}
+	Game.Director->bUseNavMeshWithoutSpawnPoints = false;
+	Game.Director->StartMatch();
+	bool bPlayAgain = false;
+	for (int32 i = 0; i < 300; ++i)
+	{
+		Game.Run(0.1f);
+		bPlayAgain |= Game.Director->GetInfo().bPlayAgain;
+	}
+	TestTrue(TEXT("a round without enemies does not count"), bPlayAgain);
+	TestEqual(TEXT("and comes again"), Game.Director->GetInfo().Round, 1);
+
+	Game.Player->OnTakeAnyDamage.Broadcast(Game.Player, 90.f, nullptr, Game.Player->GetController(), Game.Player);
+	TestEqual(TEXT("hurting oneself is not stress"), Game.Director->GetPlayerIntensity(Game.State), 0.f);
+	Game.Player->OnTakeAnyDamage.Broadcast(Game.Player, 90.f, nullptr, nullptr, nullptr);
+	TestTrue(TEXT("being hurt is"), Game.Director->GetPlayerIntensity(Game.State) > 0.5f);
 	return true;
 }
 

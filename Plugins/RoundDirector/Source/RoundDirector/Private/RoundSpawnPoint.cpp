@@ -2,6 +2,7 @@
 
 #include "Components/ArrowComponent.h"
 #include "Engine/World.h"
+#include "RoundDirectorIds.h"
 #include "RoundDirectorSubsystem.h"
 
 void URoundSpawnPointComponent::SetPointEnabled(bool bEnabled)
@@ -24,6 +25,7 @@ void URoundSpawnPointComponent::RefreshPoint()
 void URoundSpawnPointComponent::OnRegister()
 {
 	Super::OnRegister();
+	PointId = RoundDirectorIds::FromText(UWorld::RemovePIEPrefix(GetPathName()));
 	RefreshPoint();
 }
 

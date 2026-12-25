@@ -8,6 +8,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <tuple>
 
 using namespace reuse::rounddirector;
 
@@ -22,10 +23,10 @@ struct Scene : WorldQuery
 	std::function<double(PointId)> Path = [](PointId) { return 2000.0; };
 	std::function<bool(PlayerId, const Vec3&)> Sight = [](PlayerId, const Vec3&) { return false; };
 	std::function<bool(const Vec3&)> Collect = [](const Vec3&) { return true; };
-	int PathQueries = 0;
+	int PathQueries = 0, SightQueries = 0;
 
 	double PathDistance(const SpawnPoint& Point, PlayerId) override { ++PathQueries; return Path(Point.Id); }
-	bool HasLineOfSight(PlayerId Player, const Vec3& At) override { return Sight(Player, At); }
+	bool HasLineOfSight(PlayerId Player, const Vec3& At) override { ++SightQueries; return Sight(Player, At); }
 	bool CanCollect(PlayerId, const Vec3& At) override { return Collect(At); }
 };
 
@@ -50,6 +51,7 @@ struct SoloMatch
 	Scene World;
 	std::vector<Event> Log;
 	bool bConfirm = true;
+	double Seconds = 0;
 
 	explicit SoloMatch(Tuning T, std::uint64_t Seed = 1)
 	{
@@ -59,10 +61,11 @@ struct SoloMatch
 		D.SetPlayerView(1, ViewAt(0));
 		D.Start(Seed);
 	}
-	void Run(double Seconds, double Dt = 0.1)
+	void Run(double Duration, double Dt = 0.1)
 	{
-		for (double Passed = 0; Passed < Seconds - 1e-9; Passed += Dt)
+		for (double Passed = 0; Passed < Duration - 1e-9; Passed += Dt)
 		{
+			Seconds += Dt;
 			D.Tick(Dt, World);
 			Event E;
 			while (D.PopEvent(E))
@@ -137,6 +140,15 @@ TEST(DifficultyOnlyEverRises)
 	}
 }
 
+/** A curve's limit is for one player. A full team goes beyond it, up to the hard caps. */
+TEST(TeamsGetMoreAlsoAtTheLimit)
+{
+	const Tuning T;
+	EXPECT_EQ(ConcurrentFor(T, 200, 1), int(T.Concurrent.Limit));
+	EXPECT_EQ(ConcurrentFor(T, 200, 4), int(std::round(T.Concurrent.Limit * (1 + 3 * T.Concurrent.PerExtraPlayer))));
+	EXPECT(ConcurrentFor(T, 200, 8) <= T.MaxConcurrent);
+}
+
 TEST(HealthStaysExactInAFloat)
 {
 	const Tuning T;
@@ -146,6 +158,26 @@ TEST(HealthStaysExactInAFloat)
 	{
 		const float Health = float(HealthFor(T, Round, 8, -1, 0));
 		EXPECT(Health - 1.f < Health); // One point of damage still counts.
+	}
+}
+
+/** Not only on average: every single round has its share of fast enemies, whatever the seed. */
+TEST(EachRoundGetsItsShareOfSpeeds)
+{
+	Tuning T;
+	T.Speeds = {{100, 1, 1, 1}, {300, 1, 1, 0.25}};
+	T.Budget = {40, 0, 1, 1, 40, 0};
+	T.Concurrent = {40, 0, 1, 1, 40, 0};
+	T.SpawnInterval = {0.2, 0, 1, 1, 0.2, 0};
+	for (int Seed = 0; Seed < 20; ++Seed)
+	{
+		SoloMatch M(T, Seed);
+		for (int i = 0; i < 20; ++i) M.D.Points().Add(PointAt(i + 1, -2000, 300 * i));
+		M.Run(12);
+		EXPECT_EQ(M.Count(EventType::SpawnEnemy), 40);
+		const auto Fast = std::count_if(M.Log.begin(), M.Log.end(),
+			[](const Event& E) { return E.Type == EventType::SpawnEnemy && E.Speed == 300; });
+		EXPECT_NEAR(Fast, 10, 1);
 	}
 }
 
@@ -204,7 +236,8 @@ TEST(SpecialRoundsKeepTheirGaps)
 	T.Specials[1].CountScale = 0;
 	T.Specials[1].BossCount = 2;
 	T.Flow.IntermissionSeconds = 2;
-	T.Watch.StarveSeconds = 1; // No spawn points exist, so every round ends by itself.
+	T.Watch.StarveSeconds = 1; // No spawn points exist, so every round ends by itself,
+	T.Watch.FreeShare = 1; // and counts.
 	std::map<int, int> Gaps;
 	std::set<int> FirstRounds;
 	for (int Seed = 0; Seed < 40; ++Seed)
@@ -267,7 +300,8 @@ TEST(PicksTheBestPointWithFewQueries)
 		const auto IsHidden = [](const Vec3& At) { return int(At.X / 700) % 3 != 0; };
 		World.Path = PathOf;
 		World.Sight = [&](PlayerId, const Vec3& At) { return !IsHidden(At); };
-		Selector.BeginTick({}, Rules);
+		Selector.CountCrowds({}, Rules);
+		Selector.SetSearches(Rules.PathQueriesPerTick);
 		SpawnSelector::Request Wanted;
 		Wanted.Viewers = Viewers;
 		const int Chosen = Selector.Select(Wanted, Rules, World);
@@ -310,7 +344,8 @@ TEST(PreferenceCrowdUseAndMovementSteerTheChoice)
 		Player.PathEpoch = 1;
 		std::vector<Vec3> Enemies;
 		Change(Selector, Player, Enemies);
-		Selector.BeginTick(Enemies, Rules);
+		Selector.CountCrowds(Enemies, Rules);
+		Selector.SetSearches(Rules.PathQueriesPerTick);
 		Scene World;
 		SpawnSelector::Request Wanted;
 		Wanted.Viewers = {&Player, 1};
@@ -346,11 +381,13 @@ TEST(PreferenceCrowdUseAndMovementSteerTheChoice)
 TEST(PointsOnAnotherFloorMayBeCloser)
 {
 	const SpawnTuning Rules;
-	for (const auto& [Height, bUsable] : {std::pair{0.0, false}, {200.0, false}, {400.0, true}})
+	const std::tuple<double, double, bool> Cases[] = {{300, 0, false}, {300, 200, false}, {300, 400, true}, {100, 300, false}};
+	for (const auto& [X, Height, bUsable] : Cases)
 	{
 		SpawnSelector Selector;
-		Selector.Add(PointAt(1, 300, 0, Height));
-		Selector.BeginTick({}, Rules);
+		Selector.Add(PointAt(1, X, 0, Height));
+		Selector.CountCrowds({}, Rules);
+		Selector.SetSearches(Rules.PathQueriesPerTick);
 		Viewer Player;
 		Player.PathEpoch = 1;
 		Scene World;
@@ -358,6 +395,92 @@ TEST(PointsOnAnotherFloorMayBeCloser)
 		Wanted.Viewers = {&Player, 1};
 		EXPECT_EQ(Selector.Select(Wanted, Rules, World) >= 0, bUsable);
 	}
+}
+
+/** However good a point is, it takes no more than it holds, also within one tick. */
+TEST(FullPointsPassTheirTurn)
+{
+	SpawnTuning Rules;
+	for (const bool bSameTick : {false, true})
+	{
+		SpawnSelector Selector;
+		SpawnPoint Good = PointAt(1, 2000);
+		Good.Preference = 10;
+		Good.Capacity = 2;
+		Selector.Add(Good);
+		Selector.Add(PointAt(2, -2000));
+		Viewer Player;
+		Player.PathEpoch = 1;
+		Scene World;
+		SpawnSelector::Request Wanted;
+		Wanted.Viewers = {&Player, 1};
+		std::vector<Vec3> Enemies;
+		for (const PointId Expected : {1, 1, 2})
+		{
+			if (!bSameTick || Enemies.empty()) Selector.CountCrowds(Enemies, Rules);
+			Selector.SetSearches(5);
+			const int Index = Selector.Select(Wanted, Rules, World);
+			REQUIRE(Index >= 0);
+			EXPECT_EQ(Selector.Get(Index).Id, Expected);
+			if (bSameTick) Selector.MarkUsed(Index, 0, 0);
+			Enemies.push_back(Selector.Get(Index).Position);
+		}
+	}
+}
+
+/** What was a long way before the player moved may be a short one now. */
+TEST(OldPathsAreNoReasonToSkipAPoint)
+{
+	const SpawnTuning Rules;
+	SpawnSelector Selector;
+	Selector.Add(PointAt(1, 6000));
+	Viewer Player;
+	Scene World;
+	SpawnSelector::Request Wanted;
+	Wanted.Viewers = {&Player, 1};
+	Selector.CountCrowds({}, Rules);
+	const auto Try = [&](double X, double Travelled, double Path)
+	{
+		++Player.PathEpoch;
+		Player.Position = Player.Eye = {X, 0, 0};
+		Player.Travelled = Travelled;
+		World.Path = [=](PointId) { return Path; };
+		Selector.SetSearches(5);
+		return Selector.Select(Wanted, Rules, World);
+	};
+	EXPECT_EQ(Try(0, 0, 20000), -1); // Behind a long detour.
+	EXPECT_EQ(World.PathQueries, 1);
+	EXPECT_EQ(Try(0, 1000, 19000), -1);
+	EXPECT_EQ(World.PathQueries, 1); // It cannot be near enough yet, so nothing was asked.
+	EXPECT_EQ(Try(3500, 17500, 2500), 0);
+	EXPECT_EQ(World.PathQueries, 2);
+}
+
+/** Points without a path are asked about again in turn, a few at a time. */
+TEST(EveryClosedPathIsTriedAgain)
+{
+	SoloMatch M{Tuning()};
+	for (int i = 0; i < 60; ++i) M.D.Points().Add(PointAt(i + 1, -1500 - 10 * i, 20 * i));
+	std::set<PointId> Asked;
+	M.World.Path = [&](PointId Id) { Asked.insert(Id); return -1.0; };
+	M.Run(5);
+	EXPECT_EQ(Asked.size(), 60u);
+	Asked.clear();
+	M.World.PathQueries = 0;
+	M.Run(35);
+	EXPECT_EQ(Asked.size(), 60u);
+	EXPECT(M.World.PathQueries < 35 * 5);
+}
+
+/** Line of sight is expensive, so a point that was in view a moment ago is left alone for JustSeenSeconds. */
+TEST(PointsInViewAreNotTestedAllTheTime)
+{
+	SoloMatch M{Tuning()};
+	for (int i = 0; i < 5; ++i) M.D.Points().Add(PointAt(i + 1, 1200, 100 * i));
+	M.World.Sight = [](PlayerId, const Vec3&) { return true; };
+	M.Run(12);
+	EXPECT(M.World.SightQueries >= 5);
+	EXPECT(M.World.SightQueries <= 5 * 13);
 }
 
 /** All points stare the player in the face: wait, then use only the ones that are not close. */
@@ -445,6 +568,34 @@ TEST(StuckEnemiesAreReplacedOutOfSight)
 	EXPECT_NEAR(SecondsUntilReplaced(true, 3000, 0, false), 45, 1); // Not while the player watches.
 	EXPECT_EQ(SecondsUntilReplaced(false, 3000, 0, true), 400.0); // Tearing down a barrier, say.
 	EXPECT_NEAR(SecondsUntilReplaced(false, 3000, 200, false), 61, 2); // Walks, but the wrong way.
+
+	// Behind the player's back but at arm's length: it must not vanish as if it had been far away.
+	SoloMatch Close(T);
+	Close.D.Points().Add(PointAt(1, -2000));
+	while (Close.Count(EventType::SpawnEnemy) == 0) Close.Run(0.5, 0.5);
+	const double Before = Close.Seconds;
+	Close.D.SetEnemyPosition(1, {-150, 0, 0});
+	Close.Run(40, 0.5);
+	EXPECT_EQ(Close.Count(EventType::RemoveEnemy), 0);
+	while (Close.Count(EventType::RemoveEnemy) == 0 && Close.Seconds < 200) Close.Run(0.5, 0.5);
+	EXPECT_NEAR(Close.Seconds - Before, 45, 1);
+}
+
+/** An enemy that is stuck in plain view is looked at once a second, not at every update. */
+TEST(LookingAtStuckEnemiesIsCheap)
+{
+	Tuning T;
+	T.Budget = {1, 0, 1, 1, 1, 0};
+	SoloMatch M(T);
+	M.D.Points().Add(PointAt(1, 3000));
+	while (M.Count(EventType::SpawnEnemy) == 0) M.Run(0.1);
+	M.World.Sight = [](PlayerId, const Vec3&) { return true; };
+	M.World.SightQueries = 0;
+	M.D.SetEnemyPosition(1, {3000, 0, 0});
+	M.Run(40);
+	EXPECT_EQ(M.Count(EventType::RemoveEnemy), 0);
+	EXPECT(M.World.SightQueries >= 10);
+	EXPECT(M.World.SightQueries <= 30);
 }
 
 TEST(AnEnemyOnALongWayIsNotReplaced)
@@ -511,6 +662,158 @@ TEST(CapsAndCooldownsHoldPerArchetype)
 	M.Run(10);
 	EXPECT_EQ(M.D.GetLedger().Alive, 3);
 	EXPECT_EQ(M.Count(EventType::Starved), 0);
+}
+
+/** A cooldown longer than StarveSeconds is no reason to let the round go. */
+TEST(CooldownsDoNotStarveARound)
+{
+	Tuning T;
+	T.Budget = {3, 0, 1, 1, 3, 0};
+	T.Archetypes[0].CooldownSeconds = 2 * T.Watch.StarveSeconds;
+	SoloMatch M(T);
+	M.D.Points().Add(PointAt(1, -2000));
+	while (M.Count(EventType::RoundEnded) == 0 && M.Seconds < 1000)
+	{
+		M.Run(0.5);
+		const Event* E = M.Last(EventType::SpawnEnemy);
+		if (E) M.D.EnemyKilled(E->Enemy, 1, {}, M.World);
+	}
+	EXPECT_EQ(M.D.GetLedger().Killed, 3);
+	EXPECT_EQ(M.Count(EventType::Starved), 0);
+}
+
+TEST(AnEnemyCountsForWhomeverItChases)
+{
+	Tuning T;
+	T.Budget = {1, 0, 1, 1, 1, 0};
+	SoloMatch M(T);
+	M.D.SetPlayer(2, PlayerCondition::Dead);
+	M.D.SetPlayerView(2, ViewAt(6000));
+	M.D.Points().Add(PointAt(1, -2000));
+	while (M.Count(EventType::SpawnEnemy) == 0) M.Run(0.1);
+	M.D.SetPlayer(2, PlayerCondition::Fighting);
+	M.D.SetEnemyPosition(1, {2900, 0, 0});
+	M.Run(0.1);
+	EXPECT_EQ(M.D.GetPlayer(1).Enemies, 1); // Hardly nearer to the other, so it does not keep changing its mind.
+	M.D.SetEnemyPosition(1, {4500, 0, 0});
+	M.Run(0.1);
+	EXPECT_EQ(M.D.GetPlayer(1).Enemies, 0);
+	EXPECT_EQ(M.D.GetPlayer(2).Enemies, 1);
+}
+
+/** Two players share ten places. What one leaves unused is not poured onto the other. */
+TEST(NobodyGetsTheCrowdOfTwo)
+{
+	Tuning T;
+	T.Concurrent = {10, 0, 1, 1, 10, 0};
+	T.Budget = {100, 0, 1, 1, 100, 0};
+	T.SpawnInterval = {0.2, 0, 1, 1, 0.2, 0};
+	SoloMatch M(T);
+	M.D.SetPlayer(2, PlayerCondition::Fighting);
+	M.D.SetPlayerView(2, ViewAt(500000));
+	for (int i = 0; i < 12; ++i) M.D.Points().Add(PointAt(i + 1, -2000, 300 * i));
+	M.Run(14);
+	EXPECT_EQ(M.D.GetPlayer(1).Enemies, 5);
+	EXPECT_EQ(M.D.GetLedger().Alive, 5);
+}
+
+/** The next player to use a place in the cache starts with a clean one. */
+TEST(PathsAreNotInheritedFromAnotherPlayer)
+{
+	SoloMatch M{Tuning()};
+	for (int i = 0; i < 100; ++i) M.D.Points().Add(PointAt(i + 1, -1500 - 10 * i, 20 * i));
+	M.World.Path = [](PointId) { return -1.0; };
+	M.Run(10);
+	M.D.SetPlayer(1, PlayerCondition::Absent);
+	M.World.Path = [](PointId Id) { return Id == 100 ? 3000.0 : -1.0; };
+	M.D.SetPlayer(2, PlayerCondition::Fighting);
+	M.D.SetPlayerView(2, ViewAt(0));
+	M.Run(4);
+	EXPECT(M.Count(EventType::SpawnEnemy) > 0);
+}
+
+/** A host that does not answer is told to remove the enemy, in case it did create one. */
+TEST(AnUnansweredOrderIsCancelled)
+{
+	SoloMatch M{Tuning()};
+	M.bConfirm = false;
+	M.D.Points().Add(PointAt(1, -2000));
+	M.Run(12);
+	const auto Ordered = std::find_if(M.Log.begin(), M.Log.end(), [](const Event& E) { return E.Type == EventType::SpawnEnemy; });
+	const auto Removed = std::find_if(M.Log.begin(), M.Log.end(), [](const Event& E) { return E.Type == EventType::RemoveEnemy; });
+	REQUIRE(Ordered != M.Log.end() && Removed != M.Log.end());
+	EXPECT_EQ(Removed->Enemy, Ordered->Enemy);
+	EXPECT(!M.D.ConfirmSpawn(Ordered->Enemy));
+	EXPECT_EQ(M.D.GetLedger().Alive, 0);
+}
+
+/** A refused order costs the stream nothing: the next one does not wait for a whole interval. */
+TEST(ARefusedOrderIsRepeatedSoon)
+{
+	Tuning T;
+	T.SpawnInterval = {20, 0, 1, 1, 20, 0};
+	SoloMatch M(T);
+	M.bConfirm = false;
+	M.D.Points().Add(PointAt(1, -2000));
+	while (M.Count(EventType::SpawnEnemy) == 0 && M.Seconds < 30) M.Run(0.1);
+	EXPECT(M.D.SpawnFailed(M.Last(EventType::SpawnEnemy)->Enemy));
+	M.Run(1.5);
+	EXPECT_EQ(M.Count(EventType::SpawnEnemy), 1); // Not at the same place at once.
+	M.Run(2);
+	EXPECT_EQ(M.Count(EventType::SpawnEnemy), 2);
+}
+
+TEST(StressFadesByHalfAndSlowerInDanger)
+{
+	const PacingTuning Pacing;
+	const auto After = [&](int CloseEnemies)
+	{
+		PaceState State;
+		AddHarm(State, 0.8);
+		PaceInput Input;
+		Input.CloseEnemies = CloseEnemies;
+		for (int i = 0; i < 100; ++i) AdvancePace(State, Pacing, Input, Pacing.HalfLifeSeconds / 100);
+		return State.Harm;
+	};
+	EXPECT_NEAR(After(0), 0.4, 1e-6);
+	EXPECT_NEAR(After(1), 0.8 * std::exp2(-0.35), 1e-6);
+}
+
+/** Relief ends as soon as the player has calmed down, but not before its shortest length, and enemies return gradually. */
+TEST(ReliefEndsWhenCalmAndRampsBack)
+{
+	const PacingTuning Pacing;
+	const auto ReliefFor = [&](double Harm)
+	{
+		PaceState State;
+		State.Phase = PacePhase::Relief;
+		State.Seconds = 0;
+		State.Harm = Harm;
+		double Seconds = 0;
+		for (; State.Phase == PacePhase::Relief; Seconds += 0.1) AdvancePace(State, Pacing, {}, 0.1);
+		EXPECT_NEAR(SpawnRate(State, Pacing), Pacing.ReliefRate, 1e-9);
+		for (int i = 0; i < 10; ++i) AdvancePace(State, Pacing, {}, Pacing.RampSeconds / 20);
+		EXPECT_NEAR(SpawnRate(State, Pacing), (1 + Pacing.ReliefRate) / 2, 1e-6);
+		return Seconds;
+	};
+	EXPECT_NEAR(ReliefFor(0), Pacing.MinReliefSeconds, 0.11);
+	const double Hurt = Pacing.CalmAt * std::exp2((Pacing.MinReliefSeconds + 2) / Pacing.HalfLifeSeconds);
+	REQUIRE(Hurt <= 1);
+	EXPECT_NEAR(ReliefFor(Hurt), Pacing.MinReliefSeconds + 2, 0.11);
+}
+
+TEST(AFallenFriendIsStressAndANewLifeIsNone)
+{
+	SoloMatch M{Tuning()};
+	M.D.SetPlayer(2, PlayerCondition::Fighting);
+	M.D.SetPlayer(1, PlayerCondition::Down);
+	EXPECT_NEAR(M.D.GetPlayer(2).Intensity, Tuning().Pacing.HarmPerTeammateDown, 1e-9);
+	EXPECT_NEAR(M.D.GetPlayer(1).Intensity, 1, 1e-9);
+	M.D.SetPlayer(1, PlayerCondition::Fighting);
+	EXPECT_NEAR(M.D.GetPlayer(1).Intensity, 1, 1e-9); // Revived in the middle of it.
+	M.D.SetPlayer(1, PlayerCondition::Dead);
+	M.D.SetPlayer(1, PlayerCondition::Fighting);
+	EXPECT_EQ(M.D.GetPlayer(1).Intensity, 0.0);
 }
 
 // ---------------------------------------------------------------- drops
@@ -599,12 +902,50 @@ TEST(DropsRespectLimitsAndPlaces)
 	KillMany(Walled, 400, [&](int Kill) { if (Walled.Count(EventType::Drop)) Places.insert(Kill % 50); });
 	EXPECT(Places == std::set<int>{49});
 
+	// A kind with a limit stops there, and time between drops holds for every kind.
+	Tuning Rare = DropTest(1, 100000);
+	Rare.Drops.MinSecondsBetween = 10;
+	Rare.Drops.Kinds[1].MaxPerRound = 2;
+	SoloMatch Spaced(Rare);
+	std::map<int, int> Kinds;
+	double Earlier = -100;
+	const int Kills = 400;
+	KillMany(Spaced, Kills, [&](int)
+	{
+		if (const Event* E = Spaced.Last(EventType::Drop))
+		{
+			++Kinds[E->Index];
+			EXPECT(Spaced.Seconds - Earlier >= 10);
+			Earlier = Spaced.Seconds;
+		}
+	});
+	EXPECT_EQ(Kinds[1], 2);
+	EXPECT(Kinds[0] > 10 && Kinds[2] > 5);
+
 	Tuning Boss = DropTest(0, 0);
 	Boss.Archetypes[0].bGuaranteedDrop = true;
 	SoloMatch Certain(Boss);
 	Drops = 0;
 	KillMany(Certain, 20, [&](int) { Drops += Certain.Count(EventType::Drop); });
 	EXPECT_EQ(Drops, 20);
+}
+
+/** The step is exact, not only close enough for a few thousand kills. */
+TEST(DropStepsGiveTheAverageTheyPromise)
+{
+	for (const double Chance : {0.0001, 0.003, 0.0099, 0.01, 0.03, 0.25, 0.5, 0.9})
+	{
+		const double Step = PseudoRandomStep(Chance);
+		double Expected = 0, Missed = 1;
+		for (int Roll = 1; Missed > 1e-12; ++Roll)
+		{
+			Expected += Missed;
+			Missed *= 1 - std::min(1.0, Step * Roll);
+		}
+		EXPECT_NEAR(1 / Expected, Chance, 0.01 * Chance);
+	}
+	EXPECT_EQ(PseudoRandomStep(0), 0.0);
+	EXPECT_EQ(PseudoRandomStep(1), 1.0);
 }
 
 // ---------------------------------------------------------------- bad input

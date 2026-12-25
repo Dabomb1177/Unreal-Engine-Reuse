@@ -105,7 +105,7 @@ struct FlowTuning
 	double IntermissionSeconds = 12;
 	/** Nobody standing for this long during a round ends the match. */
 	double GameOverDelay = 3;
-	/** Nobody standing for this long when a round should start ends the match. */
+	/** The same when a round should start, or while somebody who has just arrived has not stood yet. */
 	double NobodyReadySeconds = 60;
 	/** Nobody connected for this long ends the match. */
 	double AbandonSeconds = 60;
@@ -166,12 +166,14 @@ struct SpawnTuning
 	double CrowdWeight = 0.5;
 	double AheadWeight = 0.35;
 	double RandomWeight = 0.3;
-	/** After this long without a hidden point, points in view but at least VisibleMinDistance away are used. */
+	/** After this long without a hidden point, points in view but at least VisibleMinDistance away are used. After
+	    twice as long, any point in view. */
 	double VisibleAfterSeconds = 15;
 	double VisibleMinDistance = 2000;
 	double PathCacheSeconds = 4;
 	double PathCacheDistance = 300;
-	int PathQueriesPerTick = 24;
+	/** Shared evenly between the players, at least one each. */
+	int PathQueriesPerTick = 16;
 };
 
 /** Finds enemies that will never be fought and gives them back to the round. */
@@ -188,8 +190,10 @@ struct WatchTuning
 	double ReplacementsPerEnemy = 2;
 	double SpawnConfirmSeconds = 10;
 	int SpawnFailuresBeforeSkip = 8;
-	/** With nothing alive and no usable spawn point for this long, the round is let go. */
+	/** With nothing alive and no usable spawn point for this long, the rest of the round is let go. */
 	double StarveSeconds = 45;
+	/** Share of a round that may be let go, one enemy at least. Beyond it the round does not count and is played again. 1 always counts. */
+	double FreeShare = 0.1;
 };
 
 struct Tuning

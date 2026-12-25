@@ -200,7 +200,7 @@ struct ROUNDDIRECTOR_API FRoundDirectorFlow
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Flow", meta = (ClampMin = "0", Units = "s"))
 	float GameOverDelay = 3.f;
 
-	/** Nobody standing for this long when a round should start ends the match. */
+	/** The same when a round should start, or while somebody who has just arrived has no pawn yet. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Flow", meta = (ClampMin = "0", Units = "s"))
 	float NobodyReadySeconds = 60.f;
 
@@ -354,7 +354,8 @@ struct ROUNDDIRECTOR_API FRoundDirectorSpawning
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Spawning", meta = (ClampMin = "0"))
 	float RandomWeight = 0.3f;
 
-	/** After this long without a hidden point, points in view but at least VisibleMinDistance away are used. */
+	/** After this long without a hidden point, points in view but at least VisibleMinDistance away are used.
+	 * After twice as long, any point in view that is not too close. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Spawning", meta = (ClampMin = "0", Units = "s"))
 	float VisibleAfterSeconds = 15.f;
 
@@ -368,9 +369,9 @@ struct ROUNDDIRECTOR_API FRoundDirectorSpawning
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Spawning", meta = (ClampMin = "0", Units = "cm"))
 	float PathCacheDistance = 300.f;
 
-	/** Most path searches in one update of the director. */
+	/** Most path searches in one update of the director, ten times a second. Shared evenly between the players. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Spawning", meta = (ClampMin = "1"))
-	int32 PathQueriesPerTick = 24;
+	int32 PathQueriesPerTick = 16;
 };
 
 /** Finds enemies that will never be fought and gives them back to the round. */
@@ -386,7 +387,8 @@ struct ROUNDDIRECTOR_API FRoundDirectorWatch
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Watch", meta = (ClampMin = "1", Units = "cm"))
 	float StuckRadius = 120.f;
 
-	/** An enemy that neither comes near a player nor gets closer for this long is replaced. */
+	/** An enemy that neither comes near a player nor gets closer for this long is replaced. Near does not count
+	 * without a path, once it has fought nobody for as long. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Watch", meta = (ClampMin = "1", Units = "s"))
 	float UnengagedSeconds = 60.f;
 
@@ -397,17 +399,22 @@ struct ROUNDDIRECTOR_API FRoundDirectorWatch
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Watch", meta = (ClampMin = "1"))
 	float SeenPatience = 3.f;
 
-	/** Enemies replaced in one round, per enemy in it, before further ones are written off. */
+	/** Enemies replaced in one round, per enemy in it, before further ones are let go. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Watch", meta = (ClampMin = "0"))
 	float ReplacementsPerEnemy = 2.f;
 
-	/** An archetype that fails to spawn this often in a row is written off for the round. */
+	/** An archetype that fails to spawn this often in a row, with no other enemy in the way, is let go for the round. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Watch", meta = (ClampMin = "1"))
 	int32 SpawnFailuresBeforeSkip = 8;
 
-	/** With nothing alive and no usable spawn point for this long, the rest of the round is written off. */
+	/** With nothing alive and no usable spawn point for this long, the rest of the round is let go. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Watch", meta = (ClampMin = "1", Units = "s"))
 	float StarveSeconds = 45.f;
+
+	/** Share of a round's enemies that may be let go, at least one. A round that lost more, or a boss, does not count
+	 * and its rest is played again, so hiding wins nothing. 1 lets every round count. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Watch", meta = (ClampMin = "0", ClampMax = "1"))
+	float FreeShare = 0.1f;
 };
 
 /** Every number of the director. The defaults play well from round 1 to 200 with 1 to 8 players. */

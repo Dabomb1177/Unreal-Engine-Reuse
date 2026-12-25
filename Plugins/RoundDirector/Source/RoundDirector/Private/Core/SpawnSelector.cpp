@@ -87,11 +87,14 @@ bool SpawnSelector::Add(const SpawnPoint& Point)
 		Points[Index].Past.Id = Point.Id;
 	}
 	PointState& State = Points[Index];
+	if (Distance(State.Point.Position, Point.Position) > 1)
+	{
+		std::fill(std::begin(State.Paths), std::end(State.Paths), CachedPath());
+	}
 	State.Point = Point;
 	State.Point.Capacity = std::max(1, Point.Capacity);
 	State.Point.Preference = std::clamp(Point.Preference, -100.0, 100.0);
 	State.bZoneOpen = IsZoneOpen(Point.Zone);
-	std::fill(std::begin(State.Paths), std::end(State.Paths), CachedPath());
 	return true;
 }
 
@@ -151,9 +154,24 @@ void SpawnSelector::RefreshZones()
 	}
 }
 
-void SpawnSelector::BeginTick(std::span<const Vec3> Enemies, const SpawnTuning& Rules)
+void SpawnSelector::ForgetPaths(int Slot)
 {
-	PathBudget = Rules.PathQueriesPerTick;
+	for (PointState& State : Points)
+	{
+		State.Paths[Slot] = CachedPath();
+	}
+}
+
+void SpawnSelector::ForgetPaths()
+{
+	for (int Slot = 0; Slot < MaxPlayers; ++Slot)
+	{
+		ForgetPaths(Slot);
+	}
+}
+
+void SpawnSelector::CountCrowds(std::span<const Vec3> Enemies, const SpawnTuning& Rules)
+{
 	for (PointState& State : Points)
 	{
 		const Vec3 At = State.Point.Position;
@@ -166,27 +184,34 @@ int SpawnSelector::Select(const Request& Wanted, const SpawnTuning& Rules, World
 {
 	const Viewer& Target = Wanted.Viewers[Wanted.Target];
 	const bool bStrict = Wanted.Tier == SpawnTier::Normal;
-	const bool bVisibleAllowed = Wanted.Tier == SpawnTier::Visible;
 	const double MaxDistance = Rules.MaxDistance * (bStrict ? 1 : RelaxedReach);
+	/** From here on, being in view does not matter. */
+	const double VisibleFrom = Wanted.Tier == SpawnTier::Exposed ? 0
+		: Wanted.Tier == SpawnTier::Visible ? Rules.VisibleMinDistance : 1e300;
+	const auto BestDistanceScore = [&](double Shortest) { return Shortest <= Rules.IdealMax ? 1 : DistanceScore(Shortest, Rules); };
 
 	// A path is never shorter than a straight line, so this bounds each score without asking the world.
 	Heap.clear();
+	Candidate Doubtful{0, 0, -1};
 	for (int i = 0; i < Num(); ++i)
 	{
 		const PointState& State = Points[i];
 		const SpawnPoint& Point = State.Point;
-		if (!Point.bEnabled || !State.bZoneOpen || !(Point.Archetypes >> Wanted.Archetype & 1))
+		const CachedPath& Path = State.Paths[Target.Slot];
+		const bool bCurrent = Path.Epoch == Target.PathEpoch;
+		if (!Point.bEnabled || !State.bZoneOpen || !(Point.Archetypes >> Wanted.Archetype & 1) || (bCurrent && Path.Length < 0) ||
+			Wanted.Now < State.Past.FailedUntil || (VisibleFrom > 1e299 && Wanted.Now < State.Past.SeenUntil) ||
+			(bStrict && (Wanted.Now < State.Past.ReadyAt || State.Crowd >= Point.Capacity)))
 		{
 			continue;
 		}
-		const double Straight = Distance(Target.Position, Point.Position);
-		if (Straight > MaxDistance || (bStrict && (Wanted.Now < State.Past.ReadyAt || State.Crowd >= Point.Capacity)))
+		double Shortest = Distance(Target.Position, Point.Position);
+		if (Path.Epoch != 0 && Path.Length >= 0)
 		{
-			continue;
+			Shortest = std::max(Shortest, Path.Length - (bCurrent ? 0 : Target.Travelled - Path.Travelled));
 		}
-		if ((!bVisibleAllowed && Wanted.Now < State.Past.SeenUntil) ||
-			std::any_of(Wanted.Viewers.begin(), Wanted.Viewers.end(),
-				[&](const Viewer& Player) { return IsTooClose(Player, Point.Position, Rules); }))
+		if (Shortest > MaxDistance || std::any_of(Wanted.Viewers.begin(), Wanted.Viewers.end(),
+			[&](const Viewer& Player) { return IsTooClose(Player, Point.Position, Rules); }))
 		{
 			continue;
 		}
@@ -195,67 +220,80 @@ int SpawnSelector::Select(const Request& Wanted, const SpawnTuning& Rules, World
 		const double Bound = Point.Preference + Rules.RandomWeight * Noise - Rules.RecentWeight * std::min(1.0, Recent)
 			- Rules.CrowdWeight * std::min(1.0, double(State.Crowd) / Point.Capacity)
 			+ Rules.AheadWeight * AheadScore(Target, Point.Position)
-			+ Rules.DistanceWeight * (Straight <= Rules.IdealMax ? 1 : DistanceScore(Straight, Rules));
-		Heap.push_back({Bound, i});
+			+ Rules.DistanceWeight * BestDistanceScore(Shortest);
+		if (Path.Epoch != 0 && Path.Length < 0)
+		{
+			// There was no way a moment ago, so there is probably none now. Only the oldest such answer is checked again.
+			if (Doubtful.Index < 0 || Path.Epoch < Points[Doubtful.Index].Paths[Target.Slot].Epoch)
+			{
+				Doubtful = {Bound, Shortest, i};
+			}
+			continue;
+		}
+		Heap.push_back({Bound, Shortest, i});
 	}
-	const auto Worse = [](const Candidate& A, const Candidate& B)
-	{ return A.Bound != B.Bound ? A.Bound < B.Bound : A.Index > B.Index; };
-	std::make_heap(Heap.begin(), Heap.end(), Worse);
 
 	int Best = -1;
 	double BestScore = 0;
+	const auto Consider = [&](const Candidate& Next)
+	{
+		PointState& State = Points[Next.Index];
+		const SpawnPoint& Point = State.Point;
+		CachedPath& Path = State.Paths[Target.Slot];
+		if (Path.Epoch != Target.PathEpoch)
+		{
+			if (Searches <= 0)
+			{
+				return;
+			}
+			--Searches;
+			const double Length = Query.PathDistance(Point, Target.Id);
+			Path.Length = std::isfinite(Length) && Length >= 0 ? float(std::min(Length, 1e9)) : -1.f;
+			Path.Epoch = Target.PathEpoch;
+			Path.Travelled = Target.Travelled;
+		}
+		if (Path.Length < 0)
+		{
+			return;
+		}
+		const double Length = std::max(double(Path.Length), Distance(Target.Position, Point.Position));
+		if (Length < Rules.MinDistance || Length > MaxDistance)
+		{
+			return;
+		}
+		const double Score = Next.Bound - Rules.DistanceWeight * (BestDistanceScore(Next.Shortest) - DistanceScore(Length, Rules));
+		if (Best >= 0 && Score <= BestScore)
+		{
+			return;
+		}
+		for (const Viewer& Player : Wanted.Viewers)
+		{
+			if (Distance(Player.Eye, Point.Position) < VisibleFrom && InViewCone(Player, Point.Position, Rules) &&
+				Query.HasLineOfSight(Player.Id, Point.Position))
+			{
+				State.Past.SeenUntil = Wanted.Now + Rules.JustSeenSeconds;
+				return;
+			}
+		}
+		Best = Next.Index;
+		BestScore = Score;
+	};
+
+	const auto Worse = [](const Candidate& A, const Candidate& B)
+	{ return A.Bound != B.Bound ? A.Bound < B.Bound : A.Index > B.Index; };
+	std::make_heap(Heap.begin(), Heap.end(), Worse);
 	while (!Heap.empty() && (Best < 0 || Heap.front().Bound > BestScore))
 	{
 		const Candidate Next = Heap.front();
 		std::pop_heap(Heap.begin(), Heap.end(), Worse);
 		Heap.pop_back();
-		PointState& State = Points[Next.Index];
-		const SpawnPoint& Point = State.Point;
-
-		CachedPath& Path = State.Paths[Target.Slot];
-		if (Path.Epoch != Target.PathEpoch)
-		{
-			if (PathBudget <= 0)
-			{
-				continue;
-			}
-			--PathBudget;
-			const double Length = Query.PathDistance(Point, Target.Id);
-			Path.Length = std::isfinite(Length) && Length >= 0 ? float(std::min(Length, 1e9)) : -1.f;
-			Path.Epoch = Target.PathEpoch;
-		}
-		if (Path.Length < 0)
-		{
-			continue;
-		}
-		const double Straight = Distance(Target.Position, Point.Position);
-		const double Length = std::max(double(Path.Length), Straight);
-		if (Length < Rules.MinDistance || Length > MaxDistance)
-		{
-			continue;
-		}
-		const double Score = Next.Bound - Rules.DistanceWeight *
-			((Straight <= Rules.IdealMax ? 1 : DistanceScore(Straight, Rules)) - DistanceScore(Length, Rules));
-		if (Best >= 0 && Score <= BestScore)
-		{
-			continue;
-		}
-		bool bRejected = false;
-		for (const Viewer& Player : Wanted.Viewers)
-		{
-			const bool bFarEnough = bVisibleAllowed && Distance(Player.Eye, Point.Position) >= Rules.VisibleMinDistance;
-			if (!bFarEnough && InViewCone(Player, Point.Position, Rules) && Query.HasLineOfSight(Player.Id, Point.Position))
-			{
-				State.Past.SeenUntil = Wanted.Now + Rules.JustSeenSeconds;
-				bRejected = true;
-				break;
-			}
-		}
-		if (!bRejected)
-		{
-			Best = Next.Index;
-			BestScore = Score;
-		}
+		Consider(Next);
+	}
+	bool& bDoubt = bStrict ? bDoubtNear : bDoubtFar;
+	if (Doubtful.Index >= 0 && bDoubt)
+	{
+		bDoubt = false;
+		Consider(Doubtful);
 	}
 	return Best;
 }
@@ -272,7 +310,7 @@ void SpawnSelector::Delay(PointId Id, double Until)
 {
 	if (const int Index = Find(Id); Index >= 0)
 	{
-		Points[Index].Past.ReadyAt = std::max(Points[Index].Past.ReadyAt, Until);
+		Points[Index].Past.FailedUntil = std::max(Points[Index].Past.FailedUntil, Until);
 	}
 }
 

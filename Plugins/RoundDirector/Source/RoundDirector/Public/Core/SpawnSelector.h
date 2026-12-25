@@ -35,7 +35,9 @@ enum class SpawnTier : std::uint8_t
 	/** Up to three times as far, sooner after its last use, or more crowded than it should be. */
 	Relaxed,
 	/** In view of a player, at least VisibleMinDistance away. */
-	Visible
+	Visible,
+	/** In view of a player and nearer than that. */
+	Exposed
 };
 
 /** Questions only the game world can answer. They are expensive, so they are asked as rarely as possible. */
@@ -64,6 +66,8 @@ struct Viewer
 	/** Unit length, or zero when unknown, which counts as looking everywhere. */
 	Vec3 Forward;
 	Vec3 Velocity;
+	/** Distance covered since some moment. A path can only have become shorter by this much since it was asked for. */
+	double Travelled = 0;
 };
 
 bool InViewCone(const Viewer& Player, const Vec3& Position, const SpawnTuning& Rules);
@@ -84,9 +88,18 @@ public:
 	bool IsZoneOpen(ZoneId Zone) const;
 	void SetClosedZones(std::vector<ZoneId> Zones);
 
-	/** Call once before the selections of one tick. */
-	void BeginTick(std::span<const Vec3> Enemies, const SpawnTuning& Rules);
-	int QueriesLeft() const { return PathBudget; }
+	/** Call before the selections of one tick. */
+	void CountCrowds(std::span<const Vec3> Enemies, const SpawnTuning& Rules);
+	/** How many paths the next selections may ask for. */
+	void SetSearches(int Count)
+	{
+		Searches = Count;
+		bDoubtNear = bDoubtFar = true;
+	}
+	int SearchesLeft() const { return Searches; }
+	/** Drops what is known about paths: to the player in one slot, or to everybody when a door moves. */
+	void ForgetPaths(int Slot);
+	void ForgetPaths();
 
 	struct Request
 	{
@@ -101,7 +114,7 @@ public:
 	/** The best point's index, or -1. Asks the world only about points that could still win. */
 	int Select(const Request& Wanted, const SpawnTuning& Rules, WorldQuery& Query);
 	void MarkUsed(int Index, double Now, double ReuseSeconds);
-	/** Keeps a point out of use for a while, after a spawn there failed. */
+	/** Keeps a point out of use for a while, whatever the tier, after a spawn there failed. */
 	void Delay(PointId Id, double Until);
 
 	/** What a point remembers between ticks. */
@@ -111,6 +124,7 @@ public:
 		double ReadyAt = -1e9;
 		double LastUsed = -1e9;
 		double SeenUntil = -1e9;
+		double FailedUntil = -1e9;
 	};
 	std::vector<Memory> SaveMemory() const;
 	void LoadMemory(std::span<const Memory> Saved);
@@ -120,8 +134,11 @@ public:
 private:
 	struct CachedPath
 	{
+		/** 0 when nothing is known. */
 		std::uint32_t Epoch = 0;
+		/** Negative when there was no path. */
 		float Length = 0;
+		double Travelled = 0;
 	};
 	struct PointState
 	{
@@ -134,6 +151,8 @@ private:
 	struct Candidate
 	{
 		double Bound;
+		/** The path is at least this long. */
+		double Shortest;
 		int Index;
 	};
 
@@ -141,7 +160,10 @@ private:
 	std::vector<PointState> Points;
 	std::vector<ZoneId> ClosedZones;
 	std::vector<Candidate> Heap;
-	int PathBudget = 0;
+	int Searches = 0;
+	/** Whether a point that had no path may still be asked about again, within MaxDistance and beyond it. */
+	bool bDoubtNear = false;
+	bool bDoubtFar = false;
 
 	int Find(PointId Id) const;
 	void RefreshZones();

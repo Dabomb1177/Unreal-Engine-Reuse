@@ -35,6 +35,9 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Round Director")
 	bool IsPointEnabled() const { return bPointEnabled; }
 
+	/** The same for the same point in every session, so that saves can refer to it. */
+	uint64 GetPointId() const { return PointId; }
+
 	/** Tells the director that the component moved or its settings changed. */
 	UFUNCTION(BlueprintCallable, Category = "Round Director")
 	void RefreshPoint();
@@ -46,6 +49,8 @@ protected:
 private:
 	UPROPERTY(EditAnywhere, Category = "Round Director")
 	bool bPointEnabled = true;
+
+	uint64 PointId = 0;
 };
 
 /** The same as an actor, to drag into a level. */

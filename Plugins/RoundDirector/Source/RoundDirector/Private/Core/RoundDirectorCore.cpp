@@ -17,6 +17,7 @@ constexpr double ProgressSeconds = 10;
 constexpr double ProgressDistance = 200;
 constexpr std::size_t RememberedPlayers = 64;
 constexpr double GoldenFraction = 0.6180339887498949;
+constexpr double FarAway = 1e12;
 
 double Fraction01(double Value)
 {
@@ -98,7 +99,9 @@ void Director::ResetMatch()
 	Round = LastSpecialRound = 0;
 	Special = NextSpecial = -1;
 	Share = 0;
-	BudgetPoints = 0;
+	RoundShare = 1;
+	BudgetPoints = LetGo = 0;
+	bRepeat = false;
 	SpeedSpread = 0;
 
 	ScheduleRandom = RandomStream(MatchSeed, 0);
@@ -125,6 +128,7 @@ void Director::ResetMatch()
 		Player Fresh;
 		Fresh.Id = P.Id;
 		Fresh.Condition = P.Condition;
+		Fresh.bExpected = P.bExpected;
 		Fresh.Slot = P.Slot;
 		Fresh.bHasView = P.bHasView;
 		Fresh.View = P.View;
@@ -156,6 +160,7 @@ bool Director::SkipToRound(int Wanted)
 		return false;
 	}
 	ClearRound();
+	bRepeat = false;
 	Round = std::clamp(Wanted, 1, MaxRound) - 1;
 	BeginBreak(RoundPhase::Intermission, 0);
 	return true;
@@ -212,6 +217,7 @@ bool Director::SetPlayer(PlayerId Id, PlayerCondition Condition)
 		{
 			return false;
 		}
+		Selector.ForgetPaths(Slot); // They led to whoever had the slot before.
 	}
 	if (!Found)
 	{
@@ -252,6 +258,7 @@ bool Director::SetPlayer(PlayerId Id, PlayerCondition Condition)
 	{
 		Found->LeftAt = Now;
 	}
+	Found->bExpected = Condition != PlayerCondition::Fighting && (Found->bExpected || !IsPresent(Before));
 	Found->Condition = Condition;
 
 	const int OldParticipants = Participants;
@@ -271,6 +278,7 @@ bool Director::SetPlayerView(PlayerId Id, const PlayerView& View)
 	{
 		return false;
 	}
+	P->Travelled += P->bHasView ? Distance(P->View.Position, View.Position) : 0;
 	P->View = View;
 	const Vec3 F = View.Forward;
 	const double Length = std::sqrt(F.X * F.X + F.Y * F.Y + F.Z * F.Z);
@@ -334,10 +342,7 @@ Director::PlayerReport Director::GetPlayer(PlayerId Id) const
 void Director::SetZoneOpen(ZoneId Zone, bool bOpen)
 {
 	Selector.SetZoneOpen(Zone, bOpen);
-	for (Player& P : Players)
-	{
-		P.PathEpoch = 0; // A door changes paths, not only zones.
-	}
+	Selector.ForgetPaths(); // A door changes paths, not only zones.
 }
 
 // ---------------------------------------------------------------- rounds
@@ -383,7 +388,8 @@ void Director::BeginBreak(RoundPhase NewPhase, double Seconds)
 	TimeLeft = Seconds;
 	NobodySeconds = 0;
 	Special = -1;
-	NextSpecial = ChooseSpecial(Round + 1);
+	// A round that is played again is an ordinary one, so a boss that fits nowhere cannot hold up the match.
+	NextSpecial = bRepeat ? -1 : ChooseSpecial(Round + 1);
 }
 
 int Director::ChooseSpecial(int ForRound)
@@ -411,16 +417,40 @@ int Director::ChooseSpecial(int ForRound)
 
 void Director::StartRound()
 {
-	++Round;
+	std::vector<bool> Blocked;
+	for (const KindState& Kind : Kinds)
+	{
+		Blocked.push_back(bRepeat && Kind.bBlocked);
+	}
+	// Only what was let go comes again, and with no new drops, or half a round could be farmed for ever.
+	RoundShare = bRepeat ? RoundShare * std::min(1.0, double(LetGo) / std::max(1, Ledger.Total)) : 1;
+	if (!bRepeat)
+	{
+		++Round;
+		DropsThisRound = 0;
+		std::fill(DropKindCounts.begin(), DropKindCounts.end(), 0);
+	}
+	bRepeat = false;
 	Special = NextSpecial;
 	NextSpecial = -1;
 	Phase = RoundPhase::Active;
 	TimeLeft = NobodySeconds = StarvedSeconds = 0;
+	LetGo = 0;
 	ClearRound();
-	Share = 1;
+	// What could not spawn the last time is left out from the start, as long as anything else is left.
+	for (int i = 0; i < int(Kinds.size()); ++i)
+	{
+		Kinds[i].bBlocked = Blocked[i];
+	}
+	if (!AnyPurchase())
+	{
+		for (KindState& Kind : Kinds)
+		{
+			Kind.bBlocked = false;
+		}
+	}
+	Share = RoundShare;
 	SpeedSpread = SpawnRandom.Unit();
-	DropsThisRound = 0;
-	std::fill(DropKindCounts.begin(), DropKindCounts.end(), 0);
 	for (Player& P : Players)
 	{
 		P.Charge = SpawnRandom.Unit();
@@ -470,6 +500,18 @@ double Director::PurchaseWeight(int Index, int Affordable) const
 		return !bListed ? 0 : Kind.Weight > 0 ? Kind.Weight : 1;
 	}
 	return Kind.UnlockRound <= Round ? Kind.Weight : 0;
+}
+
+bool Director::AnyPurchase() const
+{
+	for (int i = 0; i < int(Kinds.size()); ++i)
+	{
+		if (PurchaseWeight(i, std::numeric_limits<int>::max()) > 0)
+		{
+			return true;
+		}
+	}
+	return false;
 }
 
 void Director::Buy(int Index, bool bReserved)
@@ -547,9 +589,16 @@ void Director::FitToPlayers()
 	}
 }
 
+void Director::CountLetGo(int Count, int Bosses)
+{
+	const bool bBossRound = Special >= 0 && Rules.Specials[Special].BossArchetype >= 0;
+	LetGo = int(std::min<std::int64_t>(LetGo + Count + (bBossRound ? std::int64_t(Bosses) * Ledger.Total : 0), 1000000000));
+}
+
 void Director::WriteOff(int Index)
 {
 	KindState& Kind = Kinds[Index];
+	CountLetGo(Kind.Owed, Kind.Reserved);
 	Share -= double(Kind.Owed - Kind.Reserved) * Rules.Archetypes[Index].Cost / std::max(1, BudgetPoints);
 	Ledger.Owed -= Kind.Owed;
 	Ledger.Refunded += Kind.Owed;
@@ -580,6 +629,17 @@ void Director::Tick(double DeltaSeconds, WorldQuery& Query)
 			}
 		}
 		return;
+	}
+	if (Fighting == 0)
+	{
+		// With nobody to chase, enemies are neither stuck nor lost. Their clocks stand still.
+		for (Enemy& Foe : Enemies)
+		{
+			Foe.AnchorAt += Dt;
+			Foe.ActiveAt += Dt;
+			Foe.EngagedAt += Dt;
+			Foe.WindowAt += Dt;
+		}
 	}
 	if (Participants == 0)
 	{
@@ -617,9 +677,12 @@ void Director::Tick(double DeltaSeconds, WorldQuery& Query)
 	CheckStarved(Dt);
 	if (Ledger.Remaining() == 0)
 	{
+		// Standing where no enemy can come must not win rounds, whatever let the enemies go.
+		bRepeat = Rules.Watch.FreeShare < 1 && LetGo > std::max(1.0, Rules.Watch.FreeShare * Ledger.Total);
 		Event& Ended = Push(EventType::RoundEnded);
 		Ended.Index = Special;
-		if (Rules.Flow.FinalRound > 0 && Round >= Rules.Flow.FinalRound)
+		Ended.bWon = !bRepeat;
+		if (!bRepeat && Rules.Flow.FinalRound > 0 && Round >= Rules.Flow.FinalRound)
 		{
 			EndMatch(MatchEnd::Completed);
 		}
@@ -630,7 +693,10 @@ void Director::Tick(double DeltaSeconds, WorldQuery& Query)
 		return;
 	}
 	NobodySeconds = Fighting > 0 ? 0 : NobodySeconds + Dt;
-	if (Fighting == 0 && NobodySeconds >= Rules.Flow.GameOverDelay)
+	const bool bExpected = std::any_of(Players.begin(), Players.end(),
+		[](const Player& P) { return P.bExpected && TakesPart(P.Condition); });
+	const double Patience = bExpected ? std::max(Rules.Flow.GameOverDelay, Rules.Flow.NobodyReadySeconds) : Rules.Flow.GameOverDelay;
+	if (Fighting == 0 && NobodySeconds >= Patience)
 	{
 		EndMatch(MatchEnd::Defeated);
 	}
@@ -709,8 +775,14 @@ void Director::RejectSpawn(int Index)
 	if (Player* Target = FindPlayer(Foe.Target))
 	{
 		Target->RetryAt = Now + RetrySeconds;
+		Target->Charge += 1;
+		--Target->Spawned;
 	}
-	if (++Kind.Failures >= Rules.Watch.SpawnFailuresBeforeSkip)
+	// With another enemy in the way there is nothing wrong with this one.
+	const bool bCrowded = std::any_of(Enemies.begin(), Enemies.end(),
+		[&Foe](const Enemy& Other) { return !Other.bPending && Distance(Other.Position, Foe.Position) <= TouchDistance; });
+	Kind.Failures += !bCrowded;
+	if (Kind.Failures >= Rules.Watch.SpawnFailuresBeforeSkip)
 	{
 		Kind.bBlocked = true;
 		WriteOff(Foe.Archetype);
@@ -729,6 +801,7 @@ void Director::Requeue(int Index, bool bEmit)
 	++Ledger.Recycled;
 	if (Kind.bBlocked || Ledger.Recycled > 10 + Rules.Watch.ReplacementsPerEnemy * Ledger.Total)
 	{
+		CountLetGo(1, Foe.bReserved);
 		++Ledger.Refunded;
 	}
 	else
@@ -843,7 +916,7 @@ void Director::WatchEnemies(WorldQuery& Query)
 			P.EpochAt = Now;
 			P.EpochPosition = P.View.Position;
 		}
-		Viewers.push_back({P.Id, P.Slot, P.PathEpoch, P.View.Position, P.View.Eye, P.View.Forward, P.View.Velocity});
+		Viewers.push_back({P.Id, P.Slot, P.PathEpoch, P.View.Position, P.View.Eye, P.View.Forward, P.View.Velocity, P.Travelled});
 	}
 
 	for (int i = 0; i < int(Enemies.size());)
@@ -878,15 +951,15 @@ void Director::WatchEnemies(WorldQuery& Query)
 				TargetGap = D;
 			}
 		}
-		if (Closest && !Foe.bPending)
+		if (Fighting > 0 && !Foe.bPending)
 		{
 			// An enemy counts against whoever it is really chasing, so a kiter carries the whole horde.
-			if (!Target || Gap < 0.7 * TargetGap)
+			if (Closest && (!Target || Gap < 0.7 * TargetGap))
 			{
 				Target = Closest;
 				Foe.Target = Closest->Id;
 			}
-			if (IsHopeless(Foe, Gap, Query))
+			if (IsHopeless(Foe, Closest ? Gap : FarAway, Query))
 			{
 				Requeue(i, true);
 				continue;
@@ -904,18 +977,20 @@ bool Director::IsHopeless(Enemy& Foe, double Gap, WorldQuery& Query) const
 {
 	const WatchTuning& Watch = Rules.Watch;
 	const double Still = Rules.Archetypes[Foe.Archetype].bStandsStill ? 0 : Now - std::max(Foe.AnchorAt, Foe.ActiveAt);
-	if (Gap <= Watch.ContactRadius && Still < Watch.StuckSeconds)
-	{
-		Foe.EngagedAt = Now;
-	}
 	if (Now - Foe.WindowAt >= ProgressSeconds)
 	{
-		if (Foe.WindowDistance - Gap >= ProgressDistance)
+		// Close is not enough. One that fell through the floor follows the players from below for ever.
+		Foe.bCutOff = Now - Foe.ActiveAt >= Watch.UnengagedSeconds && !HasWayToAnyoneNear(Foe, Query);
+		if (Foe.WindowDistance - Gap >= ProgressDistance && !Foe.bCutOff)
 		{
 			Foe.EngagedAt = Now;
 		}
 		Foe.WindowAt = Now;
 		Foe.WindowDistance = Gap;
+	}
+	if (Gap <= Watch.ContactRadius && Still < Watch.StuckSeconds && !Foe.bCutOff)
+	{
+		Foe.EngagedAt = Now;
 	}
 	const double Alone = Now - Foe.EngagedAt;
 	if ((Still < Watch.StuckSeconds && Alone < Watch.UnengagedSeconds) || Now < Foe.CheckAt)
@@ -929,6 +1004,27 @@ bool Director::IsHopeless(Enemy& Foe, double Gap, WorldQuery& Query) const
 	Foe.CheckAt = Now + 1;
 	return Gap > TouchDistance && std::none_of(Viewers.begin(), Viewers.end(), [&](const Viewer& P)
 		{ return InViewCone(P, Foe.Position, Rules.Spawning) && Query.HasLineOfSight(P.Id, Foe.Position); });
+}
+
+/** True as well when nobody is near, since that is judged by the distance alone. */
+bool Director::HasWayToAnyoneNear(const Enemy& Foe, WorldQuery& Query) const
+{
+	SpawnPoint From;
+	From.Position = Foe.Position;
+	bool bAnyone = false;
+	for (const Player& P : Players)
+	{
+		if (P.Condition == PlayerCondition::Fighting && P.bHasView &&
+			Distance(P.View.Position, Foe.Position) <= Rules.Watch.ContactRadius)
+		{
+			bAnyone = true;
+			if (Query.PathDistance(From, P.Id) >= 0)
+			{
+				return true;
+			}
+		}
+	}
+	return !bAnyone;
 }
 
 // ---------------------------------------------------------------- spawning
@@ -947,6 +1043,8 @@ void Director::SpawnDue(double Dt, WorldQuery& Query)
 		{
 			continue;
 		}
+		// Each has their own, or one whom nothing can reach would use up everybody's.
+		P.Searches = std::max(1, Rules.Spawning.PathQueriesPerTick / Fighting);
 		const double Gain = Dt * SpawnRate(P.Pace, Rules.Pacing) / Interval;
 		P.Charge = std::min(P.Charge + Gain, 1 + Gain);
 		if (!P.bHasView && P.BlockedSince < 0)
@@ -980,13 +1078,16 @@ void Director::SpawnDue(double Dt, WorldQuery& Query)
 			{
 				EnemyPositions.push_back(Foe.Position);
 			}
-			Selector.BeginTick(EnemyPositions, Rules.Spawning);
+			Selector.CountCrowds(EnemyPositions, Rules.Spawning);
 			bReady = true;
 		}
 		const int ViewerIndex = int(std::find_if(Viewers.begin(), Viewers.end(),
 			[&](const auto& V) { return V.Id == Next->Id; }) - Viewers.begin());
 		bool bNothingReady = false;
-		if (SpawnFor(*Next, ViewerIndex, Query, bNothingReady))
+		Selector.SetSearches(Next->Searches);
+		const bool bSpawned = SpawnFor(*Next, ViewerIndex, Query, bNothingReady);
+		Next->Searches = Selector.SearchesLeft();
+		if (bSpawned)
 		{
 			++Spawned;
 			continue;
@@ -1001,7 +1102,7 @@ void Director::SpawnDue(double Dt, WorldQuery& Query)
 			Next->BlockedSince = Now;
 		}
 		// Out of path queries is no answer yet: go on next tick, with what was learned.
-		Next->RetryAt = Now + (Selector.QueriesLeft() > 0 ? RetrySeconds : 1e-6);
+		Next->RetryAt = Now + (Next->Searches > 0 ? RetrySeconds : 1e-6);
 	}
 }
 
@@ -1037,8 +1138,9 @@ bool Director::SpawnFor(Player& Target, int ViewerIndex, WorldQuery& Query, bool
 	Wanted.Target = ViewerIndex;
 	Wanted.Now = Now;
 	Wanted.Noise = SpawnRandom.Next();
-	const bool bDesperate = Target.BlockedSince >= 0 && Now - Target.BlockedSince >= Rules.Spawning.VisibleAfterSeconds;
-	const SpawnTier Last = bDesperate ? SpawnTier::Visible : SpawnTier::Relaxed;
+	const double Blocked = Target.BlockedSince >= 0 ? Now - Target.BlockedSince : -1;
+	const SpawnTier Last = Blocked < Rules.Spawning.VisibleAfterSeconds ? SpawnTier::Relaxed
+		: Blocked < 2 * Rules.Spawning.VisibleAfterSeconds ? SpawnTier::Visible : SpawnTier::Exposed;
 	for (int Tier = 0; Tier <= int(Last); ++Tier)
 	{
 		Wanted.Tier = SpawnTier(Tier);

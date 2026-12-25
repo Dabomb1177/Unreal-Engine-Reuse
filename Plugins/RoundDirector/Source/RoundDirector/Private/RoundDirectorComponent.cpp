@@ -9,6 +9,7 @@
 #include "GameFramework/DamageType.h"
 #include "GameFramework/GameStateBase.h"
 #include "GameFramework/Pawn.h"
+#include "GameFramework/PlayerController.h"
 #include "GameFramework/PlayerState.h"
 #include "HAL/IConsoleManager.h"
 #include "NavigationData.h"
@@ -17,6 +18,8 @@
 #include "RoundDirectorIds.h"
 #include "RoundDirectorSubsystem.h"
 #include "RoundSpawnPoint.h"
+
+#include <algorithm>
 
 namespace RoundCore = reuse::rounddirector;
 
@@ -47,7 +50,7 @@ bool FRoundDirectorInfo::operator==(const FRoundDirectorInfo& Other) const
 {
 	return Phase == Other.Phase && Result == Other.Result && Round == Other.Round && Special == Other.Special &&
 		NextSpecial == Other.NextSpecial && EnemiesRemaining == Other.EnemiesRemaining &&
-		EnemiesKilled == Other.EnemiesKilled && CountdownEndsAt == Other.CountdownEndsAt;
+		EnemiesKilled == Other.EnemiesKilled && bPlayAgain == Other.bPlayAgain && CountdownEndsAt == Other.CountdownEndsAt;
 }
 
 // ---------------------------------------------------------------- what the core asks the world
@@ -345,7 +348,14 @@ void URoundDirectorComponent::TickComponent(float DeltaTime, ELevelTick TickType
 		return;
 	}
 	SyncPlayers();
-	if (bWaitingToStart && Director.GetParticipants() > 0)
+	// On a server that stays up, the next players to arrive begin a new match.
+	if (Director.GetPhase() == RoundCore::RoundPhase::GameOver &&
+		(Players.IsEmpty() || Director.GetMatchEnd() == RoundCore::MatchEnd::Abandoned))
+	{
+		bWaitingToStart = bStartAutomatically;
+	}
+	// Not for players who are still choosing or loading: with nobody standing the match would soon be lost.
+	if (bWaitingToStart && Director.GetFighting() > 0)
 	{
 		StartMatch();
 	}
@@ -410,7 +420,7 @@ void URoundDirectorComponent::SyncPlayers()
 	for (const FTrackedEnemy& Enemy : Enemies)
 	{
 		const APawn* Pawn = Cast<APawn>(Enemy.Actor.ResolveObjectPtr());
-		if (Pawn && Pawn->GetPlayerState())
+		if (Pawn && Pawn->GetPlayerState() && !Cast<APlayerController>(Pawn->GetController()))
 		{
 			EnemyStates.AddUnique(Pawn->GetPlayerState());
 		}
@@ -449,12 +459,13 @@ void URoundDirectorComponent::SyncPlayers()
 			Player = &Players[Players.Add(Added)];
 		}
 		APawn* Pawn = State->GetPawn();
-		if (!IsValid(Pawn))
+		if (!IsValid(Pawn) || FindEnemy(Pawn) != INDEX_NONE)
 		{
-			Pawn = nullptr;
+			Pawn = nullptr; // Somebody who plays as an enemy does not fight for the players.
 		}
 		if (Pawn != Player->Pawn.Get())
 		{
+			Player->NavLocation = Pawn ? Pawn->GetActorLocation() : Player->NavLocation;
 			BindPawn(*Player, Pawn);
 		}
 
@@ -465,7 +476,9 @@ void URoundDirectorComponent::SyncPlayers()
 			Condition = State->IsSpectator() ? RoundCore::PlayerCondition::Spectating
 				: Pawn ? RoundCore::PlayerCondition::Fighting : RoundCore::PlayerCondition::Dead;
 			break;
-		case ERoundDirectorPlayerCondition::Fighting: Condition = RoundCore::PlayerCondition::Fighting; break;
+		case ERoundDirectorPlayerCondition::Fighting:
+			Condition = Pawn ? RoundCore::PlayerCondition::Fighting : RoundCore::PlayerCondition::Dead;
+			break;
 		case ERoundDirectorPlayerCondition::Down: Condition = RoundCore::PlayerCondition::Down; break;
 		case ERoundDirectorPlayerCondition::Dead: Condition = RoundCore::PlayerCondition::Dead; break;
 		case ERoundDirectorPlayerCondition::Spectating: Condition = RoundCore::PlayerCondition::Spectating; break;
@@ -529,7 +542,9 @@ void URoundDirectorComponent::HandlePlayerDamage(AActor* Damaged, float Damage, 
 	AController* InstigatedBy, AActor* Causer)
 {
 	const FTrackedPlayer* Player = Players.FindByPredicate([Damaged](const FTrackedPlayer& P) { return P.Pawn.Get() == Damaged; });
-	if (Player && PlayerMaxHealth > 0.f)
+	const FTrackedPlayer* Attacker = InstigatedBy ? FindPlayer(InstigatedBy->PlayerState) : nullptr;
+	const bool bByPlayer = Attacker && Attacker->Pawn.IsValid(); // Hurting oneself or a friend must not buy a breather.
+	if (Player && PlayerMaxHealth > 0.f && !bByPlayer)
 	{
 		Director.ReportDamage(Player->Id, Damage / PlayerMaxHealth);
 	}
@@ -552,7 +567,7 @@ void URoundDirectorComponent::SyncSpawnPoints()
 		return;
 	}
 	PointRevision = Registry->GetRevision();
-	TArray<uint64> Current;
+	std::vector<RoundCore::SpawnPoint> Found;
 	for (const TWeakObjectPtr<URoundSpawnPointComponent>& Weak : Registry->GetPoints())
 	{
 		const URoundSpawnPointComponent* Component = Weak.Get();
@@ -561,7 +576,7 @@ void URoundDirectorComponent::SyncSpawnPoints()
 			continue;
 		}
 		RoundCore::SpawnPoint Point;
-		Point.Id = RoundDirectorIds::FromText(UWorld::RemovePIEPrefix(Component->GetPathName()));
+		Point.Id = Component->GetPointId();
 		Point.Position = ToCore(Component->GetComponentLocation());
 		Point.Zone = URoundDirectorTuning::ZoneToId(Component->Zone);
 		Point.Preference = Component->Preference;
@@ -578,6 +593,13 @@ void URoundDirectorComponent::SyncSpawnPoints()
 				Point.Archetypes |= Index >= 0 && Index < RoundCore::MaxArchetypes ? uint64(1) << Index : 0;
 			}
 		}
+		Found.push_back(Point);
+	}
+	// In order, so that each goes to the end instead of moving thousands of others.
+	std::sort(Found.begin(), Found.end(), [](const RoundCore::SpawnPoint& A, const RoundCore::SpawnPoint& B) { return A.Id < B.Id; });
+	TSet<uint64> Current;
+	for (const RoundCore::SpawnPoint& Point : Found)
+	{
 		if (Director.Points().Add(Point))
 		{
 			Current.Add(Point.Id);
@@ -794,16 +816,16 @@ void URoundDirectorComponent::HandleEvents()
 			}
 			else
 			{
-				UE_LOG(LogRoundDirector, Warning, TEXT("Round %d: no usable spawn point, so its last enemies were written off.\n%s"),
+				UE_LOG(LogRoundDirector, Warning, TEXT("Round %d: no usable spawn point, so its last enemies were let go.\n%s"),
 					Next.Round, *GetReport());
 			}
 			break;
-		case RoundCore::EventType::GameOver:
-			// On a server that stays up, the next players to arrive begin a new match.
-			bWaitingToStart = bStartAutomatically && Director.GetMatchEnd() == RoundCore::MatchEnd::Abandoned;
+		case RoundCore::EventType::RoundEnded:
+			UE_CLOG(!Next.bWon, LogRoundDirector, Warning,
+				TEXT("Round %d does not count and is played again: too many of its enemies had no way to the players or could not spawn"), Next.Round);
 			break;
 		case RoundCore::EventType::RoundStarted:
-		case RoundCore::EventType::RoundEnded:
+		case RoundCore::EventType::GameOver:
 			break; // OnRep_Info tells everyone, on the server too.
 		}
 	}
@@ -823,7 +845,7 @@ void URoundDirectorComponent::HandleSpawn(const RoundCore::Event& Order)
 	Spawn.Round = Order.Round;
 	Spawn.Special = SpecialName(Order.Index);
 	Spawn.Target = Target ? Target->State.Get() : nullptr;
-	Spawn.bInView = Order.Tier == RoundCore::SpawnTier::Visible;
+	Spawn.bInView = Order.Tier >= RoundCore::SpawnTier::Visible;
 
 	AActor* Enemy = SpawnEnemy(Spawn);
 	if (!IsValid(Enemy))
@@ -841,6 +863,10 @@ void URoundDirectorComponent::HandleSpawn(const RoundCore::Event& Order)
 	if (const ACharacter* Character = Cast<ACharacter>(Enemy); Character && Character->GetCharacterMovement())
 	{
 		Character->GetCharacterMovement()->MaxWalkSpeed = Spawn.Speed;
+	}
+	if (const int32 Old = FindEnemy(Enemy); Old != INDEX_NONE)
+	{
+		Director.EnemyLost(Untrack(Old).Id); // A pool handed out an enemy whose death nobody reported.
 	}
 	FTrackedEnemy Tracked;
 	Tracked.Id = Order.Enemy;
@@ -888,6 +914,7 @@ void URoundDirectorComponent::PublishInfo()
 	New.NextSpecial = SpecialName(Director.GetNextSpecial());
 	New.EnemiesRemaining = Director.GetLedger().Remaining();
 	New.EnemiesKilled = Director.GetLedger().Killed;
+	New.bPlayAgain = Director.WillRepeat();
 	if (Director.GetTimeLeft() > 0.)
 	{
 		// Small differences are rounding. Keeping the old value saves an update every tick.
@@ -911,8 +938,8 @@ void URoundDirectorComponent::OnRep_Info(const FRoundDirectorInfo& Before)
 	const bool bIsActive = Now.Phase == ERoundDirectorPhase::Active;
 	const bool bOtherRound = Now.Round != Before.Round;
 	OnInfoChanged.Broadcast(Now);
-	if (bWasActive && (Now.Phase == ERoundDirectorPhase::Intermission || Now.Result == ERoundDirectorResult::Completed ||
-		(bIsActive && bOtherRound)))
+	if (bWasActive && ((Now.Phase == ERoundDirectorPhase::Intermission && !Now.bPlayAgain) ||
+		Now.Result == ERoundDirectorResult::Completed || (bIsActive && bOtherRound)))
 	{
 		OnRoundEnded.Broadcast(Before.Round, Before.Special);
 	}

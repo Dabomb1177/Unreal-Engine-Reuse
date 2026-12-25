@@ -89,6 +89,11 @@ struct ROUNDDIRECTOR_API FRoundDirectorInfo
 	UPROPERTY(BlueprintReadOnly, Category = "Round Director")
 	int32 EnemiesKilled = 0;
 
+	/** During an intermission: the last round did not count, because too many of its enemies had no way to the players
+	 * or could not spawn. The same round number comes again, with those that were let go. */
+	UPROPERTY(BlueprintReadOnly, Category = "Round Director")
+	bool bPlayAgain = false;
+
 	/** Server world time at which the warmup, intermission or automatic restart is over. 0 when nothing counts down. */
 	UPROPERTY(BlueprintReadOnly, Category = "Round Director")
 	float CountdownEndsAt = 0.f;
@@ -182,7 +187,8 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Round Director")
 	bool bUseNavMeshWithoutSpawnPoints = true;
 
-	/** Damage the engine reports to player pawns is divided by this for pacing. 0 leaves it to ReportPlayerDamage. */
+	/** Damage the engine reports to player pawns is divided by this for pacing, unless a player caused it. 0 leaves
+	 * it to ReportPlayerDamage. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Round Director", meta = (ClampMin = "0"))
 	float PlayerMaxHealth = 100.f;
 
@@ -203,7 +209,8 @@ public:
 	UPROPERTY(BlueprintAssignable, Category = "Round Director")
 	FRoundDirectorRoundSignature OnRoundStarted;
 
-	/** The round was survived, or skipped. Respawn dead players here, on the server. */
+	/** The round was survived, or skipped. Respawn dead players here, on the server. Not called for a round that is
+	 * played again. */
 	UPROPERTY(BlueprintAssignable, Category = "Round Director")
 	FRoundDirectorRoundSignature OnRoundEnded;
 
@@ -239,7 +246,7 @@ public:
 	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category = "Round Director")
 	bool SetZoneOpen(FName Zone, bool bOpen);
 
-	/** Needed for Down. A player with a new pawn is Automatic again. */
+	/** Needed for Down. A player with a new pawn is Automatic again. Without a pawn, Fighting means Dead. */
 	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category = "Round Director")
 	bool SetPlayerCondition(APlayerState* Player, ERoundDirectorPlayerCondition Condition);
 
@@ -336,9 +343,9 @@ private:
 
 	TArray<FTrackedPlayer> Players;
 	TArray<FTrackedEnemy> Enemies;
-	/** Player states of enemies whose controllers have one. They are not players. */
+	/** Player states of enemies whose AI controllers have one. They are not players. */
 	TArray<TWeakObjectPtr<APlayerState>> EnemyStates;
-	TArray<uint64> LevelPoints;
+	TSet<uint64> LevelPoints;
 	TArray<uint64> NavMeshPoints;
 	uint32 PointRevision = 0;
 	uint64 NextNavMeshPoint = 1;

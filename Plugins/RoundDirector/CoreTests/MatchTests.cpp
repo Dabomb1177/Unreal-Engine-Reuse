@@ -46,14 +46,6 @@ Tuning RichTuning()
 	T.Flow.IntermissionSeconds = 3;
 	return T;
 }
-
-void ExpectSound(const MatchSim& Sim)
-{
-	EXPECT_EQ(Sim.BadSpawns, 0);
-	EXPECT_EQ(Sim.OverLimit, 0);
-	EXPECT_EQ(Sim.Inconsistent, 0);
-	EXPECT_EQ(Sim.Mismatched, 0);
-}
 }
 
 namespace
@@ -88,7 +80,7 @@ MatchSim BusyMatch(std::uint64_t Seed)
 TEST(ThousandsOfMatchesStaySound)
 {
 	const int Matches = 2400 / Scale;
-	int Rounds = 0, Over = 0, Spawns = 0, Tiers[3] = {};
+	int Rounds = 0, Over = 0, Spawns = 0, Tiers[4] = {};
 	double Longest = 0;
 	std::set<int> ChurnPhases;
 	for (int Match = 0; Match < Matches && coretest::Failures() < 5; ++Match)
@@ -126,11 +118,11 @@ TEST(ThousandsOfMatchesStaySound)
 		Over += Sim.GamesOver;
 		Spawns += Sim.Spawns;
 		Longest = std::max(Longest, Sim.LongestRound);
-		for (int i = 0; i < 3; ++i) Tiers[i] += Sim.Tiers[i];
+		for (int i = 0; i < 4; ++i) Tiers[i] += Sim.Tiers[i];
 		ChurnPhases.insert(Sim.ChurnPhases.begin(), Sim.ChurnPhases.end());
 	}
 	std::printf("%d matches: %d rounds finished, %d defeats, %d spawns (normal %d, relaxed %d, visible %d), longest round %.0f s\n",
-		Matches, Rounds, Over, Spawns, Tiers[0], Tiers[1], Tiers[2], Longest);
+		Matches, Rounds, Over, Spawns, Tiers[0], Tiers[1], Tiers[2] + Tiers[3], Longest);
 	EXPECT(Rounds > Matches * 2);
 	EXPECT(Over > 0);
 	for (const RoundPhase Phase : {RoundPhase::Warmup, RoundPhase::Active, RoundPhase::Intermission, RoundPhase::GameOver})
@@ -180,6 +172,7 @@ TEST(NoSpawnPointsStillEndsRounds)
 	EXPECT_EQ(Sim.RoundsEnded, 2);
 	EXPECT_EQ(Sim.Starved, 2);
 	EXPECT_EQ(Sim.Spawns, 0);
+	EXPECT_EQ(Sim.D.GetRound(), 1); // They end, but do not count.
 }
 
 TEST(RoundTwoHundredIsReachedByAnyTeamSize)
@@ -389,6 +382,18 @@ TEST(PlayersGetEqualTurnsAtTheCap)
 	std::printf("8 players sharing 5 places: %d to %d spawns each\n", Least, Most);
 	EXPECT(Least > 50);
 	EXPECT(Most - Least <= Most / 10);
+
+	// Somebody who comes late starts level. They neither catch up on all those turns nor wait for the others to.
+	const PlayerId Late = Sim.AddPlayer(1).Id;
+	Sim.Players.back().bImmortal = true;
+	std::map<PlayerId, int> Before;
+	for (const SimPlayer& P : Sim.Players) Before[P.Id] = Sim.D.GetPlayer(P.Id).Spawned;
+	for (int i = 0; i < 2000; ++i) Sim.Step(0.1);
+	const int Turns = Sim.D.GetPlayer(Late).Spawned;
+	const int Usual = Sim.D.GetPlayer(1000).Spawned - Before[1000];
+	std::printf("a ninth player gets %d turns while the first gets %d\n", Turns, Usual);
+	EXPECT(Usual > 50);
+	EXPECT_NEAR(Turns, Usual, 0.15 * Usual);
 	ExpectSound(Sim);
 }
 
@@ -476,6 +481,32 @@ TEST(MatchEndsAndRestarts)
 	EXPECT(Sim.D.GetMatchEnd() == MatchEnd::Defeated);
 }
 
+TEST(AServerThatRestartsByItselfWaitsForPlayers)
+{
+	MatchSim Sim(1);
+	Tuning T;
+	T.Flow.AutoRestartSeconds = 5;
+	T.Flow.AbandonSeconds = 2;
+	Sim.D.Configure(T);
+	Sim.AddPoints(20);
+	Sim.AddPlayer(0).bHides = true;
+	Sim.D.Start(1);
+	Sim.D.SkipToRound(7);
+	for (int i = 0; i < 20; ++i) Sim.Step(0.25);
+	Sim.Set(Sim.Players[0], PlayerCondition::Dead);
+	for (int i = 0; i < 16; ++i) Sim.Step(0.25);
+	EXPECT(Sim.D.GetMatchEnd() == MatchEnd::Defeated);
+	EXPECT(Sim.D.GetTimeLeft() > 0);
+	Sim.Set(Sim.Players[0], PlayerCondition::Absent);
+	for (int i = 0; i < 100; ++i) Sim.Step(0.25);
+	EXPECT(Sim.D.GetPhase() == RoundPhase::GameOver);
+	Sim.Set(Sim.Players[0], PlayerCondition::Fighting);
+	Sim.Step(0.25);
+	EXPECT(Sim.D.GetPhase() == RoundPhase::Warmup);
+	EXPECT_EQ(Sim.D.GetRound(), 0);
+	ExpectSound(Sim);
+}
+
 TEST(SkippingARoundLeavesNothingBehind)
 {
 	MatchSim Sim = BusyMatch(6);
@@ -531,6 +562,8 @@ TEST(RestoredMatchesContinueIdentically)
 	{
 		MatchSim A = BusyMatch(Run);
 		for (int i = 0; i < 30 + Run * 37; ++i) A.Step(0.25);
+		const RoundPhase Wanted = Run % 3 ? RoundPhase::Active : RoundPhase::Intermission;
+		for (int i = 0; i < 4000 && A.D.GetPhase() != Wanted; ++i) A.Step(0.25);
 		std::vector<std::uint8_t> Bytes;
 		A.D.Save(Bytes);
 		Largest = std::max(Largest, Bytes.size());
@@ -585,6 +618,42 @@ TEST(RestoredWithoutActorsOwesThemAgain)
 	while (Sim.RoundsEnded == Ended && Sim.Time < 2000) Sim.Step(0.25);
 	EXPECT(Sim.RoundsEnded > Ended);
 	ExpectSound(Sim);
+}
+
+/** Going back to an earlier save must not give out the number of an enemy the host has already seen. */
+TEST(EnemyNumbersAreNeverUsedTwice)
+{
+	MatchSim Sim(3);
+	Sim.AddPoints(20);
+	const PlayerId Player = Sim.AddPlayer(0).Id;
+	Sim.D.SetPlayerView(Player, {{}, {0, 0, 160}, {1, 0, 0}, {}});
+	Sim.D.Start(1);
+	std::vector<std::uint8_t> Early;
+	Sim.D.Save(Early);
+	EnemyId Highest = 0;
+	const auto Run = [&]
+	{
+		int Seen = 0;
+		for (int i = 0; i < 200; ++i)
+		{
+			Sim.D.Tick(0.25, Sim);
+			Event E;
+			while (Sim.D.PopEvent(E))
+			{
+				if (E.Type != EventType::SpawnEnemy) continue;
+				EXPECT(E.Enemy > Highest);
+				Sim.D.ConfirmSpawn(E.Enemy);
+				++Seen;
+				Highest = std::max(Highest, E.Enemy);
+			}
+		}
+		EXPECT(Seen > 3);
+	};
+	Run();
+	EXPECT(Sim.D.Load(Early));
+	Sim.D.SetPlayer(Player, PlayerCondition::Fighting);
+	Sim.D.SetPlayerView(Player, {{}, {0, 0, 160}, {1, 0, 0}, {}});
+	Run();
 }
 
 TEST(DamagedSavesAreRefused)

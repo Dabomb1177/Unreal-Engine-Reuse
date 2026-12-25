@@ -173,5 +173,6 @@ reuse::rounddirector::Tuning URoundDirectorTuning::ToCore(TArray<FString>& OutPr
 	Core.Watch.ReplacementsPerEnemy = Watch.ReplacementsPerEnemy;
 	Core.Watch.SpawnFailuresBeforeSkip = Watch.SpawnFailuresBeforeSkip;
 	Core.Watch.StarveSeconds = Watch.StarveSeconds;
+	Core.Watch.FreeShare = Watch.FreeShare;
 	return Core;
 }

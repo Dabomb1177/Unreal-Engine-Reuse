@@ -241,6 +241,7 @@ std::vector<std::string> Sanitize(Tuning& V)
 	Fix.Range(Watch.SpawnConfirmSeconds, 0.5, 600, Default.Watch.SpawnConfirmSeconds, "Watch.SpawnConfirmSeconds");
 	Fix.Range(Watch.SpawnFailuresBeforeSkip, 1, 1000, "Watch.SpawnFailuresBeforeSkip");
 	Fix.Range(Watch.StarveSeconds, 1, 3600, Default.Watch.StarveSeconds, "Watch.StarveSeconds");
+	Fix.Range(Watch.FreeShare, 0, 1, Default.Watch.FreeShare, "Watch.FreeShare");
 	return Fix.Notes;
 }
 
