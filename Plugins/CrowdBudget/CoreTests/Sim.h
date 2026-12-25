@@ -2,6 +2,7 @@
 
 #include "Core/CrowdDefaults.h"
 #include "Core/CrowdManager.h"
+#include "EngineTick.h"
 #include "Random.h"
 
 #include <algorithm>
@@ -16,6 +17,8 @@ struct Sim
 		reuse::crowdbudget::CharacterInput Input;
 		double Speed = 0;
 		double StopAt = 0; // only a few fit around a player
+		EngineTick Ticks[reuse::crowdbudget::MaxChannels]; // of Paced channels
+		reuse::crowdbudget::TickLimiter Limiters[reuse::crowdbudget::MaxChannels];
 	};
 
 	Random R;
@@ -31,6 +34,7 @@ struct Sim
 	double Time = 0;
 	double TotalMs = 0; // of the last frame
 	double SharedMs = 0;
+	double PacedMs[reuse::crowdbudget::MaxChannels] = {}; // in the last frame
 	double MustMs[reuse::crowdbudget::MaxChannels] = {};
 
 	Sim(std::uint64_t Seed, const reuse::crowdbudget::CrowdConfig& InConfig, int PlayerCount)
@@ -46,6 +50,7 @@ struct Sim
 		}
 	}
 
+	/** The budgets and levels of a server, with work of the game itself that the manager starts and times. */
 	static reuse::crowdbudget::CrowdConfig ServerConfig()
 	{
 		using namespace reuse::crowdbudget;
@@ -54,6 +59,18 @@ struct Sim
 		Out.Channels[0] = DefaultChannel(Standard::Ai);
 		Out.Channels[1] = DefaultChannel(Standard::Movement);
 		Out.Channels[2] = DefaultChannel(Standard::Network);
+		Out.Channels[0].Kind = Out.Channels[1].Kind = Work::Timed;
+		Out.Channels[0].CombatLevel = 1;
+		return Out;
+	}
+
+	/** A server as it is in the engine, which ticks AI and movement itself. */
+	static reuse::crowdbudget::CrowdConfig EngineServerConfig()
+	{
+		using namespace reuse::crowdbudget;
+		CrowdConfig Out = ServerConfig();
+		Out.Channels[0] = DefaultChannel(Standard::Ai);
+		Out.Channels[1] = DefaultChannel(Standard::Movement);
 		return Out;
 	}
 
@@ -148,6 +165,7 @@ struct Sim
 		Manager.Tick(Frame);
 		TotalMs = BaseMs;
 		SharedMs = 0;
+		double AllPacedMs = 0;
 		for (int C = 0; C < Config.ChannelCount; ++C)
 		{
 			MustMs[C] = 0;
@@ -170,9 +188,26 @@ struct Sim
 						: Config.Channels[C].Levels[D.Level].IdleCost * Config.Channels[C].UpdateMs * RealCost[C];
 				}
 			}
+			PacedMs[C] = 0;
+			for (Body& Each : Crowd)
+			{
+				if (Config.Channels[C].Kind == Work::Paced)
+				{
+					const int Level = Manager.LevelOf(Each.Id, C);
+					const double Golden = double(&Each - Crowd.data()) * 0.6180339887498949;
+					TickChange Change;
+					if (Each.Limiters[C].Step(Time, static_cast<float>(Frame), true, Each.Ticks[C].Interval,
+						Config.Channels[C].Levels[Level].Interval, static_cast<float>(Golden - std::floor(Golden)), Change))
+					{
+						Each.Ticks[C].Apply(Change, Frame);
+					}
+					PacedMs[C] += Each.Ticks[C].Run(Time, Frame) >= 0 ? Cost(C, Level) : 0;
+				}
+			}
+			AllPacedMs += PacedMs[C];
 		}
-		const double Rest = BaseMs * (1 + 0.03 * R.Normal()) + SharedMs;
-		TotalMs += SharedMs;
+		const double Rest = BaseMs * (1 + 0.03 * R.Normal()) + SharedMs + AllPacedMs;
+		TotalMs += SharedMs + AllPacedMs;
 		Manager.EndFrame(Rest);
 	}
 

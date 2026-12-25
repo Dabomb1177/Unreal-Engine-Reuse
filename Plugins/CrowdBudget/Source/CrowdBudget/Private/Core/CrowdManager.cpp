@@ -269,7 +269,7 @@ void CrowdManager::Tick(double Seconds)
 	{
 		JudgeCharacters(Step);
 	}
-	SharedExpectedMs = 0;
+	SharedExpectedMs = PacedExpectedMs = 0;
 	Random ^= Random << 13;
 	Random ^= Random >> 17;
 	Random ^= Random << 5;
@@ -316,7 +316,8 @@ void CrowdManager::LearnCosts(float Seconds)
 	if (RestMs >= 0)
 	{
 		Shared.Add(static_cast<float>(SharedExpectedMs), WorkSign, static_cast<float>(RestMs));
-		const double Other = RestMs - Shared.Ratio() * SharedExpectedMs;
+		// Paced work that costs more than expected counts as other work, so the budgets still shrink.
+		const double Other = RestMs - Shared.Ratio() * SharedExpectedMs - PacedExpectedMs;
 		Others.Update(static_cast<float>(Bounded(Other, 0, Config.TargetMs)), Seconds);
 		RestMs = -1;
 	}
@@ -477,8 +478,9 @@ void CrowdManager::ChooseLevels(ChannelState& State, const ChannelConfig& Channe
 void CrowdManager::ChooseUpdates(ChannelState& State, const ChannelConfig& Channel)
 {
 	State.PutOff = 0;
-	if (Channel.Kind == Work::LevelOnly)
+	if (Channel.Kind == Work::LevelOnly || Channel.Kind == Work::Paced)
 	{
+		PacedExpectedMs += Channel.Kind == Work::Paced ? State.PlannedMs : 0;
 		return;
 	}
 	for (const UpdateTimer& Timer : State.Timers)
@@ -596,13 +598,14 @@ ChannelReport CrowdManager::Report(int Channel) const
 	}
 	const ChannelState& State = Channels[Channel];
 	const ChannelConfig& Settings = Config.Channels[Channel];
+	const bool bTimers = Settings.Kind == Work::Timed || Settings.Kind == Work::Shared;
 	for (std::size_t Slot = 0; Slot < State.Lanes.size(); ++Slot)
 	{
 		if (State.Timers[Slot].Active)
 		{
 			++Out.Characters[State.Lanes[Slot].Level];
 			Out.Updates += State.Lanes[Slot].bUpdate;
-			Out.LongestWait = Settings.Kind == Work::LevelOnly ? 0 : std::max(Out.LongestWait, Time - State.Timers[Slot].LastTime);
+			Out.LongestWait = bTimers ? std::max(Out.LongestWait, Time - State.Timers[Slot].LastTime) : 0;
 		}
 	}
 	Out.AllowedMs = State.AllowedMs;

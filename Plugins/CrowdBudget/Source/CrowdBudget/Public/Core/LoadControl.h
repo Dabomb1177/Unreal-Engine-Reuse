@@ -8,13 +8,15 @@ namespace reuse::crowdbudget
 class PeakHold
 {
 public:
-	explicit PeakHold(float Start = 0) : Fast(Start), Slow(Start) {}
+	/** Release: seconds to forget most of a lasting rise. */
+	explicit PeakHold(float Start = 0, float InRelease = 3) : Fast(Start), Slow(Start), Release(InRelease) {}
 	float Update(float Value, float Seconds);
 	float Get() const { return Fast > Slow ? Fast : Slow; }
 
 private:
 	float Fast;
 	float Slow;
+	float Release;
 };
 
 /**

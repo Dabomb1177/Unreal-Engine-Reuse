@@ -5,11 +5,13 @@
 #include "Engine/Engine.h"
 #include "Engine/EngineBaseTypes.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/Controller.h"
 #include "GameFramework/DefaultPawn.h"
 #include "GameFramework/FloatingPawnMovement.h"
+#include "GameFramework/WorldSettings.h"
 #include "Misc/AutomationTest.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -25,6 +27,14 @@ struct FScopedTestWorld
 		GEngine->CreateNewWorldContext(EWorldType::Game).SetCurrentWorld(World);
 		World->InitializeActorsForPlay(FURL());
 		World->BeginPlay();
+		if (!World->HasBegunPlay())
+		{
+			// Without a game mode nobody else starts the actors.
+			for (TActorIterator<AWorldSettings> It(World); It; ++It)
+			{
+				It->NotifyBeginPlay();
+			}
+		}
 	}
 
 	~FScopedTestWorld()
@@ -106,22 +116,28 @@ bool FCrowdBudgetGivesTicksBackTest::RunTest(const FString& Parameters)
 	{
 		return false;
 	}
-	Test.Tick(2);
-	TestFalse(TEXT("the budget runs the movement"), Flyer.Movement->PrimaryComponentTick.IsTickFunctionRegistered());
-	TestFalse(TEXT("the budget runs the controller"), Controller->PrimaryActorTick.IsTickFunctionRegistered());
-	TestTrue(TEXT("the movement still counts as turned on"), Flyer.Movement->PrimaryComponentTick.IsTickFunctionEnabled());
+	const float MovementBefore = Flyer.Movement->PrimaryComponentTick.TickInterval;
+	const float ControllerBefore = Controller->PrimaryActorTick.TickInterval;
+	Flyer.Budget->SetChannelOverride(ECrowdBudgetChannel::Movement, 2);
+	Flyer.Budget->SetChannelOverride(ECrowdBudgetChannel::AI, 3);
+	Test.Tick(10);
+	TestTrue(TEXT("the movement is slowed down"), Flyer.Movement->PrimaryComponentTick.TickInterval > 0.05f);
+	TestTrue(TEXT("the controller is slowed down"), Controller->PrimaryActorTick.TickInterval > 0.05f);
 
 	Flyer.Movement->SetComponentTickEnabled(false);
 	const double Stopped = Flyer.X();
 	Test.Tick(20);
 	TestEqual(TEXT("a tick that the game turned off stays off"), Flyer.X(), Stopped, 0.001);
 	Flyer.Movement->SetComponentTickEnabled(true);
+	Test.Tick(1);
 
 	Flyer.Budget->SetManaged(false);
-	TestTrue(TEXT("the engine runs the movement again"), Flyer.Movement->PrimaryComponentTick.IsTickFunctionRegistered());
-	TestTrue(TEXT("the engine runs the controller again"), Controller->PrimaryActorTick.IsTickFunctionRegistered());
+	TestEqual(TEXT("the interval of the movement is as before"), Flyer.Movement->PrimaryComponentTick.TickInterval, MovementBefore);
+	TestEqual(TEXT("the interval of the controller is as before"), Controller->PrimaryActorTick.TickInterval, ControllerBefore);
+	Test.Tick(10); // in case the engine still finishes the last wait
+	const double Released = Flyer.X();
 	Test.Tick(6);
-	TestEqual(TEXT("moves in every frame"), Flyer.X(), Stopped + 10, 0.1);
+	TestEqual(TEXT("moves in every frame"), Flyer.X(), Released + 10, 0.1);
 
 	Flyer.Budget->SetManaged(true);
 	Test.Tick(1);
@@ -145,6 +161,14 @@ bool FCrowdBudgetCriticalTest::RunTest(const FString& Parameters)
 	Flyer.Budget->bGameplayCritical = true;
 	Test.Tick(1);
 	TestEqual(TEXT("critical characters move in every frame"), Flyer.Budget->GetChannelLevel(ECrowdBudgetChannel::Movement), 0);
+	int32 Moves = 0;
+	for (int32 Frame = 0; Frame < 20; ++Frame)
+	{
+		const double Before = Flyer.X();
+		Test.Tick(1);
+		Moves += Flyer.X() != Before;
+	}
+	TestTrue(TEXT("and really do"), Moves >= 14); // in case the engine still finishes a wait of 0.1 s
 	return true;
 }
 

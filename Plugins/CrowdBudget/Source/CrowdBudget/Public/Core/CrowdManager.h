@@ -53,7 +53,7 @@ struct ChannelReport
 	int Updates = 0;        // offered in this frame
 	int PutOff = 0;         // offered in the last frame but not run
 	int Changes = 0;        // level changes in this frame
-	double LongestWait = 0; // seconds, over all characters, now
+	double LongestWait = 0; // seconds, over all characters, now. Timed and Shared channels only
 	bool Overcommitted = false; // even the lowest permitted levels cost more than the budget
 };
 
@@ -75,7 +75,7 @@ public:
 
 	/** Fixes the level of one channel. Level -1 gives the choice back. */
 	bool SetOverride(CharacterId Who, int Channel, int Level);
-	/** Asks for an update as soon as possible, whatever the level. */
+	/** Asks for an update as soon as possible, whatever the level. Not for Paced channels. */
 	bool RequestUpdate(CharacterId Who, int Channel);
 
 	/** Unusable viewers are left out. */
@@ -89,7 +89,7 @@ public:
 	bool MayRun(int Channel, const Run& Which) const;
 	/** Reports an update as done. Call it after the work, with the time it took. */
 	void Ran(int Channel, const Run& Which, double Ms);
-	/** Time of the frame that was not reported through Ran(). Updates of Shared channels are part of it. */
+	/** Time of the frame that was not reported through Ran(). Shared and Paced channels are part of it. */
 	void EndFrame(double RestMs);
 
 	Decision Decide(CharacterId Who, int Channel) const;
@@ -193,9 +193,10 @@ private:
 	float Share = 1;
 	SharedCost Shared;
 	double SharedExpectedMs = 0;
+	double PacedExpectedMs = 0;
 	float WorkSign = 1; // whether Shared channels do a little more or less than their share now
 	double RestMs = -1; // negative: not reported
-	PeakHold Others;    // time taken by everything that is not managed here
+	PeakHold Others{0, 5}; // time taken by everything that is not managed here
 	std::uint32_t Random = 1;
 	double Spread = 0;
 };

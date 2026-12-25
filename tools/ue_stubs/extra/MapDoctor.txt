@@ -1,0 +1,6 @@
+Components/BrushComponent.h UBrushComponent
+Components/ShapeComponent.h UShapeComponent
+Engine/StaticMesh.h UStaticMesh
+Engine/StaticMeshActor.h AStaticMeshActor
+HAL/PlatformMisc.h FPlatformMisc
+Misc/PackageName.h FPackageName

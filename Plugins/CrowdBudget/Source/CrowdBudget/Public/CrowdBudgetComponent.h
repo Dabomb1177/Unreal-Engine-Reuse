@@ -3,15 +3,16 @@
 #include "Components/ActorComponent.h"
 #include "Core/CrowdManager.h"
 #include "CoreMinimal.h"
-#include "CrowdBudgetHeldTick.h"
+#include "CrowdBudgetTickRate.h"
 #include "CrowdBudgetTypes.h"
 #include "CrowdBudgetComponent.generated.h"
 
+class AActor;
+class AController;
 class UCrowdBudgetComponent;
 class UCrowdBudgetSubsystem;
 class UDamageType;
 class USkeletalMeshComponent;
-enum class EVisibilityBasedAnimTickOption : uint8;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_FourParams(FCrowdBudgetLevelChanged, UCrowdBudgetComponent*, Component, ECrowdBudgetChannel, Channel, int32, OldLevel, int32, NewLevel);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FCrowdBudgetUpdate, UCrowdBudgetComponent*, Component, ECrowdBudgetChannel, Channel, float, DeltaSeconds);
@@ -67,7 +68,10 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "CrowdBudget")
 	void ClearChannelOverride(ECrowdBudgetChannel Channel);
 
-	/** Puts the character first in line for its next update in this channel, still within the budget. */
+	/**
+	 * Lets the next update come as soon as possible, for example of AI after hearing a shot. For AI, Movement
+	 * and custom channels, and there still within the budget. A tree that has nothing to do sleeps on.
+	 */
 	UFUNCTION(BlueprintCallable, Category = "CrowdBudget")
 	void RequestUpdate(ECrowdBudgetChannel Channel);
 
@@ -76,8 +80,8 @@ public:
 	int32 GetChannelLevel(ECrowdBudgetChannel Channel) const;
 
 	/**
-	 * Off gives everything back exactly as it was found, for example before the character becomes a ragdoll
-	 * for good. Off and on again also finds meshes that were added since.
+	 * Off gives everything back as it was found, for example when the character dies and becomes a ragdoll.
+	 * Off and on again also finds meshes that were added since.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "CrowdBudget")
 	void SetManaged(bool bNewManaged);
@@ -86,6 +90,7 @@ public:
 	bool IsManaged() const { return bManaged; }
 
 protected:
+	virtual void OnRegister() override;
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
@@ -95,23 +100,26 @@ private:
 	struct FManagedMesh
 	{
 		TWeakObjectPtr<USkeletalMeshComponent> Mesh;
+		// What the game wants, and what was set here. When it differs from that, the game has changed it.
 		bool bCastShadow = true;
+		bool bCastShadowNow = true;
 		int32 ForcedLod = 0;
+		int32 ForcedLodNow = 0;
 	};
 
 	// Called by the subsystem, every frame except for Start and Stop.
 	void Start(UCrowdBudgetSubsystem& NewSubsystem);
 	void Stop();
-	/** Looks at the character, and takes over or gives back its ticks. */
+	/** Looks at the character, and finds what ticks for it now. */
 	reuse::crowdbudget::CharacterInput Describe();
 	void ApplyLevels(float FrameSeconds);
-	void RunUpdate(ECrowdBudgetChannel Channel, float Seconds, float FrameSeconds);
+	void RunUpdate(ECrowdBudgetChannel Channel, float Seconds);
 
 	bool IsActiveIn(ECrowdBudgetChannel Channel) const { return (Active >> static_cast<uint8>(Channel) & 1) != 0; }
-	void ApplyAnimation(const reuse::crowdbudget::Decision& Now, bool bBlend, float FrameSeconds);
+	void ApplyAnimation(const reuse::crowdbudget::Decision& Now, const reuse::crowdbudget::Level& At);
 	void ReleaseAnimation();
 	void ApplyCosmetic(int32 Level);
-	void ApplyNetwork(int32 OldLevel, int32 Level, float Interval);
+	void ApplyNetwork(float Interval);
 
 	UFUNCTION()
 	void HandleDamage(AActor* DamagedActor, float Damage, const UDamageType* DamageType, AController* InstigatedBy, AActor* DamageCauser);
@@ -125,15 +133,16 @@ private:
 	uint8 Levels[CrowdBudgetChannels] = {};
 	double CombatUntil = 0;
 
-	FCrowdBudgetHeldTick Brain;
-	FCrowdBudgetHeldTick Controller;
-	FCrowdBudgetHeldTick PathFollowing;
-	FCrowdBudgetHeldTick Movement;
+	FCrowdBudgetTickRate Brain;
+	FCrowdBudgetTickRate Controller;
+	FCrowdBudgetTickRate Movement;
 	bool bTurnsWithController = false;
 
 	TArray<FManagedMesh> Meshes; // the one that animates comes first
 	bool bShadows = true; // may be changed
 	bool bPoseHeld = false;
-	EVisibilityBasedAnimTickOption PoseOption{}; // before it was held
-	float NetFrequency = 0;                      // before the first change, 0: not changed
+	bool bPoseTicks = false; // what was set for the tick of the mesh while it is held
+	float NetInterval = 0;     // the limit in use, 0: none
+	float NetFrequency = 0;    // what the game wants, while there is a limit
+	float NetFrequencyNow = 0; // what was set here
 };

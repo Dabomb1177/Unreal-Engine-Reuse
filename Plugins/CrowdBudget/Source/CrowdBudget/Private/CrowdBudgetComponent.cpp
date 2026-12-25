@@ -13,13 +13,24 @@
 #include "GameFramework/DamageType.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PawnMovementComponent.h"
-#include "Navigation/PathFollowingComponent.h"
 
 using namespace reuse::crowdbudget;
 
 UCrowdBudgetComponent::UCrowdBudgetComponent()
 {
 	PrimaryComponentTick.bCanEverTick = false;
+}
+
+void UCrowdBudgetComponent::OnRegister()
+{
+	Super::OnRegister();
+	// A character that comes along to another map (seamless travel) is registered again there.
+	UCrowdBudgetSubsystem* Here = HasBegunPlay() && bManaged ? GetWorld()->GetSubsystem<UCrowdBudgetSubsystem>() : nullptr;
+	if (Here && Subsystem.Get() != Here)
+	{
+		CombatUntil = 0; // the time starts anew there
+		Start(*Here);
+	}
 }
 
 void UCrowdBudgetComponent::BeginPlay()
@@ -36,6 +47,7 @@ void UCrowdBudgetComponent::BeginPlay()
 void UCrowdBudgetComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
 	Stop();
+	GetOwner()->OnTakeAnyDamage.RemoveDynamic(this, &UCrowdBudgetComponent::HandleDamage);
 	Super::EndPlay(EndPlayReason);
 }
 
@@ -58,19 +70,22 @@ void UCrowdBudgetComponent::SetManaged(bool bNewManaged)
 
 void UCrowdBudgetComponent::Start(UCrowdBudgetSubsystem& NewSubsystem)
 {
+	Stop(); // in case it is still managed
 	Meshes.Reset();
 	ACharacter* Character = Cast<ACharacter>(GetOwner());
 	TArray<USkeletalMeshComponent*> Found;
 	GetOwner()->GetComponents(Found);
 	for (USkeletalMeshComponent* Mesh : Found)
 	{
-		const FManagedMesh Each{Mesh, Mesh->CastShadow != 0, Mesh->GetForcedLOD()};
+		const bool bCasts = Mesh->CastShadow != 0;
+		const int32 Lod = Mesh->GetForcedLOD();
+		const FManagedMesh Each{Mesh, bCasts, bCasts, Lod, Lod};
 		const bool bMain = Character && Mesh == Character->GetMesh();
 		Meshes.Insert(Each, bMain ? 0 : Meshes.Num());
 	}
-	bShadows = NewSubsystem.MayChangeShadows();
 	Subsystem = &NewSubsystem;
 	Id = NewSubsystem.Register(this);
+	bShadows = NewSubsystem.MayChangeShadows(); // known now, the first one to register loads the settings
 }
 
 void UCrowdBudgetComponent::Stop()
@@ -79,7 +94,6 @@ void UCrowdBudgetComponent::Stop()
 	ApplyLevels(0);
 	Brain.Release();
 	Controller.Release();
-	PathFollowing.Release();
 	Movement.Release();
 	if (UCrowdBudgetSubsystem* Budget = Subsystem.Get())
 	{
@@ -120,7 +134,15 @@ void UCrowdBudgetComponent::ClearChannelOverride(ECrowdBudgetChannel Channel)
 
 void UCrowdBudgetComponent::RequestUpdate(ECrowdBudgetChannel Channel)
 {
-	if (UCrowdBudgetSubsystem* Budget = Subsystem.Get())
+	if (Channel == ECrowdBudgetChannel::AI)
+	{
+		Brain.Hurry();
+	}
+	else if (Channel == ECrowdBudgetChannel::Movement)
+	{
+		Movement.Hurry();
+	}
+	else if (UCrowdBudgetSubsystem* Budget = Subsystem.Get())
 	{
 		Budget->Manager.RequestUpdate(Id, static_cast<int32>(Channel));
 	}
@@ -173,10 +195,9 @@ CharacterInput UCrowdBudgetComponent::Describe()
 	const bool bMove = IsActiveIn(ECrowdBudgetChannel::Movement);
 	// The tick of the controller turns such a pawn directly, so it belongs to the movement.
 	bTurnsWithController = AI && Pawn->bUseControllerRotationYaw;
-	Brain.Hold(bThink ? AI->BrainComponent.Get() : nullptr);
-	Controller.Hold((bTurnsWithController ? bMove : bThink) ? AI : nullptr);
-	PathFollowing.Hold(bMove && AI ? AI->GetPathFollowingComponent() : nullptr);
-	Movement.Hold(bMove ? Mover : nullptr);
+	Brain.SetTarget(bThink ? AI->BrainComponent.Get() : nullptr);
+	Controller.SetTarget((bTurnsWithController ? bMove : bThink) ? AI : nullptr);
+	Movement.SetTarget(bMove ? Mover : nullptr);
 
 	CharacterInput Out;
 	const FVector Position = Owner->GetActorLocation();
@@ -216,6 +237,8 @@ CharacterInput UCrowdBudgetComponent::Describe()
 
 void UCrowdBudgetComponent::ApplyLevels(float FrameSeconds)
 {
+	const double Time = Active != 0 ? double(GetWorld()->GetTimeSeconds()) : 0;
+	const float Spread = Id.Slot * 377 % 610 / 610.f; // golden ratio: even over any number of neighbours
 	for (int32 Index = 0; Index < CrowdBudgetChannels; ++Index)
 	{
 		const ECrowdBudgetChannel Channel = static_cast<ECrowdBudgetChannel>(Index);
@@ -226,97 +249,73 @@ void UCrowdBudgetComponent::ApplyLevels(float FrameSeconds)
 		Levels[Index] = static_cast<uint8>(Now.Level);
 		if (Channel == ECrowdBudgetChannel::Animation)
 		{
-			if (bActive)
+			ApplyAnimation(Now, At);
+		}
+		else if (Channel == ECrowdBudgetChannel::AI && bActive)
+		{
+			Brain.Limit(At.Interval, Spread, Time, FrameSeconds);
+			if (!bTurnsWithController)
 			{
-				ApplyAnimation(Now, At.IdleCost > 0, FrameSeconds);
-			}
-			else
-			{
-				ReleaseAnimation();
+				Controller.Limit(At.Interval, Spread, Time, FrameSeconds);
 			}
 		}
-		if (Now.Level == Old)
+		else if (Channel == ECrowdBudgetChannel::Movement && bActive)
 		{
-			continue;
-		}
-		if (Channel == ECrowdBudgetChannel::Cosmetic)
-		{
-			ApplyCosmetic(Now.Level);
+			Movement.Limit(At.Interval, Spread, Time, FrameSeconds);
+			if (bTurnsWithController)
+			{
+				Controller.Limit(At.Interval, Spread, Time, FrameSeconds);
+			}
 		}
 		else if (Channel == ECrowdBudgetChannel::Network)
 		{
-			ApplyNetwork(Old, Now.Level, At.Interval);
+			ApplyNetwork(At.Interval);
 		}
-		OnLevelChanged.Broadcast(this, Channel, Old, Now.Level);
-		if (!Subsystem.IsValid())
+		if (Now.Level != Old)
 		{
-			return; // whoever received the event has released the character
+			if (Channel == ECrowdBudgetChannel::Cosmetic)
+			{
+				ApplyCosmetic(Now.Level);
+			}
+			OnLevelChanged.Broadcast(this, Channel, Old, Now.Level); // may call Stop, which turns Active to 0
 		}
 	}
 }
 
-void UCrowdBudgetComponent::RunUpdate(ECrowdBudgetChannel Channel, float Seconds, float FrameSeconds)
+void UCrowdBudgetComponent::RunUpdate(ECrowdBudgetChannel Channel, float Seconds)
 {
-	if (Channel == ECrowdBudgetChannel::AI)
-	{
-		Brain.Run(Seconds, FrameSeconds);
-		if (!bTurnsWithController)
-		{
-			Controller.Run(Seconds, FrameSeconds);
-		}
-	}
-	else if (Channel == ECrowdBudgetChannel::Movement)
-	{
-		// The AI may have started a montage a moment ago. Movement by root motion needs the real pose.
-		const ACharacter* Character = Cast<ACharacter>(GetOwner());
-		if (Character && Character->HasAnyRootMotion())
-		{
-			ReleaseAnimation();
-		}
-		if (bTurnsWithController)
-		{
-			Controller.Run(Seconds, FrameSeconds);
-		}
-		PathFollowing.Run(Seconds, FrameSeconds);
-		Movement.Run(Seconds, FrameSeconds);
-	}
-	else
-	{
-		OnUpdate.Broadcast(this, Channel, Seconds * GetOwner()->CustomTimeDilation);
-	}
+	OnUpdate.Broadcast(this, Channel, Seconds * GetOwner()->CustomTimeDilation);
 }
 
 // ---------------------------------------------------------------- applying levels
 
-void UCrowdBudgetComponent::ApplyAnimation(const Decision& Now, bool bBlend, float FrameSeconds)
+void UCrowdBudgetComponent::ApplyAnimation(const Decision& Now, const Level& At)
 {
-	USkeletalMeshComponent* Mesh = Meshes[0].Mesh.Get();
-	// Coming back to level 0 takes one long step for what was skipped, then the engine takes over again.
-	if (!Mesh || (Now.Level == 0 && (!bPoseHeld || Now.Seconds < 1.5 * FrameSeconds)))
+	USkeletalMeshComponent* Mesh = Meshes.Num() > 0 ? Meshes[0].Mesh.Get() : nullptr;
+	if (!Mesh || At.Interval <= 0)
 	{
+		// At once, without a long step for what was skipped, which would cut off the start of a new montage.
 		ReleaseAnimation();
+		return;
+	}
+	if ((!bPoseHeld || bPoseTicks) && !Mesh->IsComponentTickEnabled())
+	{
+		ReleaseAnimation(); // the game has stopped this animation itself
 		return;
 	}
 	if (!bPoseHeld)
 	{
-		if (!Mesh->IsComponentTickEnabled())
-		{
-			return; // the game has stopped this animation itself
-		}
 		bPoseHeld = true;
-		PoseOption = Mesh->VisibilityBasedAnimTickOption;
-		if (PoseOption == EVisibilityBasedAnimTickOption::AlwaysTickPose)
-		{
-			Mesh->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::OnlyTickMontagesWhenNotRendered;
-		}
 		Mesh->EnableExternalTickRateControl(true);
 		Mesh->EnableExternalEvaluationRateLimiting(true);
 	}
+	const bool bBlend = At.IdleCost > 0;
 	Mesh->EnableExternalUpdate(Now.Update);
 	Mesh->SetExternalDeltaTime(static_cast<float>(Now.Seconds) * GetOwner()->CustomTimeDilation);
 	Mesh->EnableExternalInterpolation(bBlend);
 	Mesh->SetExternalInterpolationAlpha(Now.Blend);
-	Mesh->SetComponentTickEnabled(Now.Update || bBlend);
+	bPoseTicks = Now.Update || bBlend;
+	Mesh->SetComponentTickEnabled(bPoseTicks);
 }
 
 void UCrowdBudgetComponent::ReleaseAnimation()
@@ -329,40 +328,53 @@ void UCrowdBudgetComponent::ReleaseAnimation()
 		Mesh->EnableExternalEvaluationRateLimiting(false);
 		Mesh->EnableExternalUpdate(false);
 		Mesh->EnableExternalInterpolation(false);
-		Mesh->VisibilityBasedAnimTickOption = PoseOption;
-		Mesh->SetComponentTickEnabled(true);
+		if (!bPoseTicks)
+		{
+			Mesh->SetComponentTickEnabled(true);
+		}
 	}
 }
 
 void UCrowdBudgetComponent::ApplyCosmetic(int32 Level)
 {
-	for (const FManagedMesh& Each : Meshes)
+	for (FManagedMesh& Each : Meshes)
 	{
-		if (USkeletalMeshComponent* Mesh = Each.Mesh.Get())
+		USkeletalMeshComponent* Mesh = Each.Mesh.Get();
+		if (!Mesh)
 		{
-			if (bShadows)
-			{
-				Mesh->SetCastShadow(Each.bCastShadow && Level < 1);
-			}
-			Mesh->SetForcedLOD(Level < 2 ? Each.ForcedLod : Mesh->GetNumLODs()); // 1 is the finest
+			continue;
 		}
+		if (bShadows)
+		{
+			const bool bCasts = Mesh->CastShadow != 0;
+			Each.bCastShadow = bCasts != Each.bCastShadowNow ? bCasts : Each.bCastShadow;
+			Mesh->SetCastShadow(Each.bCastShadow && Level < 1);
+			Each.bCastShadowNow = Mesh->CastShadow != 0;
+		}
+		const int32 Lod = Mesh->GetForcedLOD();
+		Each.ForcedLod = Lod != Each.ForcedLodNow ? Lod : Each.ForcedLod;
+		Mesh->SetForcedLOD(Level < 2 ? Each.ForcedLod : Mesh->GetNumLODs()); // 1 is the finest
+		Each.ForcedLodNow = Mesh->GetForcedLOD();
 	}
 }
 
-void UCrowdBudgetComponent::ApplyNetwork(int32 OldLevel, int32 Level, float Interval)
+void UCrowdBudgetComponent::ApplyNetwork(float Interval)
 {
+	if (Interval == NetInterval)
+	{
+		return;
+	}
 	AActor* Owner = GetOwner();
-	if (NetFrequency <= 0)
+	const float Found = Owner->GetNetUpdateFrequency();
+	if (NetInterval <= 0 || Found != NetFrequencyNow)
 	{
-		NetFrequency = Owner->GetNetUpdateFrequency();
+		NetFrequency = Found;
 	}
-	Owner->SetNetUpdateFrequency(Level == 0 ? NetFrequency : FMath::Min(NetFrequency, 1 / FMath::Max(Interval, 0.001f)));
-	if (Level == 0)
-	{
-		NetFrequency = 0;
-	}
-	if (Level < OldLevel && !Owner->IsActorBeingDestroyed())
+	Owner->SetNetUpdateFrequency(Interval > 0 ? FMath::Min(NetFrequency, 1 / Interval) : NetFrequency);
+	NetFrequencyNow = Owner->GetNetUpdateFrequency();
+	if (Interval < NetInterval && !Owner->IsActorBeingDestroyed())
 	{
 		Owner->ForceNetUpdate(); // its next turn was planned at the old rate
 	}
+	NetInterval = Interval;
 }

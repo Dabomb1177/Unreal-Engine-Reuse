@@ -59,7 +59,7 @@ public:
 	UPROPERTY(Config, EditAnywhere, Category = "Channels")
 	bool bManageShadows = true;
 
-	/** A character this close to a player gets at least the combat level of each channel. */
+	/** A character this close to a player gets at least the combat level of each channel. Large ones from further away. */
 	UPROPERTY(Config, EditAnywhere, Category = "Significance", meta = (ClampMin = "0", Units = "cm"))
 	float MeleeRange = 300;
 

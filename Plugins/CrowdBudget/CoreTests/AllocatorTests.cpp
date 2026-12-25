@@ -101,6 +101,28 @@ double ExactValue(const Problem& P)
 }
 }
 
+TEST(ExpensiveStepsDoNotLeaveTheBudgetToTheUnimportant)
+{
+	// The best step of the important one, straight to level 0, costs a little more than there is.
+	const float Cost[] = {0.404f, 0.306f, 0.123f, 0.023f};
+	const float Quality[] = {1, 0.515f, 0.161f, 0.053f};
+	for (const bool bImportantFirst : {true, false})
+	{
+		Candidate Both[2];
+		Candidate& Important = Both[bImportantFirst ? 0 : 1];
+		Candidate& Other = Both[bImportantFirst ? 1 : 0];
+		Important.Value = 0.666f;
+		Other.Value = 0.015f;
+		Other.Best = 1;
+		Important.Worst = Other.Worst = Important.Current = Other.Current = 3;
+		Allocator Solver;
+		const Allocation Result = Solver.Solve(Both, Cost, Quality, 0.381);
+		EXPECT_EQ(int(Important.Chosen), 1);
+		EXPECT_EQ(int(Other.Chosen), 3);
+		EXPECT_NEAR(Result.Cost, 0.329, 1e-6);
+	}
+}
+
 TEST(AllocationIsCloseToTheExactBest)
 {
 	for (const int Characters : {4, 8, 16})
@@ -134,6 +156,7 @@ TEST(AllocationIsCloseToTheExactBest)
 		std::printf("  %2d characters, %d problems: value below the exact best by %.2f %% on average, %.1f %% at worst\n",
 			Characters, Solved, 100 * SumGap / Solved, 100 * WorstGap);
 		EXPECT(Solved > 150);
-		EXPECT(SumGap / Solved < 0.005);
+		EXPECT(SumGap / Solved < 0.002);
+		EXPECT(WorstGap < 0.35);
 	}
 }

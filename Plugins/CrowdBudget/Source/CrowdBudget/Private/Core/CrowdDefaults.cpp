@@ -29,11 +29,12 @@ ChannelConfig DefaultChannel(Standard Which)
 		SetLevels(Out, {{0, 1, 1, 0}, {0.05f, 0.93f, 1, 0}, {0.15f, 0.7f, 1, 0}, {0.5f, 0.25f, 1, 0}});
 		Out.BudgetMs = 2;
 		Out.UpdateMs = 0.02f;
+		Out.Kind = Work::Paced;
 		Out.VisualShare = 0.25f;
-		Out.CombatLevel = 1;
 		break;
 	case Standard::Movement:
 		SetLevels(Out, {{0, 1, 1, 0}, {0.05f, 0.9f, 1, 0}, {0.1f, 0.6f, 1, 0}});
+		Out.Kind = Work::Paced;
 		Out.BudgetMs = 4;
 		Out.UpdateMs = 0.035f;
 		break;

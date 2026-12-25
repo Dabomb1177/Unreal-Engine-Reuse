@@ -132,7 +132,7 @@ void UCrowdBudgetSubsystem::BeforeActors(UWorld* World, ELevelTick TickType, flo
 	{
 		Configure();
 	}
-	bInFrame = Manager.Num() > 0 && TickType != LEVELTICK_TimeOnly && DeltaSeconds > 0 && !World->IsPaused();
+	bInFrame = Manager.Num() > 0 && TickType == LEVELTICK_All && DeltaSeconds > 0 && !World->IsPaused();
 	if (!bInFrame)
 	{
 		return;
@@ -145,10 +145,6 @@ void UCrowdBudgetSubsystem::BeforeActors(UWorld* World, ELevelTick TickType, flo
 		if (UCrowdBudgetComponent* Each = Components[Slot].Get())
 		{
 			Manager.Update(Each->Id, Each->Describe());
-			if (Each->Brain.WokeUp())
-			{
-				Manager.RequestUpdate(Each->Id, static_cast<int32>(ECrowdBudgetChannel::AI));
-			}
 		}
 	}
 	FindViewers();
@@ -164,7 +160,7 @@ void UCrowdBudgetSubsystem::BeforeActors(UWorld* World, ELevelTick TickType, flo
 	}
 	for (int32 Channel = 0; Channel < Manager.GetConfig().ChannelCount; ++Channel)
 	{
-		RunUpdates(Channel, DeltaSeconds);
+		RunUpdates(Channel);
 	}
 	if (bShowSummary && GEngine)
 	{
@@ -178,7 +174,7 @@ void UCrowdBudgetSubsystem::BeforeActors(UWorld* World, ELevelTick TickType, flo
 	}
 }
 
-void UCrowdBudgetSubsystem::RunUpdates(int32 Channel, float DeltaSeconds)
+void UCrowdBudgetSubsystem::RunUpdates(int32 Channel)
 {
 	if (Manager.GetConfig().Channels[Channel].Kind != Work::Timed)
 	{
@@ -191,7 +187,7 @@ void UCrowdBudgetSubsystem::RunUpdates(int32 Channel, float DeltaSeconds)
 		{
 			const uint64 Start = FPlatformTime::Cycles64();
 			Component->RunUpdate(static_cast<ECrowdBudgetChannel>(Channel),
-				static_cast<float>(Manager.Decide(Each.Who, Channel).Seconds), DeltaSeconds);
+				static_cast<float>(Manager.Decide(Each.Who, Channel).Seconds));
 			const double Ms = FPlatformTime::ToMilliseconds64(FPlatformTime::Cycles64() - Start);
 			Manager.Ran(Channel, Each, Ms);
 			UpdatesMs += Ms;
@@ -204,7 +200,8 @@ void UCrowdBudgetSubsystem::AfterActors(UWorld* World, ELevelTick, float)
 	if (World == GetWorld() && bInFrame)
 	{
 		bInFrame = false;
-		Manager.EndFrame(FPlatformTime::ToMilliseconds64(FPlatformTime::Cycles64() - FrameStart) - UpdatesMs);
+		ActorsMs = FPlatformTime::ToMilliseconds64(FPlatformTime::Cycles64() - FrameStart);
+		Manager.EndFrame(ActorsMs - UpdatesMs);
 	}
 }
 
@@ -305,8 +302,8 @@ FCrowdBudgetChannelReport UCrowdBudgetSubsystem::GetChannelReport(ECrowdBudgetCh
 
 FString UCrowdBudgetSubsystem::GetSummary() const
 {
-	FString Out = FString::Printf(TEXT("CrowdBudget: %d characters, %d viewers, budgets at %.0f %%"),
-		Manager.Num(), Viewers.Num(), 100 * Manager.BudgetShare());
+	FString Out = FString::Printf(TEXT("CrowdBudget: %d characters, %d viewers, all actors %.1f ms of %.1f, budgets at %.0f %%"),
+		Manager.Num(), Viewers.Num(), ActorsMs, Manager.GetConfig().TargetMs, 100 * Manager.BudgetShare());
 	const UEnum* Names = StaticEnum<ECrowdBudgetChannel>();
 	for (int32 Index = 0; Index < Manager.GetConfig().ChannelCount; ++Index)
 	{
@@ -320,9 +317,18 @@ FString UCrowdBudgetSubsystem::GetSummary() const
 		}
 		if (Total > 0)
 		{
-			Out += FString::Printf(TEXT("\n%s: at each level%s | budget %.2f ms, planned %.2f, measured %.2f, real cost %.2f times the setting | longest wait %.2f s%s"),
-				*Names->GetNameStringByValue(Index), *Counts, Report.AllowedMs, Report.PlannedMs, Report.MeasuredMs,
-				Report.CostRatio, Report.LongestWait, Report.bOvercommitted ? TEXT(" | BUDGET TOO SMALL") : TEXT(""));
+			const Work Kind = Manager.GetConfig().Channels[Index].Kind;
+			Out += FString::Printf(TEXT("\n%s: at each level%s | budget %.2f ms, planned %.2f"),
+				*Names->GetNameStringByValue(Index), *Counts, Report.AllowedMs, Report.PlannedMs);
+			if (Kind == Work::Timed)
+			{
+				Out += FString::Printf(TEXT(", measured %.2f"), Report.MeasuredMs);
+			}
+			if (Kind == Work::Timed || Kind == Work::Shared)
+			{
+				Out += FString::Printf(TEXT(", real cost %.2f times the setting | longest wait %.2f s"), Report.CostRatio, Report.LongestWait);
+			}
+			Out += Report.bOvercommitted ? TEXT(" | BUDGET TOO SMALL") : TEXT("");
 		}
 	}
 	return Out;

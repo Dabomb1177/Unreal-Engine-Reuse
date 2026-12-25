@@ -20,11 +20,11 @@ class AStubCharacter : public ACharacter { public: UStubSkeletalMeshComponent* G
 class APlayerCameraManager : public AActor { public: float GetFOVAngle() const; };
 class UFloatingPawnMovement : public UPawnMovementComponent { public: float MaxSpeed, Acceleration, Deceleration, TurningBoost; };
 class ADefaultPawn : public APawn { public: static UClass* StaticClass(); };
+class AWorldSettings : public AInfo { public: virtual void NotifyBeginPlay(); static UClass* StaticClass(); };
 struct FWorldDelegates { static TStubMulticast<UWorld*, ELevelTick, float> OnWorldPreActorTick, OnWorldPostActorTick; };
 
 #define IsPaused() HasBegunPlay()                                                                // bool UWorld::IsPaused() const
 #define GetNetUpdateFrequency() GetGameTimeSinceCreation()                                       // float AActor::GetNetUpdateFrequency() const
 #define bUseControllerRotationYaw bAlwaysRelevant                                                // uint32 APawn::bUseControllerRotationYaw : 1
 #define IsTickFunctionRegistered() IsTickFunctionEnabled()                                       // bool FTickFunction::IsTickFunctionRegistered() const
-#define UnRegisterTickFunction() SetTickFunctionEnable(false)                                    // void FTickFunction::UnRegisterTickFunction()
-#define RegisterTickFunction(Level) SetTickFunctionEnable(static_cast<ULevel*>(Level) != nullptr) // void FTickFunction::RegisterTickFunction(ULevel*)
+#define SetComponentTickIntervalAndCooldown(Seconds) SetComponentTickInterval(Seconds)           // void UActorComponent::SetComponentTickIntervalAndCooldown(float)

@@ -59,7 +59,7 @@ private:
 	void AfterActors(UWorld* World, ELevelTick TickType, float DeltaSeconds);
 	void FindViewers();
 	void TestSight();
-	void RunUpdates(int32 Channel, float DeltaSeconds);
+	void RunUpdates(int32 Channel);
 
 	reuse::crowdbudget::CrowdManager Manager;
 	TArray<TWeakObjectPtr<UCrowdBudgetComponent>> Components; // by CharacterId::Slot
@@ -75,6 +75,7 @@ private:
 	bool bInFrame = false;
 	uint64 FrameStart = 0;
 	double UpdatesMs = 0; // in this frame
+	double ActorsMs = 0;  // of the last frame, everything from the start of this budget to the end of all actors
 	FDelegateHandle BeforeActorsHandle;
 	FDelegateHandle AfterActorsHandle;
 };

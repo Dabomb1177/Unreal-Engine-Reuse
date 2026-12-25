@@ -96,6 +96,64 @@ TEST(ServerBudgetsHoldUnderChangingLoad)
 	}
 }
 
+TEST(WorkThatTheEngineRunsStaysNearItsBudget)
+{
+	const CrowdConfig Config = Sim::EngineServerConfig();
+	Sim Game(17, Config, 4);
+	Game.Frame = 1 / 30.0;
+	Game.BaseMs = 5;
+	std::vector<double> Used[2];
+	for (int Phase = 0; Phase < 12; ++Phase)
+	{
+		Game.SetCount(Phase == 0 ? 350 : 100 + Game.R.Int(300));
+		for (int F = 0; F < 150; ++F)
+		{
+			Game.Step();
+			for (int C = 0; C < 2; ++C)
+			{
+				EXPECT(Game.Manager.Runs(C).empty()); // never run twice
+				Used[C].push_back(Game.PacedMs[C] / Config.Channels[C].BudgetMs);
+			}
+		}
+	}
+	for (int C = 0; C < 2; ++C)
+	{
+		const double Middle = Percentile(Used[C], 0.5), High = Percentile(Used[C], 0.99);
+		std::printf("  %s: used of the budget: median %.0f %%, 99th percentile %.0f %%\n", C == 0 ? "AI      " : "movement", 100 * Middle, 100 * High);
+		EXPECT(Middle > 0.75 && Middle < 1);
+		EXPECT(High < 1.4);
+	}
+}
+
+TEST(WorkThatTheEngineRunsShrinksWhenItIsMoreExpensiveThanExpected)
+{
+	for (const double Real : {0.3, 1.0, 3.0})
+	{
+		CrowdConfig Config = Sim::EngineServerConfig();
+		Config.TargetMs = 15;
+		Sim Game(18, Config, 4);
+		Game.Frame = 1 / 30.0;
+		Game.BaseMs = 5;
+		Game.RealCost[0] = Game.RealCost[1] = Real;
+		Game.SetCount(Real > 1 ? 150 : 300); // more would not even fit at the lowest levels
+		Game.Play(5);
+		std::vector<double> Total, Shares;
+		for (int F = 0; F < 1500; ++F)
+		{
+			Game.Step();
+			Total.push_back(Game.TotalMs / Config.TargetMs);
+			Shares.push_back(Game.Manager.BudgetShare());
+		}
+		const double Middle = Percentile(Total, 0.5), High = Percentile(Total, 0.99);
+		const double Least = Percentile(Shares, 0.05), Most = Percentile(Shares, 0.95);
+		std::printf("  real costs %.1f times the guess: frame %.0f %% of the target, 99th percentile %.0f %%, budgets between %.0f %% and %.0f %%\n",
+			Real, 100 * Middle, 100 * High, 100 * Least, 100 * Most);
+		EXPECT(High < 1.1);
+		EXPECT(Most - Least < 0.2); // no waves
+		EXPECT(Real > 1 ? Middle > 0.8 && Most < 0.7 : Least > 0.95);
+	}
+}
+
 TEST(WrongFirstGuessesAreCorrected)
 {
 	for (const double Real : {0.1, 10.0})
@@ -365,6 +423,10 @@ TEST(LevelsDoNotFlicker)
 
 TEST(RequiredLevelsHoldWhateverTheBudget)
 {
+	for (const Standard Any : {Standard::Animation, Standard::Ai, Standard::Movement, Standard::Network, Standard::Cosmetic})
+	{
+		EXPECT_EQ(DefaultChannel(Any).CombatLevel, 0); // fighting characters are as good as without a budget
+	}
 	CrowdConfig Config = Sim::ServerConfig();
 	for (int C = 0; C < Config.ChannelCount; ++C)
 	{
@@ -393,7 +455,7 @@ TEST(RequiredLevelsHoldWhateverTheBudget)
 			if (bMelee || Each.Input.Critical)
 			{
 				++InReach;
-				Broken += Game.Manager.LevelOf(Each.Id, 0) > 1 || Game.Manager.LevelOf(Each.Id, 1) > 0 || Game.Manager.LevelOf(Each.Id, 2) > 0;
+				Broken += Game.Manager.LevelOf(Each.Id, 0) > Config.Channels[0].CombatLevel || Game.Manager.LevelOf(Each.Id, 1) > 0 || Game.Manager.LevelOf(Each.Id, 2) > 0;
 			}
 			Broken += Each.Input.BestLevelChannels != 0 && Game.Manager.LevelOf(Each.Id, 1) != 0;
 		}

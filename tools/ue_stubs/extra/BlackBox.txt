@@ -1,0 +1,7 @@
+Containers/Ticker.h FTSTicker FTickerDelegate
+CoreGlobals.h GLog GErrorHist IsInGameThread
+HAL/Runnable.h FRunnable
+HAL/RunnableThread.h FRunnableThread
+Misc/CoreDelegates.h FCoreDelegates
+Misc/OutputDevice.h FOutputDevice
+Misc/OutputDeviceRedirector.h FOutputDeviceRedirector

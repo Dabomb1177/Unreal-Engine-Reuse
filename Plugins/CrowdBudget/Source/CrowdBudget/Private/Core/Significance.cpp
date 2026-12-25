@@ -8,6 +8,7 @@ namespace reuse::crowdbudget
 namespace
 {
 constexpr double FarthestCoordinate = 1e9; // cm, 10 000 km
+constexpr double UsualRadius = 90;
 
 Vec3 Minus(const Vec3& A, const Vec3& B)
 {
@@ -127,9 +128,11 @@ Significance PreparedViewer::Judge(const CharacterInput& Character, Sight& Memor
 		const double Distance = Length(To);
 		const double Closing = std::max(0.0, -Dot(Relative, To) / std::max(Distance, 1.0));
 		// Where it will be in a second counts, so that a runner is awake when it arrives.
-		const double Gap = std::max(0.0, Distance - Config.MeleeRange - Closing) / Config.NearRange;
+		// A giant reaches further than its centre suggests.
+		const double Melee = Config.MeleeRange + std::max(0.0, Radius - UsualRadius);
+		const double Gap = std::max(0.0, Distance - Melee - Closing) / Config.NearRange;
 		Out.Gameplay = static_cast<float>(1 / (1 + Gap * Gap));
-		Out.InMelee = Distance <= Config.MeleeRange;
+		Out.InMelee = Distance <= Melee;
 	}
 	Out.Gameplay = std::max(Out.Gameplay, 0.8f * Focus);
 	return Out;

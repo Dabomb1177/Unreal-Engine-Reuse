@@ -19,7 +19,7 @@ float Toward(float From, float To, float Seconds, float TimeConstant)
 float PeakHold::Update(float Value, float Seconds)
 {
 	Fast = Value > Fast ? Value : Toward(Fast, Value, Seconds, 0.15f);
-	Slow = Toward(Slow, Fast, Seconds, Fast > Slow ? 0.3f : 3.f);
+	Slow = Toward(Slow, Fast, Seconds, Fast > Slow ? 0.3f : Release);
 	return Get();
 }
 

@@ -41,6 +41,9 @@ TEST(WhatPlayersNoticeCountsMore)
 	EXPECT(Once(At(1000, 400, 0, 600)).Visual > 1.1f * Once(At(1000, 400, 600, 240)).Visual); // runs across, not away
 	EXPECT(Once(At(2500, 500, -500)).Gameplay > 1.2f * Once(At(2500, 500, 500)).Gameplay); // runs at the player
 	EXPECT(Once(At(200, 0)).InMelee && !Once(At(400, 0)).InMelee);
+	CharacterInput Giant = At(400, 0);
+	Giant.Radius = 250; // it reaches the player from there
+	EXPECT(Once(Giant).InMelee);
 	CharacterInput Zoomed = At(6000, 1000);
 	Viewer Scope;
 	Scope.TanHalfFov = 0.2;

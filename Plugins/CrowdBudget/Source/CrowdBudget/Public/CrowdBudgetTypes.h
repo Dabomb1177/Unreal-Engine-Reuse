@@ -10,7 +10,7 @@ enum class ECrowdBudgetChannel : uint8
 {
 	Animation, // how often the pose is updated
 	AI,        // how often the AI controller and its behavior tree or state tree run
-	Movement,  // how often path following and the movement component run
+	Movement,  // how often the movement component runs
 	Network,   // how often the server considers sending the character
 	Cosmetic,  // 0: all, 1: no shadow, 2: also the coarsest mesh
 	Custom1,   // the first entry of Custom Channels in the settings
@@ -57,7 +57,10 @@ struct CROWDBUDGET_API FCrowdBudgetChannelSettings
 	UPROPERTY(EditAnywhere, Category = "CrowdBudget", meta = (ClampMin = "0", Units = "ms"))
 	float BudgetMs = 1;
 
-	/** First guess for one update of an ordinary character. Corrected while playing, except for Network and Cosmetic. */
+	/**
+	 * What one update of an ordinary character costs. Animation and custom channels learn the real cost while
+	 * playing. The others need the right value here to keep to their budget.
+	 */
 	UPROPERTY(EditAnywhere, Category = "CrowdBudget", meta = (ClampMin = "0", Units = "ms"))
 	float UpdateMs = 0.02f;
 
@@ -104,15 +107,15 @@ struct CROWDBUDGET_API FCrowdBudgetChannelReport
 	UPROPERTY(BlueprintReadOnly, Category = "CrowdBudget")
 	float PlannedMs = 0;
 
-	/** What the updates in this frame took. Not known for Animation, Network and Cosmetic. */
+	/** What the updates in this frame took. Only known for custom channels. */
 	UPROPERTY(BlueprintReadOnly, Category = "CrowdBudget")
 	float MeasuredMs = 0;
 
-	/** Real cost of an update compared with Update Ms in the settings, as far as learned. */
+	/** Real cost of an update compared with Update Ms in the settings. Only learned for Animation and custom channels. */
 	UPROPERTY(BlueprintReadOnly, Category = "CrowdBudget")
 	float CostRatio = 1;
 
-	/** Longest time that a character is waiting for its next update, in seconds. */
+	/** Longest time that a character is waiting for its next update, in seconds. Animation and custom channels only. */
 	UPROPERTY(BlueprintReadOnly, Category = "CrowdBudget")
 	float LongestWait = 0;
 

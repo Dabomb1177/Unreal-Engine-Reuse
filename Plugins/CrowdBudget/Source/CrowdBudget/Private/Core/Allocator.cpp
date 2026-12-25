@@ -134,7 +134,7 @@ Allocation Allocator::Solve(std::span<Candidate> Characters, std::span<const flo
 			}
 			else
 			{
-				NearLimit.push_back({Efficiency, Extra, static_cast<std::uint32_t>(I), static_cast<std::uint8_t>(Step)});
+				NearLimit.push_back({Efficiency, Extra, Efficiency * Extra, static_cast<std::uint32_t>(I), static_cast<std::uint8_t>(Step), 0});
 			}
 		}
 	}
@@ -142,71 +142,74 @@ Allocation Allocator::Solve(std::span<Candidate> Characters, std::span<const flo
 		return A.Efficiency != B.Efficiency ? A.Efficiency > B.Efficiency
 			: A.Character != B.Character ? A.Character < B.Character : A.Step < B.Step;
 	});
-	Taken.clear();
-	int Exchanges = 0;
-	for (const Upgrade& Each : NearLimit)
-	{
-		if (Rung[Each.Character] == Each.Step
-			&& (Result.Cost + Each.Cost <= Budget || (++Exchanges <= MostExchanges && MakeRoom(Each, Result.Cost, Budget))))
-		{
-			++Rung[Each.Character];
-			Result.Cost += Each.Cost;
-			Taken.push_back(Each);
-		}
-	}
 	for (std::size_t I = 0; I < Characters.size(); ++I)
 	{
 		Characters[I].Chosen = LadderOf(Characters[I]).Level[Rung[I]];
 	}
-
-	// What is left may still pay for a level that is not on the ladder.
-	for (std::size_t N = 0; N < std::min<std::size_t>(NearLimit.size(), 2 * EnoughNearLimit); ++N)
+	Taken.clear();
+	int Exchanges = 0;
+	for (Upgrade Next : NearLimit)
 	{
-		Candidate& Each = Characters[NearLimit[N].Character];
-		for (int L = Each.Best; L < Each.Chosen; ++L)
+		Candidate& Each = Characters[Next.Character];
+		const int From = LadderOf(Each).Level[Next.Step];
+		int To = LadderOf(Each).Level[Next.Step + 1];
+		if (Each.Chosen != From)
 		{
-			const double Extra = double(Each.Weight) * (FrameCost[L] - FrameCost[Each.Chosen]);
-			if (Result.Cost + Extra <= Budget)
-			{
-				Each.Chosen = static_cast<std::uint8_t>(L);
-				Result.Cost += Extra;
-			}
+			continue; // the step before this one was not taken
+		}
+		// When the step is too expensive, a level in between comes before the upgrades of less important
+		// characters.
+		while (To < From && Result.Cost + Next.Cost > Budget
+			&& (++Exchanges > MostExchanges || !MakeRoom(Next, Characters, Result.Cost, Budget)))
+		{
+			++To;
+			Next.Cost = Each.Weight * (FrameCost[To] - FrameCost[From]);
+			Next.Gain = Each.Value * (Quality[To] - Quality[From]) * (To >= Each.Current ? Each.Keep : 1.f);
+		}
+		if (To < From)
+		{
+			Next.Before = Each.Chosen;
+			Each.Chosen = static_cast<std::uint8_t>(To);
+			Result.Cost += Next.Cost;
+			Taken.push_back(Next);
 		}
 	}
 	return Result;
 }
 
-bool Allocator::MakeRoom(const Upgrade& For, double& Cost, double Budget)
+bool Allocator::MakeRoom(const Upgrade& For, std::span<Candidate> Characters, double& Cost, double Budget)
 {
-	// Upgrades of one character were taken in order, so from the back its best one comes first.
-	const double Gain = double(For.Efficiency) * For.Cost;
+	// Upgrades of one character were taken in order, so from the back its last one comes first.
 	double Freed = 0;
 	double Lost = 0;
 	std::size_t From = Taken.size();
-	while (Cost - Freed + For.Cost > Budget && Lost < Gain && From > 0)
+	while (Cost - Freed + For.Cost > Budget && Lost < For.Gain && From > 0)
 	{
 		const Upgrade& Each = Taken[--From];
 		if (Each.Character != For.Character)
 		{
 			Freed += Each.Cost;
-			Lost += double(Each.Efficiency) * Each.Cost;
+			Lost += Each.Gain;
 		}
 	}
-	if (Cost - Freed + For.Cost > Budget || Lost >= Gain)
+	if (Cost - Freed + For.Cost > Budget || Lost >= For.Gain)
 	{
 		return false;
 	}
 	Cost -= Freed;
 	std::size_t Kept = From;
-	for (; From < Taken.size(); ++From)
+	for (std::size_t I = Taken.size(); I-- > From;)
 	{
-		if (Taken[From].Character == For.Character)
+		if (Taken[I].Character != For.Character)
 		{
-			Taken[Kept++] = Taken[From];
+			Characters[Taken[I].Character].Chosen = Taken[I].Before;
 		}
-		else
+	}
+	for (std::size_t I = From; I < Taken.size(); ++I)
+	{
+		if (Taken[I].Character == For.Character)
 		{
-			--Rung[Taken[From].Character];
+			Taken[Kept++] = Taken[I];
 		}
 	}
 	Taken.resize(Kept);

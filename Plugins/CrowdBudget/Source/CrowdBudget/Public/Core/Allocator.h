@@ -55,13 +55,15 @@ private:
 	{
 		float Efficiency = 0;
 		float Cost = 0;
+		float Gain = 0;
 		std::uint32_t Character = 0;
 		std::uint8_t Step = 0;
+		std::uint8_t Before = 0; // the level it had before the upgrade was taken
 	};
 
 	const Ladder& LadderOf(const Candidate& Each) const { return Ladders[Each.Best][Each.Worst]; }
 	/** Takes back less valuable upgrades when that pays for a more valuable one. */
-	bool MakeRoom(const Upgrade& For, double& Cost, double Budget);
+	bool MakeRoom(const Upgrade& For, std::span<Candidate> Characters, double& Cost, double Budget);
 
 	std::array<std::array<Ladder, MaxLevels>, MaxLevels> Ladders;
 	std::vector<double> BucketCost;

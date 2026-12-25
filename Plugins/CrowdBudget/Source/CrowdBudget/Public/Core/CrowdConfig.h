@@ -22,6 +22,8 @@ enum class Work : std::uint8_t
 {
 	Timed,    // the host runs the updates in Runs() one by one and reports the time of each
 	Shared,   // the host only passes on the decision; the time shows up in the rest of the frame
+	Paced,    // the engine runs the updates at the interval of the level; the time shows up in the rest
+	          // of the frame, and only the total of it can be corrected
 	LevelOnly // the host only applies the level; the configured cost is used as it is
 };
 
@@ -41,7 +43,7 @@ struct ChannelConfig
 
 struct SignificanceConfig
 {
-	float MeleeRange = 300;      // cm between centres
+	float MeleeRange = 300;      // cm between centres, more for a character larger than usual
 	float NearRange = 1500;      // cm at which closeness counts half
 	float HalfSize = 0.05f;      // share of half the screen at which size counts half
 	float UnseenShare = 0.1f;    // what is left of the visual value when nobody sees the character

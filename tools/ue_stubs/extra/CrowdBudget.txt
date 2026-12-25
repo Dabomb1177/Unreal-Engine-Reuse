@@ -3,3 +3,4 @@ Engine/EngineBaseTypes.h ELevelTick FTickFunction
 GameFramework/DefaultPawn.h ADefaultPawn
 GameFramework/FloatingPawnMovement.h UFloatingPawnMovement
 GameFramework/PawnMovementComponent.h UPawnMovementComponent
+GameFramework/WorldSettings.h AWorldSettings
