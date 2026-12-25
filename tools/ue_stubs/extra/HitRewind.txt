@@ -1,0 +1,3 @@
+# Physics assets, for automatic hit shapes.
+PhysicsEngine/PhysicsAsset.h UPhysicsAsset
+PhysicsEngine/SkeletalBodySetup.h USkeletalBodySetup FKSphylElem FKSphereElem FKBoxElem FKConvexElem

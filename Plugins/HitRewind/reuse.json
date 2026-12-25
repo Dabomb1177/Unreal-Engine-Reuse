@@ -1,7 +1,7 @@
 {
 	"name": "HitRewind",
-	"summary": "Fair online shooting: hits are judged by what the shooter saw, and impossible shots are refused.",
-	"multiplayer": "TODO: say what the server owns, what clients may ask for, and what they see",
-	"tags": [],
+	"summary": "Lag-compensated hits for guns, shotguns, projectiles and melee: the server judges each shot by what the shooter saw and refuses impossible ones.",
+	"multiplayer": "The server owns hits, damage, ammunition, spread and the history of where every target was. A client asks to fire one numbered shot; the server validates it, rewinds, deals the damage and answers with the hits or the reason for refusing. The shooter sees a predicted shot at once and the decision one round trip later. Other clients get an unreliable event for effects. Late joiners need nothing: ammunition, permission to fire and whether a target can be hit are replicated properties.",
+	"tags": ["shooting", "melee", "projectiles", "lag compensation", "hit detection", "anti-cheat", "multiplayer", "server authority"],
 	"requires": []
 }
