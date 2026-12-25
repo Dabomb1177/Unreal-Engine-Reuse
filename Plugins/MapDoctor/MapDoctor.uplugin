@@ -3,7 +3,7 @@
 	"Version": 1,
 	"VersionName": "0.1.0",
 	"FriendlyName": "MapDoctor",
-	"Description": "Walks every route on a map and reports where AI gets stuck, why, and what to change.",
+	"Description": "Finds every place on a map where AI gets stuck, why, and what to change with numbers. Runs unattended over one map or a folder and writes JSON and Markdown.",
 	"Category": "Reuse",
 	"CanContainContent": true,
 	"Modules": [

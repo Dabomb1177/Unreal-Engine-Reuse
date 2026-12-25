@@ -1,7 +1,7 @@
 {
 	"name": "MapDoctor",
-	"summary": "Walks every route on a map and reports where AI gets stuck, why, and what to change.",
-	"multiplayer": "TODO: say what the server owns, what clients may ask for, and what they see",
-	"tags": [],
+	"summary": "Finds every place on a map where AI gets stuck, why, and what to change with numbers. Runs unattended over one map or a folder and writes JSON and Markdown.",
+	"multiplayer": "A development tool. The server examines the map and walks the routes. Clients can start nothing, and the plugin replicates nothing.",
+	"tags": ["ai", "navigation", "navmesh", "stuck", "stairs", "collision", "maps", "level design", "testing", "automation", "report", "zombies"],
 	"requires": []
 }

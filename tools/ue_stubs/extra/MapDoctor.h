@@ -3,7 +3,6 @@
 // itself, a macro replaces the missing member by one of the same type.
 #pragma once
 
-namespace ENavigationDataResolution { enum Type : int { Low, Default, High, Invalid }; } // enum class : uint8 in the engine
 
 struct FCollisionResponseContainer { };
 struct FStubCollisionResponseParams : public FCollisionResponseParams { FStubCollisionResponseParams(ECollisionResponse = ECR_Block); FStubCollisionResponseParams(const FCollisionResponseContainer&); };
