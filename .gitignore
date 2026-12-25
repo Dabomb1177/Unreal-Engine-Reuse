@@ -1,0 +1,14 @@
+Binaries/
+Build/
+DerivedDataCache/
+Intermediate/
+Saved/
+.vs/
+.idea/
+.vscode/
+*.sln
+*.slnx
+*.vcxproj*
+*.xcworkspace
+__pycache__/
+.pytest_cache/

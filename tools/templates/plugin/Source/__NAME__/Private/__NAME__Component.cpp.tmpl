@@ -1,0 +1,37 @@
+#include "__NAME__Component.h"
+
+#include "GameFramework/Actor.h"
+#include "Net/UnrealNetwork.h"
+
+U__NAME__Component::U__NAME__Component()
+{
+	PrimaryComponentTick.bCanEverTick = false;
+	SetIsReplicatedByDefault(true);
+}
+
+bool U__NAME__Component::SetValue(int32 NewValue)
+{
+	const AActor* Owner = GetOwner();
+	if (!Owner || !Owner->HasAuthority())
+	{
+		return false;
+	}
+	if (NewValue != Value)
+	{
+		const int32 OldValue = Value;
+		Value = NewValue;
+		OnRep_Value(OldValue); // Unreal calls this on clients only, so the server calls it itself.
+	}
+	return true;
+}
+
+void U__NAME__Component::OnRep_Value(int32 OldValue)
+{
+	OnValueChanged.Broadcast(OldValue, Value);
+}
+
+void U__NAME__Component::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+	DOREPLIFETIME(U__NAME__Component, Value);
+}

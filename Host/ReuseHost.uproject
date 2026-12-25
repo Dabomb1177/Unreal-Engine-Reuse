@@ -1,0 +1,17 @@
+{
+	"FileVersion": 3,
+	"EngineAssociation": "5.9",
+	"Category": "",
+	"Description": "Builds and tests the plugins in ../Plugins. Not a game.",
+	"Modules": [
+		{
+			"Name": "ReuseHost",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	],
+	"AdditionalPluginDirectories": [
+		"../Plugins"
+	],
+	"Plugins": []
+}
