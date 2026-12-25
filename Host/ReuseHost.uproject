@@ -13,5 +13,58 @@
 	"AdditionalPluginDirectories": [
 		"../Plugins"
 	],
-	"Plugins": []
+	"Plugins": [
+		{
+			"Name": "HordeNav",
+			"Enabled": true
+		},
+		{
+			"Name": "AntiStuck",
+			"Enabled": true
+		},
+		{
+			"Name": "MapDoctor",
+			"Enabled": true
+		},
+		{
+			"Name": "RoundDirector",
+			"Enabled": true
+		},
+		{
+			"Name": "ArenaEconomy",
+			"Enabled": true
+		},
+		{
+			"Name": "HitRewind",
+			"Enabled": true
+		},
+		{
+			"Name": "TacticalAI",
+			"Enabled": true
+		},
+		{
+			"Name": "WorldPersist",
+			"Enabled": true
+		},
+		{
+			"Name": "QuestGraph",
+			"Enabled": true
+		},
+		{
+			"Name": "PlaytestBots",
+			"Enabled": true
+		},
+		{
+			"Name": "LivingWorld",
+			"Enabled": true
+		},
+		{
+			"Name": "BlackBox",
+			"Enabled": true
+		},
+		{
+			"Name": "CrowdBudget",
+			"Enabled": true
+		}
+	]
 }

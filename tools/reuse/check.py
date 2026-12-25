@@ -103,6 +103,38 @@ def check_header(path, text, show):
     return problems
 
 
+ENGINE_NAME = re.compile(r"\b(UCLASS|USTRUCT|UENUM|UPROPERTY|UFUNCTION|UE_LOG|TArray|TMap|TSet|FString|FName|"
+                         r"FVector|FMath|UObject|AActor|UWorld|CoreMinimal)\b")
+NONDETERMINISTIC = re.compile(r"\b(std::rand|srand|random_device|uniform_\w+_distribution|"
+                              r"normal_distribution|system_clock|steady_clock|high_resolution_clock)\b")
+
+
+def check_core(folder: Path, show):
+    """Cores must stay free of Unreal, so they can be compiled and tested without it."""
+    problems, found = [], False
+    for part in ("Public", "Private"):
+        for path in sorted((folder / "Source").glob(f"*/{part}/Core/**/*")):
+            if path.suffix not in (".h", ".cpp"):
+                continue
+            found = True
+            raw = path.read_text(encoding="utf-8-sig", errors="replace")
+            text = strip_comments(raw)
+            for m in re.finditer(r'^\s*#include\s+"([^"]+)"', raw, re.M):
+                if not m.group(1).startswith("Core/"):
+                    problems.append(problem(f'core code includes "{m.group(1)}"; only <standard> headers and '
+                                            '"Core/..." are allowed', file=show(path),
+                                            line=line_of(raw, m.start(1)), code="COR001"))
+            for pattern, why, code in ((ENGINE_NAME, "is an Unreal name", "COR002"),
+                                       (NONDETERMINISTIC, "makes results differ between runs", "COR003")):
+                m = pattern.search(text)
+                if m:
+                    problems.append(problem(f"core code uses {m.group(1)}, which {why}", file=show(path),
+                                            line=line_of(text, m.start()), code=code))
+    if found and not list((folder / "CoreTests").glob("*.cpp")):
+        problems.append(problem("plugin has a core but no CoreTests/*.cpp", file=show(folder), code="COR004"))
+    return problems
+
+
 def check_plugin(repo, folder: Path):
     name, show = folder.name, repo.show
     problems = []
@@ -166,6 +198,7 @@ def check_plugin(repo, folder: Path):
             problems += check_header(path, raw, show)
         has_test |= "AUTOMATION_TEST" in text and f'"Reuse.{name}.' in raw
     problems += check_replication(headers, sources, show)
+    problems += check_core(folder, show)
     if not has_test:
         problems.append(problem(f'no automation test named "Reuse.{name}.<Something>"',
                                 file=show(folder), code="TST001"))

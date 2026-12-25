@@ -8,8 +8,10 @@ import sys
 from .build import build, resolve_project
 from .check import check
 from .common import OK, UNUSABLE, Repo, ReuseError
+from .coretest import core_test
 from .engine import find_engine
 from .plugins import install, list_plugins, new_plugin
+from .syntax import syntax
 from .testrun import test
 
 
@@ -54,6 +56,15 @@ def parser():
     c = sub.add_parser("check", help="static checks; needs no engine")
     c.add_argument("plugins", nargs="*")
     c.set_defaults(run=lambda r, a: check(r, a.plugins))
+
+    c = sub.add_parser("core-test", help="compile and test the engine-free cores; needs no engine")
+    c.add_argument("plugins", nargs="*")
+    c.add_argument("--timeout", type=int, default=300, help="seconds for each test program")
+    c.set_defaults(run=lambda r, a: core_test(r, a.plugins, a.timeout))
+
+    c = sub.add_parser("syntax", help="check the Unreal layer against stand-in headers; needs no engine")
+    c.add_argument("plugins", nargs="*")
+    c.set_defaults(run=lambda r, a: syntax(r, a.plugins))
 
     c = engine_args(sub.add_parser("build", help="compile a project's editor target"))
     c.add_argument("--target", help="default: <Project>Editor")

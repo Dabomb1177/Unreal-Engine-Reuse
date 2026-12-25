@@ -34,7 +34,8 @@ def new_plugin(repo, name: str, summary: str):
         raise ReuseError(f"{repo.show(target)} already exists")
     if not summary.strip() or any(c in summary for c in '"\\\n'):
         raise ReuseError("--summary must be one line without quotes or backslashes")
-    tokens = {"__NAME__": name, "__UPPER__": name.upper(), "__SUMMARY__": summary.strip()}
+    tokens = {"__NAME__": name, "__UPPER__": name.upper(), "__LOWER__": name.lower(),
+              "__SUMMARY__": summary.strip()}
 
     def fill(text):
         for token, value in tokens.items():

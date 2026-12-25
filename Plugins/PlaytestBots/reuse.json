@@ -1,0 +1,7 @@
+{
+	"name": "PlaytestBots",
+	"summary": "Bots that play the game unattended and report stuck spots, exploits, unreachable areas and unfair fights.",
+	"multiplayer": "TODO: say what the server owns, what clients may ask for, and what they see",
+	"tags": [],
+	"requires": []
+}

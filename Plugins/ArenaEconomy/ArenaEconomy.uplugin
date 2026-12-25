@@ -1,0 +1,17 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1.0",
+	"FriendlyName": "ArenaEconomy",
+	"Description": "Points, doors, wall buys, random boxes, perks and upgrades, with every purchase decided by the server.",
+	"Category": "Reuse",
+	"CanContainContent": true,
+	"Modules": [
+		{
+			"Name": "ArenaEconomy",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	],
+	"Plugins": []
+}

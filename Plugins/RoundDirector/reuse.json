@@ -1,0 +1,7 @@
+{
+	"name": "RoundDirector",
+	"summary": "Runs round-based survival: spawn budgets, spawn locations, pacing and difficulty for one or many players.",
+	"multiplayer": "TODO: say what the server owns, what clients may ask for, and what they see",
+	"tags": [],
+	"requires": []
+}

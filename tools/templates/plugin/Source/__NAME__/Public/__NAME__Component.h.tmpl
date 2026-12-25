@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Components/ActorComponent.h"
+#include "Core/__NAME__Core.h"
 #include "CoreMinimal.h"
 #include "__NAME__Component.generated.h"
 
@@ -29,6 +30,8 @@ public:
 	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
 
 private:
+	reuse::__LOWER__::BoundedValue Rules{0, 100};
+
 	UPROPERTY(ReplicatedUsing = OnRep_Value)
 	int32 Value = 0;
 

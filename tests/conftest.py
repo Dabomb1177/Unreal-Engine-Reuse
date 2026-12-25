@@ -22,7 +22,8 @@ def repo(tmp_path):
     root = tmp_path / "My Repo"
     shutil.copytree(ROOT / "Host", root / "Host",
                     ignore=shutil.ignore_patterns("Binaries", "Intermediate", "Saved"))
-    shutil.copytree(ROOT / "tools" / "templates", root / "tools" / "templates")
+    for name in ("templates", "coretest", "ue_stubs"):
+        shutil.copytree(ROOT / "tools" / name, root / "tools" / name)
     host = root / "Host" / "ReuseHost.uproject"
     data = json.loads(host.read_text())
     data["Plugins"] = []

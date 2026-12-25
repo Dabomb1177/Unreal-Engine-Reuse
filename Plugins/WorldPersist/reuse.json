@@ -1,0 +1,7 @@
+{
+	"name": "WorldPersist",
+	"summary": "Saves everything players change, survives crashes and game updates, and brings late joiners up to date.",
+	"multiplayer": "TODO: say what the server owns, what clients may ask for, and what they see",
+	"tags": [],
+	"requires": []
+}

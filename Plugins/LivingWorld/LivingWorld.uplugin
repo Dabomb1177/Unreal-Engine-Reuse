@@ -1,0 +1,17 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1.0",
+	"FriendlyName": "LivingWorld",
+	"Description": "Factions that hold territory, trade, remember grudges and act on their own while players are elsewhere.",
+	"Category": "Reuse",
+	"CanContainContent": true,
+	"Modules": [
+		{
+			"Name": "LivingWorld",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	],
+	"Plugins": []
+}

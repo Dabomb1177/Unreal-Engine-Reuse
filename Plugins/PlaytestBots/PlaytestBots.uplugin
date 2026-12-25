@@ -1,0 +1,17 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1.0",
+	"FriendlyName": "PlaytestBots",
+	"Description": "Bots that play the game unattended and report stuck spots, exploits, unreachable areas and unfair fights.",
+	"Category": "Reuse",
+	"CanContainContent": true,
+	"Modules": [
+		{
+			"Name": "PlaytestBots",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	],
+	"Plugins": []
+}

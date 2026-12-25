@@ -1,0 +1,111 @@
+# Engine headers the stand-ins cover, each followed by the types that need it included.
+CoreMinimal.h
+Algo/AllOf.h
+Algo/AnyOf.h
+Algo/Sort.h
+AIController.h AAIController
+Animation/AnimInstance.h
+Animation/AnimMontage.h
+BehaviorTree/BlackboardComponent.h UBlackboardComponent
+BrainComponent.h UBrainComponent
+CollisionQueryParams.h
+CollisionShape.h
+Components/ActorComponent.h
+Components/BoxComponent.h UBoxComponent
+Components/CapsuleComponent.h UCapsuleComponent
+Components/PrimitiveComponent.h
+Components/SceneComponent.h
+Components/SkeletalMeshComponent.h USkeletalMeshComponent
+Components/SphereComponent.h USphereComponent
+Components/StaticMeshComponent.h UStaticMeshComponent
+Containers/Array.h
+Containers/ArrayView.h
+Containers/Map.h
+Containers/UnrealString.h
+Curves/CurveFloat.h UCurveFloat
+DetourCrowdAIController.h ADetourCrowdAIController
+Dom/JsonObject.h FJsonObject
+Dom/JsonValue.h FJsonValueString FJsonValueNumber FJsonValueObject
+DrawDebugHelpers.h DrawDebugLine DrawDebugSphere DrawDebugBox DrawDebugString DrawDebugPoint DrawDebugDirectionalArrow DrawDebugCapsule
+Engine/DataAsset.h UDataAsset UPrimaryDataAsset
+Engine/DataTable.h UDataTable FTableRowBase
+Engine/DeveloperSettings.h UDeveloperSettings
+Engine/Engine.h GEngine
+Engine/EngineTypes.h
+Engine/GameInstance.h UGameInstance
+Engine/HitResult.h
+Engine/Level.h ULevel
+Engine/NetSerialization.h
+Engine/OverlapResult.h FOverlapResult
+Engine/World.h UWorld GetWorld
+EngineUtils.h TActorIterator TActorRange
+GameFramework/Actor.h AActor
+GameFramework/Character.h ACharacter
+GameFramework/CharacterMovementComponent.h UCharacterMovementComponent
+GameFramework/Controller.h AController
+GameFramework/DamageType.h UDamageType
+GameFramework/GameMode.h AGameMode
+GameFramework/GameModeBase.h AGameModeBase FGameModeEvents
+GameFramework/GameState.h AGameState
+GameFramework/GameStateBase.h AGameStateBase
+GameFramework/Info.h AInfo
+GameFramework/Pawn.h APawn
+GameFramework/PlayerController.h APlayerController
+GameFramework/PlayerStart.h APlayerStart
+GameFramework/PlayerState.h APlayerState
+GameFramework/SaveGame.h USaveGame
+GameFramework/Volume.h AVolume
+GameplayTagContainer.h FGameplayTag FGameplayTagContainer
+HAL/CriticalSection.h
+HAL/FileManager.h IFileManager
+HAL/IConsoleManager.h TAutoConsoleVariable FAutoConsoleCommandWithWorldAndArgs
+HAL/PlatformTime.h
+Kismet/BlueprintFunctionLibrary.h UBlueprintFunctionLibrary
+Kismet/GameplayStatics.h UGameplayStatics
+Logging/LogMacros.h
+Math/RandomStream.h
+Misc/App.h FApp
+Misc/AutomationTest.h FAutomationTestBase
+Misc/CommandLine.h FCommandLine
+Misc/Crc.h
+Misc/DateTime.h
+Misc/FileHelper.h FFileHelper
+Misc/Guid.h
+Misc/Parse.h FParse
+Misc/Paths.h FPaths
+Misc/ScopeLock.h FScopeLock
+Modules/ModuleManager.h IMPLEMENT_MODULE FDefaultModuleImpl
+NavFilters/NavigationQueryFilter.h UNavigationQueryFilter
+NavMesh/NavMeshBoundsVolume.h ANavMeshBoundsVolume
+NavMesh/RecastNavMesh.h ARecastNavMesh
+NavigationData.h FNavigationPath
+NavigationPath.h UNavigationPath
+NavigationSystem.h UNavigationSystemV1
+Navigation/CrowdFollowingComponent.h UCrowdFollowingComponent
+Navigation/PathFollowingComponent.h UPathFollowingComponent
+Net/Core/PushModel/PushModel.h MARK_PROPERTY_DIRTY_FROM_NAME
+Net/Serialization/FastArraySerializer.h FFastArraySerializer
+Net/UnrealNetwork.h DOREPLIFETIME DOREPLIFETIME_CONDITION DOREPLIFETIME_WITH_PARAMS_FAST
+Serialization/JsonReader.h TJsonReaderFactory
+Serialization/JsonSerializer.h FJsonSerializer
+Serialization/JsonWriter.h TJsonWriterFactory
+Serialization/MemoryReader.h FMemoryReader
+Serialization/MemoryWriter.h FMemoryWriter
+Serialization/ObjectAndNameAsStringProxyArchive.h FObjectAndNameAsStringProxyArchive
+Stats/Stats.h
+Subsystems/EngineSubsystem.h UEngineSubsystem
+Subsystems/GameInstanceSubsystem.h UGameInstanceSubsystem
+Subsystems/WorldSubsystem.h UWorldSubsystem UTickableWorldSubsystem
+Templates/SubclassOf.h
+Templates/SharedPointer.h
+Templates/UniquePtr.h
+TimerManager.h FTimerManager GetTimerManager GetWorldTimerManager
+UObject/Interface.h UInterface
+UObject/Object.h
+UObject/ObjectKey.h TObjectKey
+UObject/ObjectMacros.h
+UObject/ObjectPtr.h
+UObject/SoftObjectPtr.h
+UObject/StrongObjectPtr.h
+UObject/UObjectGlobals.h
+UObject/WeakObjectPtr.h

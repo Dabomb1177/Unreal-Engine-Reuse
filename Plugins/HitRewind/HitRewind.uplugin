@@ -1,0 +1,17 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1.0",
+	"FriendlyName": "HitRewind",
+	"Description": "Fair online shooting: hits are judged by what the shooter saw, and impossible shots are refused.",
+	"Category": "Reuse",
+	"CanContainContent": true,
+	"Modules": [
+		{
+			"Name": "HitRewind",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	],
+	"Plugins": []
+}

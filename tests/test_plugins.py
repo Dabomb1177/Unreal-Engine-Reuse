@@ -26,7 +26,7 @@ def test_new_plugin_leaves_no_template_tokens(cmd, repo):
     for file in out["files"]:
         assert "__" not in file and ".tmpl" not in file
         text = (repo.root / file).read_text()
-        assert not any(t in text for t in ("__NAME__", "__UPPER__", "__SUMMARY__"))
+        assert not any(t in text for t in ("__NAME__", "__UPPER__", "__LOWER__", "__SUMMARY__"))
     assert "class SAVEGAMES_API USaveGamesComponent" in \
         (repo.plugins_dir / "SaveGames/Source/SaveGames/Public/SaveGamesComponent.h").read_text()
     assert json.loads(repo.host.read_text())["Plugins"] == [{"Name": "SaveGames", "Enabled": True}]

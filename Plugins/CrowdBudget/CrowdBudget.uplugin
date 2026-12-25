@@ -1,0 +1,17 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1.0",
+	"FriendlyName": "CrowdBudget",
+	"Description": "Keeps frame rate steady with hundreds of characters by spending detail only where players notice it.",
+	"Category": "Reuse",
+	"CanContainContent": true,
+	"Modules": [
+		{
+			"Name": "CrowdBudget",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	],
+	"Plugins": []
+}

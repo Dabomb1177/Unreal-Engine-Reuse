@@ -1,0 +1,7 @@
+{
+	"name": "HordeNav",
+	"summary": "Hundreds of zombies share one route calculation, take several ways in and flow through doors and stairs without jamming.",
+	"multiplayer": "TODO: say what the server owns, what clients may ask for, and what they see",
+	"tags": [],
+	"requires": []
+}

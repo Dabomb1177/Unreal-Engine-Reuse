@@ -12,3 +12,4 @@ Saved/
 *.xcworkspace
 __pycache__/
 .pytest_cache/
+.coretest/

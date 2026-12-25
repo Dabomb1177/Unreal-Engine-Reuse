@@ -1,0 +1,7 @@
+{
+	"name": "TacticalAI",
+	"summary": "Enemies that plan, share what they know, fight as a squad and read cover and flank routes from any map.",
+	"multiplayer": "TODO: say what the server owns, what clients may ask for, and what they see",
+	"tags": [],
+	"requires": []
+}

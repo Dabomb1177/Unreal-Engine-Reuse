@@ -1,0 +1,7 @@
+{
+	"name": "LivingWorld",
+	"summary": "Factions that hold territory, trade, remember grudges and act on their own while players are elsewhere.",
+	"multiplayer": "TODO: say what the server owns, what clients may ask for, and what they see",
+	"tags": [],
+	"requires": []
+}

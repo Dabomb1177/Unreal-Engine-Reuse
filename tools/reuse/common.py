@@ -1,12 +1,20 @@
 """Shared result type, repository paths and small file helpers."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
+import subprocess
 import tempfile
+import time
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Windows, where nothing here starts compilers itself
+    fcntl = None
 
 REPO = Path(__file__).resolve().parents[2]
 MAX_PROBLEMS = 20
@@ -104,6 +112,36 @@ def tree_hash(root: Path) -> str:
     for rel, path in source_files(root):
         digest.update(f"{rel}\0{file_hash(path)}\n".encode())
     return digest.hexdigest()
+
+
+@contextlib.contextmanager
+def cpu_slot():
+    """Hold one of as many machine-wide slots as there are processors.
+
+    Many agents compile at the same time; without this they would overload the machine.
+    """
+    if fcntl is None:
+        yield
+        return
+    folder = Path(tempfile.gettempdir()) / f"reuse-cpu-slots-{os.getuid()}"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    while True:
+        for i in range(os.cpu_count() or 1):
+            with open(folder / str(i), "w") as slot:
+                try:
+                    fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    continue
+                yield
+                return
+        time.sleep(0.05)
+
+
+def run_tool(command, **options):
+    """Run a compiler or a test program in a processor slot, capturing its output."""
+    with cpu_slot():
+        return subprocess.run([str(c) for c in command], capture_output=True, text=True,
+                              errors="replace", **options)
 
 
 PLUGIN_NAME = re.compile(r"[A-Z][A-Za-z0-9]{2,39}")

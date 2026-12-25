@@ -1,0 +1,7 @@
+{
+	"name": "AntiStuck",
+	"summary": "Add one component to any AI character and it notices when it is stuck, works out why and frees itself.",
+	"multiplayer": "TODO: say what the server owns, what clients may ask for, and what they see",
+	"tags": [],
+	"requires": []
+}

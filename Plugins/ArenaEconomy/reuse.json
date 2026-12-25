@@ -1,0 +1,7 @@
+{
+	"name": "ArenaEconomy",
+	"summary": "Points, doors, wall buys, random boxes, perks and upgrades, with every purchase decided by the server.",
+	"multiplayer": "TODO: say what the server owns, what clients may ask for, and what they see",
+	"tags": [],
+	"requires": []
+}

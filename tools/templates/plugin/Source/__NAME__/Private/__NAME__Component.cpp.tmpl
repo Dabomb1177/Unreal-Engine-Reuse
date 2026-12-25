@@ -16,10 +16,10 @@ bool U__NAME__Component::SetValue(int32 NewValue)
 	{
 		return false;
 	}
-	if (NewValue != Value)
+	if (Rules.Set(NewValue))
 	{
 		const int32 OldValue = Value;
-		Value = NewValue;
+		Value = Rules.Get();
 		OnRep_Value(OldValue); // Unreal calls this on clients only, so the server calls it itself.
 	}
 	return true;

@@ -1,0 +1,95 @@
+"""core-test and syntax, on a generated plugin and on deliberate mistakes."""
+import shutil
+
+import pytest
+
+pytestmark = pytest.mark.skipif(not (shutil.which("clang++") and shutil.which("g++")),
+                                reason="needs clang++ and g++")
+
+HEADER = "Source/Demo/Public/DemoComponent.h"
+SOURCE = "Source/Demo/Private/DemoComponent.cpp"
+CORE = "Source/Demo/Private/Core/DemoCore.cpp"
+CORE_TESTS = "CoreTests/DemoCoreTests.cpp"
+
+
+@pytest.fixture
+def demo(cmd, repo):
+    assert cmd("new-plugin", "Demo", "--summary", "A demo plugin.")[0] == 0
+    return repo.plugins_dir / "Demo"
+
+
+def edit(path, old, new):
+    text = path.read_text()
+    assert old in text
+    path.write_text(text.replace(old, new))
+
+
+def messages(result):
+    return " | ".join(p["message"] for p in result["plugins"][0].get("problems", []))
+
+
+def test_generated_plugin_passes(cmd, demo):
+    code, out = cmd("core-test")
+    assert code == 0, out
+    assert out["plugins"][0]["optimized"]["passed"] == out["plugins"][0]["sanitized"]["passed"] == 2
+    code, out = cmd("syntax")
+    assert code == 0, out
+
+
+@pytest.mark.parametrize("file, old, new, expected", [
+    (CORE_TESTS, "EXPECT_EQ(Value.Get(), 10)", "EXPECT_EQ(Value.Get(), 11)", "Value.Get() is 10, expected 11"),
+    (CORE, "Value = Clamped;", "Value = Clampd;", "Clampd"),
+    (CORE, "Value = Clamped;", "Value = PI;", "IS_A_MACRO_IN_UNREAL"),
+])
+def test_core_mistakes_are_reported(cmd, demo, file, old, new, expected):
+    edit(demo / file, old, new)
+    code, out = cmd("core-test")
+    assert code == 1 and expected in messages(out)
+
+
+def test_sanitizers_catch_memory_errors(cmd, demo):
+    edit(demo / CORE_TESTS, "TEST(StaysInRange)\n{",
+         "TEST(StaysInRange)\n{\n\tstd::vector<int> V(3);\n\tvolatile int I = 3;\n\tV.data()[I] = 1;")
+    code, out = cmd("core-test")
+    assert code == 1 and "sanitized tests crashed" in out["plugins"][0]["summary"]
+
+
+def test_hanging_core_test_is_stopped(cmd, demo):
+    edit(demo / CORE_TESTS, "TEST(StaysInRange)\n{", "TEST(StaysInRange)\n{\n\tfor (volatile int I = 0;; I = I + 1) { }")
+    code, out = cmd("core-test", "--timeout", "2")
+    assert code == 1 and "stopped after 2 s" in out["plugins"][0]["summary"]
+    assert out["plugins"][0]["log_tail"] == ["RUN StaysInRange"]
+
+
+@pytest.mark.parametrize("file, old, new, expected", [
+    (SOURCE, "Rules.Set(NewValue)", "Rules.Sett(NewValue)", "Sett"),
+    (SOURCE, "::SetValue(int32 NewValue)", "::SetValue(float NewValue)", "does not match any declaration"),
+    (SOURCE, '#include "GameFramework/Actor.h"\n', "", "uses AActor without"),
+    (SOURCE, '#include "GameFramework/Actor.h"', '#include "GameFramework/Actr.h"', "unknown engine header"),
+    (SOURCE, "OnRep_Value(OldValue); //", 'UE_LOG(LogTemp, Log, TEXT("%s"), GetName()); //', "pass *String"),
+])
+def test_unreal_layer_mistakes_are_reported(cmd, demo, file, old, new, expected):
+    edit(demo / file, old, new)
+    code, out = cmd("syntax")
+    assert code == 1 and expected in messages(out)
+
+
+def test_rpc_implementations_are_declared(cmd, demo):
+    edit(demo / HEADER, "private:\n", "private:\n\tUFUNCTION(Server, Reliable, WithValidation)\n\tvoid ServerAsk(int32 Amount);\n\n")
+    with open(demo / SOURCE, "a") as f:
+        f.write("\nvoid UDemoComponent::ServerAsk_Implementation(int32 Amount) { SetValue(Amount); }\n"
+                "bool UDemoComponent::ServerAsk_Validate(int32 Amount) { return Amount > 0; }\n")
+    code, out = cmd("syntax")
+    assert code == 0, out
+    edit(demo / SOURCE, "ServerAsk_Implementation(int32 Amount)", "ServerAsk_Implementation(FString Amount)")
+    assert cmd("syntax")[0] == 1
+
+
+@pytest.mark.parametrize("line, expected", [
+    ('#include "CoreMinimal.h"', "COR001"), ("// FVector in a comment is fine\nFVector* P;", "COR002"),
+    ("int Roll() { return srand(1), 0; }", "COR003"),
+])
+def test_cores_stay_free_of_unreal(cmd, demo, line, expected):
+    with open(demo / CORE, "a") as f:
+        f.write("\n" + line + "\n")
+    assert expected in {p["code"] for p in cmd("check")[1]["problems"]}

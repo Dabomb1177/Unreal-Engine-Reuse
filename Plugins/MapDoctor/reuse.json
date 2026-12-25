@@ -1,0 +1,7 @@
+{
+	"name": "MapDoctor",
+	"summary": "Walks every route on a map and reports where AI gets stuck, why, and what to change.",
+	"multiplayer": "TODO: say what the server owns, what clients may ask for, and what they see",
+	"tags": [],
+	"requires": []
+}
