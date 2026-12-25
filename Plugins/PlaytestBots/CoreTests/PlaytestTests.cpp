@@ -39,6 +39,13 @@ Outcome PlayLevel(const Level& Map, const Rules& Rule, int Bots, std::uint64_t S
 	return {Run.Record(), Run.Findings()};
 }
 
+std::string BlindSpots(const RunRecord& Run)
+{
+	std::string Result;
+	for (const BlindSpot& Each : Run.BlindSpots) { Result += Each.Id + " "; }
+	return Result;
+}
+
 const Finding* Only(const std::vector<Finding>& Findings, Problem Kind)
 {
 	const Finding* Result = nullptr;
@@ -148,10 +155,78 @@ TEST(AFlawlessLevelGivesNoFindings)
 	{
 		const Outcome Result = PlayLevel(CleanLevel(), CleanRules(Seed % 2 ? 6 : 0), Seed % 3 ? 4 : 2, Seed, 600, {At(40, 40, 6), At(4, 4)});
 		PrintFindings("flawless level", Seed, Result.Findings);
+		EXPECT_EQ(BlindSpots(Result.Run), Seed % 2 ? "" : "no-enemies no-progress ");
 		EXPECT(Result.Findings.empty());
 		Deaths += int(Result.Run.Metrics.at("deaths"));
 	}
 	EXPECT(Deaths > 20); // The enemies were real.
+}
+
+// ---------------------------------------------------------------- what a run could not see
+
+TEST(ARunThatSawNothingSaysSo)
+{
+	// Each way of not playing for real must be named, and only that one.
+	const auto Played = [](const Rules& Rule, double Seconds = 200) { return BlindSpots(PlayLevel(CleanLevel(), Rule, 3, 1, Seconds).Run); };
+	EXPECT_EQ(Played(CleanRules(6)), "");
+	EXPECT_EQ(Played(CleanRules(6), 25), "hardly-played ");
+	Rules Rule = CleanRules(6);
+	Rule.Hunted = 0; // As when enemies look for player controllers and the bots have none.
+	EXPECT_EQ(Played(Rule), "enemies-ignore-bots ");
+	Rule.bWander = true;
+	EXPECT_EQ(Played(Rule), "enemies-ignore-bots ");
+	Rule.Hunted = 1; // As when they always go for player 0.
+	EXPECT_EQ(Played(Rule, 500), "enemies-ignore-some-bots ");
+	Rule = CleanRules(6);
+	Rule.EnemyDamage = 0;
+	EXPECT_EQ(Played(Rule), "enemies-ignore-bots ");
+	EXPECT_EQ(Played(CleanRules(0)), "no-enemies no-progress ");
+}
+
+TEST(BotsThatNeverGetToPlayAreNoCleanResult)
+{
+	// Forty minutes in front of a match that never starts, in a cell, or without a word about their health.
+	const auto Wait = [](auto Change)
+	{
+		Session Run(ConfigFor(1));
+		Run.AddBot(PlayerModel{});
+		Observation Seen;
+		for (Probe& Each : Seen.Probes) { Each.bBlocked = Each.bBlockedAbove = true; }
+		for (int Step = 0; Step < 24000; ++Step)
+		{
+			Change(Seen, Step);
+			Run.BeginStep(Step, 1);
+			Run.Step(0, Seen);
+			Run.EndStep();
+			for (int I = 0; I < 6 && Seen.bAlive; ++I) { Run.AddFrame(Seen.Position, 10); }
+		}
+		Run.Finish();
+		EXPECT(Run.Findings().empty());
+		return BlindSpots(Run.Record());
+	};
+	EXPECT_EQ(Wait([](Observation&, int) {}), "hardly-played barely-explored no-enemies no-frame-times ");
+	EXPECT_EQ(Wait([](Observation& Seen, int) { Seen.bAlive = true; Seen.bCanMove = false; }), "hardly-played barely-explored no-enemies ");
+	Session Nobody(ConfigFor(1));
+	for (int Step = 0; Step < 6000; ++Step)
+	{
+		Nobody.BeginStep(Step, 1);
+		Nobody.EndStep();
+	}
+	Nobody.Finish();
+	EXPECT_EQ(BlindSpots(Nobody.Record()), "hardly-played barely-explored no-enemies no-frame-times ");
+}
+
+TEST(GoalsAreNotCalledUnreachableFromACell)
+{
+	// Locked in at the start until something opens, a bot has soon tried everything.
+	Level Map = CleanLevel();
+	Map.Fill(18, 18, Ground, 24, 24, Ground + 6);
+	Map.Fill(19, 19, Ground, 23, 23, Ground + 6, false);
+	Rules Rule = CleanRules(0);
+	Rule.PlayerSpawns = {At(20, 20), At(21, 21)};
+	const Outcome Result = PlayLevel(Map, Rule, 2, 1, 300, {At(40, 40, 6)});
+	EXPECT(Result.Findings.empty());
+	EXPECT(BlindSpots(Result.Run).find("barely-explored") != std::string::npos);
 }
 
 // ---------------------------------------------------------------- planted defects

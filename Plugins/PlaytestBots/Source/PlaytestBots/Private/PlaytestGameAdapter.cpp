@@ -9,8 +9,11 @@
 #include "GameFramework/GameStateBase.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerState.h"
+#include "InputAction.h"
 #include "Navigation/PathFollowingComponent.h"
+#include "PlaytestInput.h"
 #include "PlaytestSettings.h"
+#include "UObject/Class.h"
 
 namespace
 {
@@ -52,6 +55,8 @@ void UPlaytestGameAdapter::PostInitProperties()
 	MaxAmmo.SetNames(Settings.MaxAmmoNames);
 	Dead.SetNames(Settings.DeadNames);
 	Down.SetNames(Settings.DownNames);
+	EnemyHealth.SetNames(Settings.HealthNames);
+	EnemyDead.SetNames(Settings.DeadNames);
 	Stage.SetNames(Settings.StageNames);
 }
 
@@ -80,6 +85,7 @@ float UPlaytestGameAdapter::ShareOf(FPlaytestValue& Value, FPlaytestValue& Maxim
 FPlaytestPlayer UPlaytestGameAdapter::DescribePlayer_Implementation(APawn* Pawn)
 {
 	FPlaytestPlayer Result;
+	bAskedHealth = true;
 	Result.Health = ShareOf(Health, MaxHealth, HighestHealth, Pawn, 1.f);
 	Result.Ammo = ShareOf(Ammo, MaxAmmo, HighestAmmo, Pawn, 1.f);
 	Result.bDown = Down.Read(Pawn).Get(0.) > 0.;
@@ -112,7 +118,7 @@ void UPlaytestGameAdapter::GatherThreats_Implementation(TArray<FPlaytestThreat>&
 	{
 		APawn* Pawn = *It;
 		// Pooled enemies wait hidden or without collision.
-		if (Pawn->IsHidden() || !Pawn->GetActorEnableCollision() || !IsEnemy(Pawn) || Health.Read(Pawn).Get(1.) <= 0. || Dead.Read(Pawn).Get(0.) > 0.)
+		if (Pawn->IsHidden() || !Pawn->GetActorEnableCollision() || !IsEnemy(Pawn) || EnemyHealth.Read(Pawn).Get(1.) <= 0. || EnemyDead.Read(Pawn).Get(0.) > 0.)
 		{
 			continue;
 		}
@@ -149,8 +155,12 @@ FPlaytestProgress UPlaytestGameAdapter::GetProgress_Implementation()
 	FPlaytestProgress Result;
 	const UWorld* World = GetWorld();
 	const AGameStateBase* Game = World ? World->GetGameState() : nullptr;
-	const TOptional<double> Now = Stage.Read(Game);
-	if (!Now.IsSet())
+	TOptional<double> Now = Stage.Read(Game);
+	if (!Now.IsSet() && World)
+	{
+		Now = Stage.Read(World->GetAuthGameMode());
+	}
+	if (!Now.IsSet() || !Game)
 	{
 		return Result;
 	}
@@ -184,8 +194,19 @@ void UPlaytestGameAdapter::Look_Implementation(APawn* Pawn, FRotator Rotation)
 
 void UPlaytestGameAdapter::PressButton_Implementation(APawn* Pawn, EPlaytestButton Button, bool bFirst)
 {
+	Pressed.Add(Button);
 	if (const FPlaytestButtonRule* Rule = RuleFor(Button))
 	{
+		if (!bFirst && Held.ContainsByPredicate([&](const FHeld& Each) { return Each.Pawn == Pawn && Each.Button == Button; }))
+		{
+			return;
+		}
+		if (const UInputAction* Action = bFirst ? PlaytestBots::FindAction(*Pawn, *Rule) : nullptr)
+		{
+			Held.Add({Pawn, Button, Action});
+			Working.Add(Button);
+			return;
+		}
 		UObject* Owner = nullptr;
 		if (!bFirst && PlaytestBots::FindFunctionOnParts(Pawn, Rule->Release, Owner))
 		{
@@ -193,6 +214,7 @@ void UPlaytestGameAdapter::PressButton_Implementation(APawn* Pawn, EPlaytestButt
 		}
 		if (CallFirst(Pawn, Rule->Press))
 		{
+			Working.Add(Button);
 			return;
 		}
 	}
@@ -213,6 +235,10 @@ void UPlaytestGameAdapter::PressButton_Implementation(APawn* Pawn, EPlaytestButt
 
 void UPlaytestGameAdapter::ReleaseButton_Implementation(APawn* Pawn, EPlaytestButton Button)
 {
+	if (Held.RemoveAll([&](const FHeld& Each) { return Each.Pawn == Pawn && Each.Button == Button; }) > 0)
+	{
+		return;
+	}
 	if (const FPlaytestButtonRule* Rule = RuleFor(Button); Rule && CallFirst(Pawn, Rule->Release))
 	{
 		return;
@@ -225,6 +251,15 @@ void UPlaytestGameAdapter::ReleaseButton_Implementation(APawn* Pawn, EPlaytestBu
 	else if (Character && Button == EPlaytestButton::Crouch)
 	{
 		Character->UnCrouch();
+	}
+}
+
+void UPlaytestGameAdapter::HoldActions()
+{
+	Held.RemoveAll([](const FHeld& Each) { return !Each.Pawn.IsValid() || !Each.Action.IsValid(); });
+	for (const FHeld& Each : Held)
+	{
+		PlaytestBots::HoldAction(*Each.Pawn.Get(), *Each.Action.Get());
 	}
 }
 
@@ -251,5 +286,30 @@ void UPlaytestGameAdapter::PrepareReplays_Implementation()
 FString UPlaytestGameAdapter::DescribeSources() const
 {
 	const auto Name = [](const FPlaytestValue& Value) { return Value.GetSource().IsEmpty() ? FString(TEXT("NOT FOUND")) : Value.GetSource(); };
-	return FString::Printf(TEXT("health: %s; ammunition: %s; dead: %s; down: %s; stage: %s"), *Name(Health), *Name(Ammo), *Name(Dead), *Name(Down), *Name(Stage));
+	FString Useless;
+	for (const EPlaytestButton Each : Pressed)
+	{
+		if (Each != EPlaytestButton::Jump && Each != EPlaytestButton::Crouch && !Working.Contains(Each)) // Every character can jump and crouch.
+		{
+			Useless += TEXT("; does nothing: ") + StaticEnum<EPlaytestButton>()->GetNameStringByValue(int64(Each));
+		}
+	}
+	return FString::Printf(TEXT("health: %s; maximum: %s; ammunition: %s; dead: %s; down: %s; health of enemies: %s; stage: %s"), *Name(Health), *Name(MaxHealth), *Name(Ammo), *Name(Dead), *Name(Down), *Name(EnemyHealth), *Name(Stage)) + Useless;
+}
+
+void UPlaytestGameAdapter::DescribeGaps(TMap<FString, FString>& Gaps) const
+{
+	if (bAskedHealth && Health.GetSource().IsEmpty())
+	{
+		Gaps.Add(TEXT("no-health"), TEXT("No health was found on the bots, so they look unharmed until they are gone. Unfair damage was not judged, and whether enemies hurt them is unknown. Add the name of the property, attribute or function to HealthNames."));
+	}
+	const auto Useless = [this](EPlaytestButton Button) { return Pressed.Contains(Button) && !Working.Contains(Button); };
+	if (Useless(EPlaytestButton::Fire))
+	{
+		Gaps.Add(TEXT("no-fire"), TEXT("Pressing fire did nothing: the bots could not fight back, so deaths, difficulty and rounds that never end say nothing about the game. Set the input action or the function for Fire in Buttons."));
+	}
+	if (Useless(EPlaytestButton::Interact))
+	{
+		Gaps.Add(TEXT("no-interact"), TEXT("Pressing interact did nothing: the bots opened, bought and picked up nothing, and helped nobody up. Set the input action or the function for Interact in Buttons."));
+	}
 }

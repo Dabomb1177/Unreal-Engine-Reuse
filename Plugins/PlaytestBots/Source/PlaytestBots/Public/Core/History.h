@@ -3,9 +3,18 @@
 #include "Core/PlaytestTypes.h"
 
 #include <map>
+#include <set>
 
 namespace reuse::playtestbots
 {
+/** Something a run could not watch: that it reports nothing about it proves nothing. */
+struct BlindSpot
+{
+	std::string Id;     // Like "no-enemies". May be accepted like a problem.
+	std::string Detail; // What was missing, and what to do about it.
+	bool operator==(const BlindSpot&) const = default;
+};
+
 /** What one run of the game measured and found. */
 struct RunRecord
 {
@@ -19,8 +28,13 @@ struct RunRecord
 	std::map<std::string, double> Metrics;
 	std::map<std::int64_t, double> ZoneMs; // Typical frame time by zone, see FrameStats::ZoneCentre.
 	std::vector<Finding> Findings;
+	std::vector<BlindSpot> BlindSpots;
+	std::string Sources; // Where the bots found the values of this game, like their health.
+	std::string Process; // Computer and process that writes this run.
 };
 
+/** Several processes may play the same level at the same time. */
+bool IsSameRun(const RunRecord& A, const RunRecord& B);
 std::string WriteRun(const RunRecord& Run);
 /** False when the text is not a run or is damaged. Never trusts sizes or numbers in it. */
 bool ReadRun(std::string_view Text, RunRecord& Run);
@@ -58,6 +72,7 @@ public:
 	/** Runs in order, their findings now carrying ids. */
 	const std::vector<RunRecord>& Runs() const { return AllRuns; }
 	const RunRecord* FindRun(const RunRecord& Same) const;
+	bool IsAccepted(const std::string& Id) const { return Fine.contains(Id); }
 
 	/** The build used on this map before the given one; empty if there is none. */
 	std::string PreviousBuild(std::string_view Map, std::string_view Build) const;
@@ -66,6 +81,7 @@ public:
 
 private:
 	std::vector<RunRecord> AllRuns;
+	std::set<std::string> Fine;
 	std::vector<KnownProblem> All;
 	struct Origin { std::string Map; Vec3 Where; }; // Of each problem: where it was first seen decides what is the same.
 	std::vector<Origin> Origins;
@@ -80,6 +96,24 @@ struct ReportOptions
 
 /** Problems of this run that should fail it: severe enough and not accepted. */
 int CountSerious(const RunRecord& Run, const History& Past, const ReportOptions& Options);
+
+/** How a playtest ended. Of the first three, the higher one counts when a playtest covers several levels. */
+enum class Verdict : std::uint8_t
+{
+	Passed,    // Nothing serious, and the run was in a position to tell.
+	NotJudged, // Nothing serious, but the run ended early or was blind to something nobody accepted.
+	Problems,  // At least one serious problem.
+	NoResult,  // It could not be played at all, or the report could not be written.
+	Hung,      // The game stopped responding.
+	Running
+};
+const char* VerdictName(Verdict Which);
+/** Of the process. Numbers the engine does not use for its own failures. */
+int ExitCode(Verdict Which);
+Verdict Judge(const RunRecord& Run, const History& Past, const ReportOptions& Options);
+
 std::string WriteJson(const RunRecord& Run, const History& Past, const ReportOptions& Options);
 std::string WriteMarkdown(const RunRecord& Run, const History& Past, const ReportOptions& Options);
+/** One small file for whoever started the game. Written as Running at first, so a game that crashes or is killed never leaves a result. */
+std::string WriteOutcome(Verdict Which, std::string_view Message, int Serious, const std::vector<std::string>& Reports);
 }

@@ -71,7 +71,7 @@ public:
 	/** The bot stands here now, having come from cell From (or -1) in the given time. Returns the cell, or -1 for a bad position. */
 	int Arrive(const Vec3& Feet, int From, double Seconds, double Time);
 	/** Learns the surroundings of a cell from probes made at Feet. */
-	void Look(int Cell, const Vec3& Feet, const std::array<Probe, Sectors>& Probes);
+	void Look(int Index, const Vec3& Feet, const std::array<Probe, Sectors>& Probes);
 
 	/** The most promising task and the cells that lead to it, the first being From. */
 	TaskResult Choose(const TaskRequest& Request, std::vector<int>& Path);
@@ -96,7 +96,7 @@ public:
 	/** What a camp test here would show is known already. */
 	void SkipCamps(const Vec3& Where, double Radius);
 	/** Keeps bots away from a place whose problem is known. */
-	void Close(int Cell);
+	void Close(int Index);
 	/** The edge here is known to lead out of the level, so bots need not step off its every metre. */
 	void AddKnownEdge(const Vec3& Where);
 	/** Closes everything the last search could reach. */
@@ -113,10 +113,10 @@ public:
 
 	int VisitedCells() const { return Visited; }
 	int Cells() const { return int(All.size()); }
-	Vec3 Anchor(int Cell) const { return Valid(Cell) ? All[std::size_t(Cell)].Anchor : Vec3{}; }
+	Vec3 Anchor(int Index) const { return Valid(Index) ? All[std::size_t(Index)].Anchor : Vec3{}; }
 	/** What to walk toward to end up in this cell: its anchor, but not so close to the border that a stride crosses the cell. */
-	Vec3 Waypoint(int Cell) const;
-	bool IsVisited(int Cell) const { return Valid(Cell) && All[std::size_t(Cell)].Visits > 0; }
+	Vec3 Waypoint(int Index) const;
+	bool IsVisited(int Index) const { return Valid(Index) && All[std::size_t(Index)].Visits > 0; }
 	/** The next move needs a jump. */
 	bool NeedsJump(int From, int To) const;
 	/** Open ways out of the place in this direction: 0 for a dead end, 1 for open ground, 0.5 if unknown. */

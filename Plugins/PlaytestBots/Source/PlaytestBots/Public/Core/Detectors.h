@@ -2,6 +2,7 @@
 
 #include "Core/PlaytestTypes.h"
 
+#include <map>
 #include <unordered_map>
 
 namespace reuse::playtestbots
@@ -35,6 +36,8 @@ public:
 	/** True once per fall. LastGround() is where it began. */
 	bool Update(const Observation& Seen, double Step);
 	Vec3 LastGround() const { return Ground; }
+	/** Between the report and standing on something again. */
+	bool IsLost() const { return bReported; }
 	void Reset() { *this = {}; }
 
 private:
@@ -42,6 +45,35 @@ private:
 	bool bHasGround = false;
 	bool bReported = false;
 	double NothingBelow = 0;
+};
+
+/** Tells whether enemies care about the players at all. If they do not, silence about fights proves nothing. */
+class AttentionWatch
+{
+public:
+	/** Call for every living player and step. */
+	void Update(int Bot, const Observation& Seen, double Step);
+	/** The player died of something that may have been an enemy. */
+	void Killed(int Bot);
+	/** An enemy far from every player walked for so many seconds and centimetres, and came nearer to a player by Nearer. */
+	void AddApproach(double Nearer, double Way, double Seconds);
+
+	bool SawEnemies() const { return bAny; }
+	/** Nobody was ever hurt, although enemies were in reach for a while; or enemies do not come after anybody. */
+	bool AreAllIgnored() const;
+	/** Players never hurt with enemies in reach for a while, although others were. */
+	std::vector<int> Ignored() const;
+	/** Players die, but their health never goes down: what is read as health is not. */
+	bool IsHealthFrozen() const { return Deaths >= 3 && Losses == 0; }
+	double SecondsInReach() const;
+
+private:
+	static constexpr double Enough = 10; // Seconds in reach of enemies without being hurt that are no luck.
+	struct PerBot { double InReach = 0, Health = 0; int Harm = 0; };
+	std::vector<PerBot> Bots;
+	double Approached = 0, Walked = 0, Far = 0;
+	int Losses = 0, Deaths = 0;
+	bool bAny = false;
 };
 
 /** Enemies seen by any bot, followed over time to tell those still coming from those that gave up. */
@@ -52,7 +84,7 @@ public:
 
 	void See(const Threat& Seen, const Vec3& Player, double Time);
 	/** Drops enemies not seen for a while. Call after all bots reported. */
-	void EndStep(double Time);
+	void EndStep(double Time, double Step, AttentionWatch& Attention);
 
 	struct Surroundings
 	{
@@ -71,8 +103,8 @@ public:
 private:
 	struct Track
 	{
-		Vec3 Position, HaltedAt, Player;
-		double HaltedSince = 0, LastSeen = 0, Travelled = 0, Reach = 0, LastNear = -1e9; // LastNear: when a player was last close.
+		Vec3 Position, Before, HaltedAt, Player; // Before: the position a step earlier.
+		double HaltedSince = 0, LastSeen = -1, Travelled = 0, Reach = 0, LastNear = -1e9, FirstSeen = 0; // LastNear: when a player was last close.
 		bool bHunting = false, bReported = false;
 	};
 	std::unordered_map<std::uint32_t, Track> Tracks;
@@ -143,7 +175,7 @@ private:
 		bool bWasAlive = false;
 	};
 	std::vector<PerBot> Bots;
-	std::unordered_map<std::uint64_t, Tally> Zones;
+	std::map<std::uint64_t, Tally> Zones; // Ordered, as adding fractions up in another order gives another sum.
 	std::vector<Tally> Stages;
 	int AllDeaths = 0;
 	double AllSeconds = 0;
@@ -164,7 +196,7 @@ public:
 	struct ZoneTime { std::int64_t Zone; double Milliseconds; };
 	/** Typical frame time of every well-measured zone, for comparing builds. Sorted by zone. */
 	std::vector<ZoneTime> ZoneTimes() const;
-	static Vec3 ZoneCentre(std::int64_t Zone);
+	static Vec3 ZoneCentre(std::int64_t Key);
 
 private:
 	struct Histogram

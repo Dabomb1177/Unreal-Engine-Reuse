@@ -160,6 +160,8 @@ struct Rules
 	std::vector<Spot> Slow;     // Frames take long here.
 	Spot Turret{{}, 0};         // Takes 90% of the health at once.
 	double LeakPerMinute = 0;
+	int Hunted = 1000;          // Enemies only know the first so many players, like those that ask for player 0.
+	bool bWander = false;       // Enemies that hunt nobody stroll about.
 	int LostInRound = 0;        // The last enemy of this round appears in a sealed room.
 	Vec3 SealedRoom;
 };
@@ -406,7 +408,7 @@ private:
 		for (Enemy& Each : Enemies)
 		{
 			Player* Prey = nullptr;
-			for (Player& Who : Players)
+			for (Player& Who : std::span(Players).first(std::min(Players.size(), std::size_t(Rule.Hunted))))
 				if (Who.bAlive && (!Prey || Distance(Who.Who.At, Each.Who.At) < Distance(Prey->Who.At, Each.Who.At)))
 					Prey = &Who;
 			for (const Spot& Snag : Rule.EnemySnag)
@@ -423,7 +425,8 @@ private:
 			}
 			if (Each.bSnagged)
 				continue;
-			const Vec3 Way = Direction(Each.Who.At, Prey);
+			const double Stroll = double((Each.Id * 7 + std::uint32_t(Time / 3)) % 16);
+			const Vec3 Way = Rule.bWander && !Prey ? Vec3{std::cos(Stroll), std::sin(Stroll), 0} : Direction(Each.Who.At, Prey);
 			Map.Move(Each.Who, Way.X * Speed, Way.Y * Speed, false);
 		}
 	}

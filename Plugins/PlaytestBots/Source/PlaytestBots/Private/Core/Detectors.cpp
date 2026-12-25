@@ -111,6 +111,70 @@ bool FallWatch::Update(const Observation& Seen, double Step)
 
 // ---------------------------------------------------------------- enemies
 
+void AttentionWatch::Update(int Bot, const Observation& Seen, double Step)
+{
+	bAny |= !Seen.Threats.empty();
+	if (Bot < 0 || Bot > 4096)
+	{
+		return;
+	}
+	if (Bot >= int(Bots.size()))
+	{
+		Bots.resize(std::size_t(Bot) + 1);
+	}
+	PerBot& Player = Bots[std::size_t(Bot)];
+	const double Health = std::isfinite(Seen.Health) ? Seen.Health : 0;
+	if (Health < Player.Health - 0.001)
+	{
+		++Player.Harm;
+		++Losses;
+	}
+	Player.Health = Health;
+	const bool bInReach = std::any_of(Seen.Threats.begin(), Seen.Threats.end(), [&](const Threat& Enemy) { return Enemy.bVisible && Distance(Enemy.Position, Seen.Position) <= Enemy.Reach; });
+	Player.InReach += bInReach ? Step : 0;
+}
+
+void AttentionWatch::Killed(int Bot)
+{
+	++Deaths;
+	if (Bot >= 0 && Bot < int(Bots.size()))
+	{
+		++Bots[std::size_t(Bot)].Harm;
+		Bots[std::size_t(Bot)].Health = 0; // Whoever comes back starts afresh.
+	}
+}
+
+void AttentionWatch::AddApproach(double Nearer, double Way, double Seconds)
+{
+	Approached += Nearer;
+	Walked += Way;
+	Far += Seconds;
+}
+
+double AttentionWatch::SecondsInReach() const
+{
+	double Sum = 0;
+	for (const PerBot& Each : Bots) { Sum += Each.InReach; }
+	return Sum;
+}
+
+bool AttentionWatch::AreAllIgnored() const
+{
+	// Hunters come nearer with nearly every step. Those who stroll about do now and then, and some just stand.
+	const bool bNobodyComes = Far >= 120 && Approached < 0.25 * Walked + 10 * Far;
+	return Losses == 0 && Deaths == 0 && (SecondsInReach() >= Enough || bNobodyComes);
+}
+
+std::vector<int> AttentionWatch::Ignored() const
+{
+	std::vector<int> Result;
+	for (std::size_t I = 0; I < Bots.size() && Losses + Deaths >= 5; ++I)
+	{
+		if (Bots[I].Harm == 0 && Bots[I].InReach >= Enough) { Result.push_back(int(I)); }
+	}
+	return Result;
+}
+
 void ThreatTracker::See(const Threat& Seen, const Vec3& Player, double Time)
 {
 	if (!IsSane(Seen.Position) || !IsSane(Player))
@@ -122,8 +186,8 @@ void ThreatTracker::See(const Threat& Seen, const Vec3& Player, double Time)
 	if (bNew)
 	{
 		Order.push_back(Seen.Id);
-		Now.HaltedAt = Seen.Position;
-		Now.HaltedSince = Time;
+		Now.HaltedAt = Now.Before = Seen.Position;
+		Now.HaltedSince = Now.FirstSeen = Time;
 	}
 	else if (Now.LastSeen == Time)
 	{
@@ -135,6 +199,7 @@ void ThreatTracker::See(const Threat& Seen, const Vec3& Player, double Time)
 	else
 	{
 		Now.Travelled += std::min(Distance(Seen.Position, Now.Position), 200.0);
+		Now.Before = Now.Position;
 	}
 	if (Now.LastSeen != Time)
 	{
@@ -156,11 +221,17 @@ void ThreatTracker::See(const Threat& Seen, const Vec3& Player, double Time)
 	}
 }
 
-void ThreatTracker::EndStep(double Time)
+void ThreatTracker::EndStep(double Time, double Step, AttentionWatch& Attention)
 {
 	std::erase_if(Order, [&](std::uint32_t Id)
 	{
 		const auto Found = Tracks.find(Id);
+		const Track& Each = Found->second;
+		if (const double Gap = Distance(Each.Before, Each.Player); Time - Each.LastSeen < 1.5 * Step && Each.FirstSeen < Each.LastSeen && Gap > GatherRadius)
+		{
+			const double Walked = Distance(Each.Position, Each.Before);
+			if (Walked < 200) { Attention.AddApproach(Gap - Distance(Each.Position, Each.Player), Walked, Step); }
+		}
 		if (Time - Found->second.LastSeen <= 2)
 		{
 			return false;
@@ -451,9 +522,9 @@ double FrameStats::Histogram::Quantile(double Share) const
 	return 0;
 }
 
-Vec3 FrameStats::ZoneCentre(std::int64_t Zone)
+Vec3 FrameStats::ZoneCentre(std::int64_t Key)
 {
-	const auto Part = [&](int Shift) { return double((Zone >> Shift) & 0x1fffff) - (1 << 20) + 0.5; };
+	const auto Part = [&](int Shift) { return double((Key >> Shift) & 0x1fffff) - (1 << 20) + 0.5; };
 	return {Part(0) * 1000, Part(21) * 1000, Part(42) * 500};
 }
 
@@ -492,12 +563,12 @@ std::vector<FrameStats::Slow> FrameStats::SlowZones(double BudgetMs) const
 {
 	std::vector<Slow> Result;
 	const double Typical = All.Quantile(0.5);
-	for (const auto& [Key, Zone] : Zones)
+	for (const auto& [Key, Place] : Zones)
 	{
-		const double Middle = Zone.Times.Quantile(0.5);
-		if (Zone.Visits >= 2 && Zone.Times.Total >= 200 && Middle > BudgetMs && Middle > 1.5 * Typical)
+		const double Middle = Place.Times.Quantile(0.5);
+		if (Place.Visits >= 2 && Place.Times.Total >= 200 && Middle > BudgetMs && Middle > 1.5 * Typical)
 		{
-			Result.push_back({ZoneCentre(Key), Middle, Zone.Visits, 0});
+			Result.push_back({ZoneCentre(Key), Middle, Place.Visits, 0});
 		}
 	}
 	std::sort(Result.begin(), Result.end(), [](const Slow& A, const Slow& B) { return std::tie(B.Milliseconds, A.Where.X, A.Where.Y, A.Where.Z) < std::tie(A.Milliseconds, B.Where.X, B.Where.Y, B.Where.Z); });
@@ -507,12 +578,12 @@ std::vector<FrameStats::Slow> FrameStats::SlowZones(double BudgetMs) const
 std::vector<FrameStats::Slow> FrameStats::HitchZones() const
 {
 	std::vector<Slow> Result;
-	for (const auto& [Key, Zone] : Zones)
+	for (const auto& [Key, Place] : Zones)
 	{
-		const double RateElsewhere = (AllFrozen - Zone.Frozen + 1.0) / double(AllLaterFrames - Zone.LaterFrames + 1);
-		if (Zone.Frozen >= 3 && PoissonTail(Zone.Frozen, RateElsewhere * double(Zone.LaterFrames)) * double(Zones.size()) < MaxLuck)
+		const double RateElsewhere = (AllFrozen - Place.Frozen + 1.0) / double(AllLaterFrames - Place.LaterFrames + 1);
+		if (Place.Frozen >= 3 && PoissonTail(Place.Frozen, RateElsewhere * double(Place.LaterFrames)) * double(Zones.size()) < MaxLuck)
 		{
-			Result.push_back({ZoneCentre(Key), Zone.Worst, Zone.Visits, Zone.Frozen});
+			Result.push_back({ZoneCentre(Key), Place.Worst, Place.Visits, Place.Frozen});
 		}
 	}
 	std::sort(Result.begin(), Result.end(), [](const Slow& A, const Slow& B) { return std::tie(B.Frozen, A.Where.X, A.Where.Y, A.Where.Z) < std::tie(A.Frozen, B.Where.X, B.Where.Y, B.Where.Z); });
@@ -522,11 +593,11 @@ std::vector<FrameStats::Slow> FrameStats::HitchZones() const
 std::vector<FrameStats::ZoneTime> FrameStats::ZoneTimes() const
 {
 	std::vector<ZoneTime> Result;
-	for (const auto& [Key, Zone] : Zones)
+	for (const auto& [Key, Place] : Zones)
 	{
-		if (Zone.Times.Total >= 200)
+		if (Place.Times.Total >= 200)
 		{
-			Result.push_back({Key, Zone.Times.Quantile(0.5)});
+			Result.push_back({Key, Place.Times.Quantile(0.5)});
 		}
 	}
 	std::sort(Result.begin(), Result.end(), [](const ZoneTime& A, const ZoneTime& B) { return A.Zone < B.Zone; });

@@ -1,10 +1,20 @@
 # Reflection.
-UObject/UnrealType.h FProperty FNumericProperty FBoolProperty FStructProperty
-# Movement.
+UObject/UnrealType.h FProperty FNumericProperty FBoolProperty FStructProperty TFieldIterator
+UObject/Class.h UFunction
+UObject/UObjectHash.h GetObjectsWithOuter
+# Movement and players.
 GameFramework/PawnMovementComponent.h UPawnMovementComponent
-# Loading the level around bots.
-Components/WorldPartitionStreamingSourceComponent.h UWorldPartitionStreamingSourceComponent
+Engine/GameViewportClient.h UGameViewportClient
+Engine/LocalPlayer.h ULocalPlayer
+# Enhanced Input.
+EnhancedInputComponent.h UEnhancedInputComponent FEnhancedInputActionEventBinding
+EnhancedInputSubsystems.h UEnhancedInputLocalPlayerSubsystem
+InputAction.h UInputAction
 # Process.
 Containers/Ticker.h FTSTicker FTickerDelegate
 HAL/PlatformMemory.h FPlatformMemory
 HAL/PlatformMisc.h FPlatformMisc
+HAL/PlatformProcess.h FPlatformProcess
+HAL/Runnable.h FRunnable
+HAL/RunnableThread.h FRunnableThread
+Misc/OutputDeviceRedirector.h GLog

@@ -67,6 +67,7 @@ private:
 	double FleeYaw(const Observation& Seen, const Context& Now, double WantedYaw, bool bWanted);
 	void Aim(const Observation& Seen, const Context& Now, Action& Result);
 	const Interest* BestInterest(const Observation& Seen, const Context& Now, double Fear, double& Desire) const;
+	void Ignore(std::uint32_t Id, double Time, double Seconds);
 	/** Moves on along the path when the bot has reached the next cell, or a later one. */
 	void Advance(const Observation& Seen, const Context& Now);
 	void DropPlan();
@@ -89,7 +90,8 @@ private:
 
 	std::uint32_t InterestId = 0;
 	bool bHasInterest = false;
-	double InterestSince = 0;
+	double InterestUntil = 0;
+	double UseSince = -1; // When it began to use what it wants, standing next to it.
 	struct Avoided { std::uint32_t Id; double Until; };
 	std::vector<Avoided> Ignored;
 

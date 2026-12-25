@@ -1,0 +1,15 @@
+// Members the plugin uses that the shared stand-ins lack, one class a line. Parameter names say what they mean.
+FApp: static double GetIdleTime(); static const TCHAR* GetBuildVersion(); static bool CanEverRender();
+FCollisionResponseParams: struct FCollisionResponseContainer { bool SetResponse(ECollisionChannel Channel, ECollisionResponse NewResponse); } CollisionResponse;
+IFileManager: double GetFileAgeSeconds(const TCHAR* Filename); bool DeleteDirectory(const TCHAR* Path, bool RequireExists = false, bool Tree = false);
+UPrimitiveComponent: virtual void InitSweepCollisionParams(FCollisionQueryParams& OutParams, FCollisionResponseParams& OutResponseParam) const;
+AActor: TObjectPtr<class UInputComponent> InputComponent; float GetSimpleCollisionHalfHeight() const; float GetSimpleCollisionRadius() const; void SetCanBeDamaged(bool bInCanBeDamaged);
+APawn: virtual bool IsMoveInputIgnored() const; virtual void FaceRotation(FRotator NewControlRotation, float DeltaTime = 0.f);
+ACharacter: virtual void Crouch(bool bClientSimulation = false); virtual void UnCrouch(bool bClientSimulation = false);
+UCharacterMovementComponent: virtual float GetMaxJumpHeight() const; float GetWalkableFloorZ() const;
+APlayerController: virtual bool IsLocalController() const; // Virtual in AController already; the shared stand-in has it without.
+AGameModeBase: TSubclassOf<APlayerController> PlayerControllerClass; virtual void RestartPlayer(AController* NewPlayer); virtual bool HasMatchStarted() const;
+AGameMode: uint32 bDelayedStart : 1; virtual void StartMatch();
+UWorld: bool IsPaused() const; bool SetGameMode(const FURL& InURL);
+UGameInstance: void InitializeStandalone(const FName InPackageName = NAME_None, class UPackage* InWorldPackage = nullptr); virtual void Shutdown(); class UGameViewportClient* GetGameViewportClient() const; class ULocalPlayer* CreateLocalPlayer(int32 ControllerId, FString& OutError, bool bSpawnPlayerController); virtual bool RemoveLocalPlayer(class ULocalPlayer* ExistingPlayer); const TArray<class ULocalPlayer*>& GetLocalPlayers() const;
+UGameplayStatics: static void SetForceDisableSplitscreen(const UObject* WorldContextObject, bool bDisable);

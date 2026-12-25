@@ -10,6 +10,7 @@ using namespace reuse::playtestbots;
 namespace
 {
 constexpr double StepSeconds = 0.1;
+AttentionWatch Attention; // Where the tracker reports to; not looked at here.
 
 Observation Standing(const Vec3& Where, double Health = 1)
 {
@@ -144,7 +145,7 @@ TEST(EnemiesThatStopOnTheWayAreReportedOnce)
 		Tracker.See(Hunter(4, {5000, 10000, 0}), Player, Time);                    // A turret.
 		Tracker.See(Hunter(5, {Walk(6000, 3000), 20000, 0}, false), Player, Time); // Stops, but hunts nobody.
 		Tracker.See(Hunter(6, {4000 + 400 * std::sin(Time), 30000, 0}), Player, Time); // Paces up and down.
-		Tracker.EndStep(Time);
+		Tracker.EndStep(Time, StepSeconds, Attention);
 		for (const ThreatTracker::Halt& Each : Tracker.TakeHalted(Time, 20))
 		{
 			++Reports[int(Each.Position.Y / 10000)];
@@ -157,7 +158,7 @@ TEST(EnemiesThatStopOnTheWayAreReportedOnce)
 	Vec3 Where;
 	EXPECT(!Tracker.Straggler(3, Where));
 	EXPECT(Tracker.Straggler(6, Where));
-	Tracker.EndStep(1000);
+	Tracker.EndStep(1000, StepSeconds, Attention);
 	EXPECT(!Tracker.Straggler(6, Where)); // Not seen any more: gone.
 }
 
@@ -194,11 +195,53 @@ TEST(SafeSpotsNeedHelplessEnemies)
 				++Reports;
 				EXPECT(Distance(Watch.Location(), {0, 0, 60}) < 1);
 			}
-			Tracker.EndStep(Time);
+			Tracker.EndStep(Time, StepSeconds, Attention);
 		}
 		if (Reports != int(Each.bSafe)) { std::printf("NOTE case: %s\n", Each.Name); }
 		EXPECT_EQ(Reports, int(Each.bSafe));
 	}
+}
+
+TEST(WhoEnemiesLeaveAloneIsToldFromLuck)
+{
+	// Two bots stand in reach of an enemy for so many seconds each. Harm hits the first that many times.
+	const auto Fight = [](double First, double Second, int Harm)
+	{
+		AttentionWatch Watch;
+		const Threat Enemy = Hunter(1, {50, 0, 0});
+		const auto Stand = [&](int Bot, double Seconds, int Hits)
+		{
+			Observation Seen = Standing({});
+			for (int Step = 0; Step < std::lround(Seconds / StepSeconds); ++Step)
+			{
+				Threat Near = Enemy;
+				Near.bVisible = true;
+				Seen.Threats = {&Near, 1};
+				Seen.Health = Step % 2 && Step / 2 < Hits ? 0.5 : 1;
+				Watch.Update(Bot, Seen, StepSeconds);
+			}
+		};
+		Stand(0, First, Harm);
+		Stand(1, Second, 0);
+		return Watch;
+	};
+	EXPECT(Fight(6, 6, 0).AreAllIgnored());
+	EXPECT(!Fight(4, 4, 0).AreAllIgnored()); // Too short to tell.
+	EXPECT(!Fight(60, 60, 1).AreAllIgnored());
+	EXPECT(Fight(60, 60, 5).Ignored() == std::vector<int>{1});
+	EXPECT(Fight(60, 60, 4).Ignored().empty()); // The enemies hardly did anything yet.
+	EXPECT(Fight(60, 9, 5).Ignored().empty());
+
+	// Health that stays full while players die is not their health.
+	AttentionWatch Watch = Fight(60, 0, 0);
+	Watch.Killed(0);
+	Watch.Killed(0);
+	EXPECT(!Watch.IsHealthFrozen() && !Watch.AreAllIgnored());
+	Watch.Killed(0);
+	EXPECT(Watch.IsHealthFrozen());
+	AttentionWatch Hurt = Fight(60, 0, 1);
+	for (int I = 0; I < 3; ++I) { Hurt.Killed(0); }
+	EXPECT(!Hurt.IsHealthFrozen());
 }
 
 TEST(HostileThreatsAreIgnored)
@@ -219,7 +262,7 @@ TEST(HostileThreatsAreIgnored)
 		}
 		Watch.Update(Standing({Any(), Any(), Any()}, Any()), Tracker, Step * StepSeconds, StepSeconds, 10, 2);
 		for (const ThreatTracker::Halt& Each : Tracker.TakeHalted(Step * StepSeconds, 5)) { EXPECT(IsSane(Each.Position)); }
-		Tracker.EndStep(Step * StepSeconds);
+		Tracker.EndStep(Step * StepSeconds, StepSeconds, Attention);
 	}
 }
 
@@ -305,7 +348,7 @@ TEST(DeadlyPlacesStandOutFromLuck)
 	}
 	std::printf("NOTE deadly areas: false alarms in %d of %d uneven levels, planted one found in %d of %d\n", FalseAlarms, Levels, Detected, Levels);
 	EXPECT(FalseAlarms <= Levels / 100);
-	EXPECT(Detected >= Levels * 2 / 3);
+	EXPECT(Detected >= Levels * 0.72); // Reports say that about one in four goes unnoticed.
 }
 
 TEST(ADifficultySpikeIsNoSteadyClimb)
@@ -334,7 +377,7 @@ TEST(ADifficultySpikeIsNoSteadyClimb)
 	}
 	std::printf("NOTE difficulty: false alarms in %d of 300 steady climbs, spike found in %d of 300\n", FalseAlarms, Detected);
 	EXPECT(FalseAlarms <= 3);
-	EXPECT(Detected >= 200);
+	EXPECT(Detected >= 300 * 0.72); // As above.
 }
 
 // ---------------------------------------------------------------- performance

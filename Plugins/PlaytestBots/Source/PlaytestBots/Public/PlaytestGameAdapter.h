@@ -7,6 +7,7 @@
 
 class AController;
 class APawn;
+class UInputAction;
 
 /**
  * What the bots need to know about a game and can do in it. The defaults go by the names in the project settings. Subclass it
@@ -37,7 +38,7 @@ public:
 	UFUNCTION(BlueprintNativeEvent, Category = "Playtest Bots")
 	void GatherInterests(TArray<FPlaytestInterest>& Interests);
 
-	/** Default: without a stage on the game state there is no progress; with one, every change of it, of a score or of the number of enemies counts. */
+	/** Default: without a stage on the game state or game mode there is no progress; with one, every change of it, of a score or of the number of enemies counts. */
 	UFUNCTION(BlueprintNativeEvent, Category = "Playtest Bots")
 	FPlaytestProgress GetProgress();
 
@@ -49,7 +50,7 @@ public:
 	UFUNCTION(BlueprintNativeEvent, Category = "Playtest Bots")
 	void Look(APawn* Pawn, FRotator Rotation);
 
-	/** Called ten times a second while the button is held; bFirst is true the first time. */
+	/** Called ten times a second while the button is held; bFirst is true the first time. Default: the input action or function the settings name for it. */
 	UFUNCTION(BlueprintNativeEvent, Category = "Playtest Bots")
 	void PressButton(APawn* Pawn, EPlaytestButton Button, bool bFirst);
 
@@ -64,16 +65,32 @@ public:
 	UFUNCTION(BlueprintNativeEvent, Category = "Playtest Bots")
 	void PrepareReplays();
 
-	/** Which values were found where, for the log. */
+	/** Which values were found where, for the log and the report. */
 	virtual FString DescribeSources() const;
+
+	/** What these defaults looked for in vain during the run: ids like "no-health", with what that means and what to do about it. The report lists them as not judged. */
+	virtual void DescribeGaps(TMap<FString, FString>& Gaps) const;
+
+	/** Keeps the input actions down that belong to held buttons. Called every frame. */
+	void HoldActions();
 
 protected:
 	/** Value as a share of Maximum, or of the highest value seen when the game has no maximum. */
 	static float ShareOf(FPlaytestValue& Value, FPlaytestValue& Maximum, double& Highest, const AActor* Actor, float IfUnknown);
 
-	FPlaytestValue Health, MaxHealth, Ammo, MaxAmmo, Dead, Down, Stage;
+	FPlaytestValue Health, MaxHealth, Ammo, MaxAmmo, Dead, Down, EnemyHealth, EnemyDead, Stage;
 
 private:
+	/** An input action held down for a button. */
+	struct FHeld
+	{
+		TWeakObjectPtr<APawn> Pawn;
+		EPlaytestButton Button;
+		TWeakObjectPtr<const UInputAction> Action;
+	};
+	TArray<FHeld> Held;
+	TSet<EPlaytestButton> Pressed, Working; // Buttons used so far, and those that did something.
+	bool bAskedHealth = false;
 	double HighestHealth = 0., HighestAmmo = 0.;
 	double LastStage = 0., LastScore = 0.;
 	int32 Enemies = 0, LastEnemies = 0;

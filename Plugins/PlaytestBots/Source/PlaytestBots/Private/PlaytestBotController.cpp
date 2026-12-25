@@ -2,17 +2,11 @@
 
 #include "GameFramework/Pawn.h"
 
-APlaytestBotController::APlaytestBotController()
+void APlaytestBotController::Tick(float DeltaSeconds)
 {
-	bWantsPlayerState = true;
-}
-
-void APlaytestBotController::UpdateControlRotation(float DeltaTime, bool bUpdatePawn)
-{
-	// The base class would turn the view to where the pawn faces. A player's view leads and the pawn follows.
-	APawn* Body = GetPawn();
-	if (Body && bUpdatePawn)
+	Super::Tick(DeltaSeconds);
+	if (APawn* Body = GetPawn())
 	{
-		Body->FaceRotation(GetControlRotation(), DeltaTime);
+		Body->FaceRotation(GetControlRotation(), DeltaSeconds);
 	}
 }

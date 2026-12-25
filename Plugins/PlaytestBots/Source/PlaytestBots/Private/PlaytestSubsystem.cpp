@@ -1,11 +1,13 @@
 #include "PlaytestSubsystem.h"
 
-#include "Components/WorldPartitionStreamingSourceComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
+#include "Engine/GameViewportClient.h"
+#include "Engine/LocalPlayer.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/Controller.h"
+#include "GameFramework/GameMode.h"
 #include "GameFramework/GameModeBase.h"
 #include "GameFramework/GameStateBase.h"
 #include "GameFramework/Pawn.h"
@@ -13,14 +15,17 @@
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/PlayerStart.h"
 #include "GameFramework/PlayerState.h"
+#include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformMemory.h"
 #include "HAL/PlatformMisc.h"
 #include "HAL/PlatformTime.h"
+#include "Kismet/GameplayStatics.h"
 #include "Misc/App.h"
 #include "Misc/CommandLine.h"
 #include "Misc/DateTime.h"
 #include "Misc/Guid.h"
+#include "Misc/OutputDeviceRedirector.h"
 #include "Misc/Parse.h"
 #include "Misc/Paths.h"
 #include "PlaytestBotController.h"
@@ -29,6 +34,7 @@
 #include "PlaytestGameAdapter.h"
 #include "PlaytestSenses.h"
 #include "PlaytestSettings.h"
+#include "PlaytestWatchdog.h"
 
 using namespace reuse::playtestbots;
 using PlaytestBots::FeetOf;
@@ -38,7 +44,8 @@ using PlaytestBots::ToUnreal;
 namespace
 {
 constexpr double StepSeconds = 0.1;
-constexpr double StartupSeconds = 60.;  // For a level to load and give the bots a body.
+constexpr double StartupSeconds = 60.;  // For a loaded level to give the bots a body.
+constexpr double ShortestRun = 60.;     // Nothing can be told from less.
 constexpr double ScanSeconds = 10.;
 constexpr double SampleSeconds = 5.;
 constexpr double SaveSeconds = 10.;
@@ -62,13 +69,13 @@ InterestKind ToCore(EPlaytestInterest Kind)
 	}
 }
 
+#if !UE_BUILD_SHIPPING
 UPlaytestSubsystem* FindSubsystem(const UWorld* World)
 {
 	const UGameInstance* Game = World ? World->GetGameInstance() : nullptr;
 	return Game ? Game->GetSubsystem<UPlaytestSubsystem>() : nullptr;
 }
 
-#if !UE_BUILD_SHIPPING
 FAutoConsoleCommandWithWorldAndArgs StartCommand(TEXT("Playtest.Start"),
 	TEXT("Starts a playtest in the running game. Playtest.Start PlaytestBots=4 PlaytestMinutes=10 PlaytestSeed=1"),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
@@ -127,13 +134,14 @@ void UPlaytestSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 void UPlaytestSubsystem::Deinitialize()
 {
 	FTSTicker::RemoveTicker(Ticker);
-	if (Run)
+	if (Phase != EPlaytestPhase::Idle)
 	{
 		// The level is gone already, and with it the bots.
 		Bodies.Reset();
-		Conclude();
+		OwnPlayers.Reset();
+		Conclude(TEXT("The game was closed"));
+		Finish(TEXT("The game was closed before a bot could play."));
 	}
-	Phase = EPlaytestPhase::Idle;
 	Super::Deinitialize();
 }
 
@@ -154,13 +162,33 @@ bool UPlaytestSubsystem::StartRun(const FPlaytestOptions& InOptions)
 	Options.Folder = FPaths::ConvertRelativePathToFull(Options.Folder.IsEmpty() ? FPaths::ProjectSavedDir() / TEXT("PlaytestBots") : Options.Folder);
 	UClass* AdapterClass = GetDefault<UPlaytestSettings>()->Adapter.LoadSynchronous();
 	Adapter = NewObject<UPlaytestGameAdapter>(this, AdapterClass ? AdapterClass : UPlaytestGameAdapter::StaticClass());
+	Results = MakeShared<PlaytestBots::FResults>();
 	SecondsLeft = Options.Minutes * 60.;
 	WaitedSeconds = 0.;
-	SeriousProblems = 0;
-	bSourcesLogged = false;
-	ReportFile.Reset();
 	Phase = EPlaytestPhase::Waiting;
+	PlaytestBots::WriteResult(Options.Folder, Verdict::Running, TEXT("No bot has played yet. If the game is no longer running, it crashed or was killed while it started: see its log."), *Results);
+	StartWatchdog();
 	return true;
+}
+
+void UPlaytestSubsystem::StartWatchdog()
+{
+	const double Patience = GetDefault<UPlaytestSettings>()->HangSeconds;
+	if (!Options.bExitWhenDone || GIsEditor || Patience <= 0.)
+	{
+		return;
+	}
+	TFunction<void()> OnHang = [Folder = Options.Folder, Patience]
+	{
+		// The game's own thread may hold any lock, so the answer comes first and what could wait for a lock later.
+		PlaytestBots::FResults Known;
+		const FString Message = FString::Printf(TEXT("The game did not finish a frame for %.0f s and was ended."), Patience);
+		PlaytestBots::WriteResult(Folder, Verdict::Hung, Message, Known);
+		PlaytestBots::ReportLatestRuns(Folder, true, Known);
+		PlaytestBots::WriteResult(Folder, Verdict::Hung, Message, Known);
+		FPlatformMisc::RequestExitWithStatus(true, uint8(ExitCode(Verdict::Hung)));
+	};
+	Watchdog = MakeShared<FPlaytestWatchdog>(Patience, MoveTemp(OnHang));
 }
 
 void UPlaytestSubsystem::StopRun()
@@ -169,13 +197,17 @@ void UPlaytestSubsystem::StopRun()
 	{
 		return;
 	}
-	Conclude();
-	Finish(ReportFile.IsEmpty() ? 2 : int32(SeriousProblems > 0));
+	Conclude(TEXT("The playtest was stopped"));
+	Finish(TEXT("The playtest was stopped before a bot could play."));
 }
 
 bool UPlaytestSubsystem::Tick(float DeltaSeconds)
 {
 	UWorld* World = GetGameInstance()->GetWorld();
+	if (Watchdog)
+	{
+		Watchdog->Beat();
+	}
 	switch (Phase)
 	{
 	case EPlaytestPhase::Idle:
@@ -194,7 +226,7 @@ bool UPlaytestSubsystem::Tick(float DeltaSeconds)
 		}
 		else
 		{
-			Bodies.Reset();
+			ReleaseBodies(false);
 			WaitedSeconds = 0.;
 			Phase = EPlaytestPhase::Waiting;
 		}
@@ -207,90 +239,137 @@ void UPlaytestSubsystem::Wait(UWorld* World, float DeltaSeconds)
 {
 	if (SecondsLeft <= 0.)
 	{
-		SeriousProblems = PlaytestBots::ReportLatestRuns(Options.Folder, ReportFile);
-		Finish(SeriousProblems > 0);
+		PlaytestBots::ReportLatestRuns(Options.Folder, false, *Results);
+		Finish(FString::Printf(TEXT("There are no runs to report about in %s."), *(Options.Folder / TEXT("Runs"))));
 		return;
 	}
-	WaitedSeconds += DeltaSeconds;
+	WaitedSeconds += FMath::Min(DeltaSeconds, 0.5f); // The frame that loads a level can take minutes.
 	if (!World || !World->HasBegunPlay() || !FindBodies(World))
 	{
 		if (WaitedSeconds >= StartupSeconds)
 		{
-			UE_CLOG(!Run && ReportFile.IsEmpty(), LogPlaytestBots, Error, TEXT("No bot got a pawn that stands on the ground within %.0f s. Start in a playable level whose game mode has a default pawn and a player start."), StartupSeconds);
-			StopRun();
+			const FString Why = FString::Printf(TEXT("No bot got a pawn that stands on the ground within %.0f s in %s"), StartupSeconds, World ? *World->GetMapName() : TEXT("no level"));
+			Conclude(Why);
+			Finish(Why + TEXT(". Start in a playable level whose game mode has a default pawn and a player start."));
 		}
 		return;
 	}
 	const FString Map = UWorld::RemovePIEPrefix(World->GetMapName());
 	if (Run && Map != LevelName)
 	{
-		// Another level is another run, for as long as time remains.
+		// Another level is another run, for as long as time remains. A lobby that was only passed through is none.
 		SecondsLeft -= Run->Time();
-		TArray<FBody> Kept = MoveTemp(Bodies);
-		Bodies.Reset();
+		if (Run->Time() < ShortestRun && Run->Findings().empty())
+		{
+			IFileManager::Get().Delete(*RunFile);
+			Run.Reset();
+		}
 		Conclude();
-		Bodies = MoveTemp(Kept);
+		if (SecondsLeft < ShortestRun)
+		{
+			Finish(TEXT("Every level was left within a minute."));
+			return;
+		}
 	}
 	Level = World;
+	Phase = EPlaytestPhase::Playing;
 	if (!Run)
 	{
 		Begin(World, Map);
 	}
-	Phase = EPlaytestPhase::Playing;
+}
+
+void UPlaytestSubsystem::AddPlayers(UWorld* World)
+{
+	UGameInstance* Game = GetGameInstance();
+	if (UGameViewportClient* Viewport = Game->GetGameViewportClient())
+	{
+		// Like more people joining at this machine: login, player controller, input and, on a client, prediction are the game's own.
+		while (Game->GetLocalPlayers().Num() < FMath::Min(Options.Bots, Viewport->MaxSplitscreenPlayers))
+		{
+			FString Error;
+			ULocalPlayer* Player = Game->CreateLocalPlayer(Game->GetLocalPlayers().Num(), Error, true);
+			if (!Player)
+			{
+				UE_LOG(LogPlaytestBots, Warning, TEXT("The game takes no more local players: %s"), *Error);
+				break;
+			}
+			OwnPlayers.Add(Player);
+			UGameplayStatics::SetForceDisableSplitscreen(World, true); // Drawing the level several times would spoil the frame times.
+		}
+		for (ULocalPlayer* Player : Game->GetLocalPlayers())
+		{
+			if (Player && Bodies.Num() < Options.Bots)
+			{
+				Bodies.AddDefaulted_GetRef().Player = Player;
+			}
+		}
+	}
+	if (World->GetNetMode() == NM_Client)
+	{
+		return;
+	}
+	while (Bodies.Num() < Options.Bots)
+	{
+		FActorSpawnParameters Parameters;
+		Parameters.ObjectFlags = RF_Transient;
+		Parameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		APlaytestBotController* Bot = World->SpawnActor<APlaytestBotController>(FVector::ZeroVector, FRotator::ZeroRotator, Parameters);
+		if (!Bot)
+		{
+			break;
+		}
+		Bodies.AddDefaulted_GetRef().Controller = Bot;
+		Adapter->Respawn(Bot);
+	}
+	// A match waits for people to log in. Where there are only bots, nobody will.
+	AGameMode* Mode = Cast<AGameMode>(World->GetAuthGameMode());
+	if (Mode && Game->GetLocalPlayers().IsEmpty() && !Mode->HasMatchStarted() && !Mode->bDelayedStart)
+	{
+		Mode->StartMatch();
+	}
 }
 
 bool UPlaytestSubsystem::FindBodies(UWorld* World)
 {
-	const bool bServer = World->GetNetMode() != NM_Client;
-	if (bServer && !World->GetAuthGameMode())
+	if (World->GetNetMode() != NM_Client && !World->GetAuthGameMode())
 	{
 		return false;
 	}
 	if (Bodies.IsEmpty())
 	{
-		APlayerController* Local = World->GetFirstPlayerController();
-		if (Local && Local->IsLocalPlayerController())
-		{
-			Bodies.AddDefaulted_GetRef().Controller = Local;
-		}
-		while (bServer && Bodies.Num() < Options.Bots)
-		{
-			FActorSpawnParameters Parameters;
-			Parameters.ObjectFlags = RF_Transient;
-			Parameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-			APlaytestBotController* Bot = World->SpawnActor<APlaytestBotController>(FVector::ZeroVector, FRotator::ZeroRotator, Parameters);
-			if (!Bot)
-			{
-				break;
-			}
-			if (Bot->PlayerState && GetDefault<UPlaytestSettings>()->bBotsCountAsPlayers)
-			{
-				Bot->PlayerState->SetIsABot(false);
-			}
-			FBody& Body = Bodies.AddDefaulted_GetRef();
-			Body.Controller = Bot;
-			Body.bOurs = true;
-			Adapter->Respawn(Bot);
-		}
+		AddPlayers(World);
 	}
-	for (const FBody& Body : Bodies)
+	bool bReady = false;
+	for (FBody& Body : Bodies)
 	{
-		const APawn* Pawn = Body.Controller.IsValid() ? Body.Controller->GetPawn() : nullptr;
-		if (Pawn && PlaytestBots::IsGrounded(*Pawn))
-		{
-			return true;
-		}
+		const APawn* Pawn = PawnOf(Body);
+		bReady |= Pawn && PlaytestBots::IsGrounded(*Pawn);
 	}
-	return false;
+	return bReady;
+}
+
+APawn* UPlaytestSubsystem::PawnOf(FBody& Body)
+{
+	if (Body.Player.IsValid())
+	{
+		Body.Controller = Body.Player->PlayerController.Get(); // Comes some time after the player joined a server, and may be replaced.
+	}
+	return Body.Controller.IsValid() ? Body.Controller->GetPawn() : nullptr;
 }
 
 void UPlaytestSubsystem::Begin(UWorld* World, const FString& Map)
 {
 	const UPlaytestSettings& Settings = *GetDefault<UPlaytestSettings>();
 	SessionConfig Config;
-	for (const FBody& Body : Bodies)
+	bool bAllPlain = true; // Controllers of this plugin, not of the game.
+	for (FBody& Body : Bodies)
 	{
-		if (const APawn* Pawn = Body.Controller.IsValid() ? Body.Controller->GetPawn() : nullptr)
+		bAllPlain &= !Body.Player.IsValid();
+	}
+	for (FBody& Body : Bodies)
+	{
+		if (const APawn* Pawn = PawnOf(Body))
 		{
 			Config.Map = PlaytestBots::MeasurePawn(*Pawn);
 			break;
@@ -310,12 +389,24 @@ void UPlaytestSubsystem::Begin(UWorld* World, const FString& Map)
 		Run->AddBot(PlayerModel::FromSkill(Options.WorstSkill + (Options.BestSkill - Options.WorstSkill) * Share, Mix(Config.Seed, uint64(Index))));
 	}
 
-	FindInterests();
-	for (int32 Index = 0; Index < Interests.Num(); ++Index)
+	const AGameModeBase* Mode = World->GetAuthGameMode();
+	if (bAllPlain && Mode && Mode->PlayerControllerClass && Mode->PlayerControllerClass != APlayerController::StaticClass())
 	{
-		if (IsValid(Interests[Index].Actor))
+		Run->AddBlindSpot("no-own-controller", "On a dedicated server the bots are plain player controllers that never logged in, so what "
+			+ PlaytestBots::ToCore(Mode->PlayerControllerClass->GetName()) + " and the login do for players was not tested. Start a game client with the server's address and -PlaytestBots=4 for that.");
+	}
+	if (!FApp::CanEverRender())
+	{
+		Run->AddBlindSpot("no-graphics", "The game ran without graphics, so frame times leave out all drawing.");
+	}
+
+	bUsedPlaces = false;
+	FindPlaces();
+	for (const FPlace& Each : Places)
+	{
+		if (Each.Actor.IsValid())
 		{
-			Run->AddGoal(ToCore(InterestPlaces[Index]), PlaytestBots::ToCore(Interests[Index].Actor->GetActorNameOrLabel()));
+			Run->AddGoal(ToCore(Each.Where), PlaytestBots::ToCore(Each.Actor->GetActorNameOrLabel()));
 		}
 	}
 	for (TActorIterator<AActor> It(World); It; ++It)
@@ -333,6 +424,8 @@ void UPlaytestSubsystem::Begin(UWorld* World, const FString& Map)
 	Clock = FrameEnd = 0.;
 	NextSample = NextSave = 0.;
 	Logged = 0;
+	bSourcesLogged = false;
+	PlaytestBots::WriteResult(Options.Folder, Verdict::Running, TEXT("Playing ") + Map + TEXT(". If the game is no longer running, it crashed or was killed: start it with -PlaytestMinutes=0 for a report about that."), *Results);
 	UE_LOG(LogPlaytestBots, Display, TEXT("Playing %s with %d bots, seed %d, for %.1f minutes. Steps %.0f cm, jumps %.0f cm."), *Map, Bodies.Num(), Options.Seed, SecondsLeft / 60., Config.Map.StepHeight, Config.Map.JumpHeight);
 }
 
@@ -343,22 +436,46 @@ RunRecord UPlaytestSubsystem::MakeRecord(bool bFinished) const
 	Record.Build = PlaytestBots::ToCore(Options.Build);
 	Record.StartedAt = StartedAt;
 	Record.bFinished = bFinished;
+	Record.Sources = PlaytestBots::ToCore(FString::Printf(TEXT("%s; places to use: %d"), *Adapter->DescribeSources(), Places.Num()));
+	Record.Process = PlaytestBots::ToCore(PlaytestBots::ProcessName());
 	return Record;
 }
 
-void UPlaytestSubsystem::Conclude()
+void UPlaytestSubsystem::EndPlaying()
 {
-	if (Run)
+	TMap<FString, FString> Gaps;
+	Adapter->DescribeGaps(Gaps);
+	if (!bUsedPlaces)
 	{
-		Run->Finish();
-		LogFindings();
-		SeriousProblems += PlaytestBots::ReportRun(Options.Folder, RunFile, MakeRecord(true), ReportFile);
-		Run.Reset();
+		Gaps.Add(TEXT("no-places"), TEXT("No actor is known as something players use, so the bots opened no doors, bought nothing and picked nothing up. Doors that stay shut hide what lies behind them. List what there is under Interests, or tag it."));
 	}
-	ReleaseBodies();
+	for (const TPair<FString, FString>& Each : Gaps)
+	{
+		Run->AddBlindSpot(PlaytestBots::ToCore(Each.Key), PlaytestBots::ToCore(Each.Value));
+	}
+	Run->Finish();
+	LogFindings();
 }
 
-void UPlaytestSubsystem::ReleaseBodies()
+void UPlaytestSubsystem::Conclude(const FString& WhyEarly)
+{
+	if (!Run)
+	{
+		return;
+	}
+	if (Phase != EPlaytestPhase::Replaying)
+	{
+		if (!WhyEarly.IsEmpty())
+		{
+			Run->AddBlindSpot("ended-early", PlaytestBots::ToCore(FString::Printf(TEXT("%s after %.1f of %.1f minutes."), *WhyEarly, Run->Time() / 60., SecondsLeft / 60.)));
+		}
+		EndPlaying();
+	}
+	PlaytestBots::ReportRun(Options.Folder, RunFile, MakeRecord(true), *Results);
+	Run.Reset();
+}
+
+void UPlaytestSubsystem::ReleaseBodies(bool bRemovePlayers)
 {
 	for (FBody& Body : Bodies)
 	{
@@ -372,27 +489,47 @@ void UPlaytestSubsystem::ReleaseBodies()
 				Pawn->SetCanBeDamaged(true);
 			}
 		}
-		if (Controller && Body.bOurs)
+		const bool bPlain = Controller && Controller->IsA<APlaytestBotController>();
+		if (Pawn && Pawn->HasAuthority() && (bPlain || (bRemovePlayers && OwnPlayers.Contains(Body.Player))))
 		{
-			if (Pawn)
-			{
-				Pawn->Destroy();
-			}
+			Pawn->Destroy();
+		}
+		if (bPlain)
+		{
 			Controller->Destroy();
 		}
 	}
 	Bodies.Reset();
+	if (bRemovePlayers && !OwnPlayers.IsEmpty())
+	{
+		for (const TWeakObjectPtr<ULocalPlayer>& Player : OwnPlayers)
+		{
+			if (Player.IsValid())
+			{
+				GetGameInstance()->RemoveLocalPlayer(Player.Get());
+			}
+		}
+		OwnPlayers.Reset();
+		UGameplayStatics::SetForceDisableSplitscreen(GetGameInstance(), false);
+	}
 }
 
-void UPlaytestSubsystem::Finish(int32 ExitCode)
+void UPlaytestSubsystem::Finish(const FString& Message)
 {
+	ReleaseBodies(true);
 	Phase = EPlaytestPhase::Idle;
-	ReleaseBodies();
-	UE_LOG(LogPlaytestBots, Display, TEXT("Playtest done, %d serious problems. Report: %s"), SeriousProblems, ReportFile.IsEmpty() ? TEXT("none") : *ReportFile);
-	OnFinished.Broadcast(ReportFile, SeriousProblems);
-	if (Options.bExitWhenDone)
+	Watchdog.Reset();
+	const Verdict Result = Results->Get();
+	const FString Outcome = PlaytestBots::ToUnreal(VerdictName(Result));
+	const FString Told = Results->Reports.IsEmpty() ? Message : FString::Printf(TEXT("%d serious problems. Reports: %s"), Results->Serious, *FString::Join(Results->Reports, TEXT(", ")));
+	PlaytestBots::WriteResult(Options.Folder, Result, Told, *Results);
+	UE_LOG(LogPlaytestBots, Display, TEXT("Playtest done: %s. %s"), *Outcome, *Told);
+	OnFinished.Broadcast(Outcome, Results->Reports, Results->Serious);
+	if (Options.bExitWhenDone && !GIsEditor)
 	{
-		FPlatformMisc::RequestExitWithStatus(false, uint8(ExitCode));
+		// Forced, because an ordinary exit ends with whatever code the rest of the shutdown comes to.
+		GLog->Flush();
+		FPlatformMisc::RequestExitWithStatus(true, uint8(ExitCode(Result)));
 	}
 }
 
@@ -417,14 +554,15 @@ void UPlaytestSubsystem::Play(UWorld* World, float DeltaSeconds)
 		Clock -= StepSeconds;
 		Step(World);
 	}
-	for (const FBody& Body : Bodies)
+	for (FBody& Body : Bodies)
 	{
-		APawn* Pawn = Body.bAlive && Body.Controller.IsValid() ? Body.Controller->GetPawn() : nullptr;
+		APawn* Pawn = Body.bAlive ? PawnOf(Body) : nullptr;
 		if (Pawn && Body.Input.Move > 0)
 		{
 			Adapter->Move(Pawn, FRotator(0., Body.Input.MoveYaw(), 0.).Vector());
 		}
 	}
+	Adapter->HoldActions();
 
 	const double Time = Run->Time();
 	if (!bReplaying && Time >= NextSample)
@@ -444,8 +582,7 @@ void UPlaytestSubsystem::Play(UWorld* World, float DeltaSeconds)
 	}
 	if (!bReplaying && Time >= SecondsLeft)
 	{
-		Run->Finish();
-		LogFindings();
+		EndPlaying();
 		// A client cannot put its player where a recording begins.
 		if (Run->IsReducing() && World->GetNetMode() != NM_Client)
 		{
@@ -454,11 +591,13 @@ void UPlaytestSubsystem::Play(UWorld* World, float DeltaSeconds)
 			Adapter->PrepareReplays();
 			return;
 		}
-		StopRun();
+		Conclude();
+		Finish(FString());
 	}
 	else if (bReplaying && (!Run->IsReducing() || Time >= ReplayUntil))
 	{
-		StopRun();
+		Conclude();
+		Finish(FString());
 	}
 }
 
@@ -485,26 +624,35 @@ void UPlaytestSubsystem::Step(UWorld* World)
 	LogFindings();
 }
 
-void UPlaytestSubsystem::FindInterests()
+void UPlaytestSubsystem::FindPlaces()
 {
 	NextScan = Run->Time() + ScanSeconds;
-	Interests.Reset();
+	TArray<FPlaytestInterest> Interests;
 	Adapter->GatherInterests(Interests);
-	InterestPlaces.Reset();
+	Places.Reset();
 	for (const FPlaytestInterest& Each : Interests)
 	{
-		InterestPlaces.Add(IsValid(Each.Actor) ? PlaytestBots::FloorNear(*Each.Actor) : FVector::ZeroVector);
+		if (IsValid(Each.Actor))
+		{
+			Places.Add({Each.Actor.Get(), PlaytestBots::FloorNear(*Each.Actor), Each.Kind, Each.Worth});
+		}
 	}
+	bUsedPlaces |= !Places.IsEmpty();
 }
 
 /** Gathers what all bots see in common. */
 void UPlaytestSubsystem::LookAround(UWorld* World)
 {
-	Threats.Reset();
+	TArray<FPlaytestThreat> Threats;
 	Adapter->GatherThreats(Threats);
+	Enemies.Reset();
+	for (const FPlaytestThreat& Each : Threats)
+	{
+		Enemies.Add({Each.Actor.Get(), Each.Reach, Each.bHunting});
+	}
 	if (Run->Time() >= NextScan)
 	{
-		FindInterests();
+		FindPlaces();
 	}
 	Players.Reset();
 	const auto AddPlayer = [this](APawn* Pawn)
@@ -514,9 +662,9 @@ void UPlaytestSubsystem::LookAround(UWorld* World)
 			Players.Add({Pawn, Adapter->DescribePlayer(Pawn)});
 		}
 	};
-	for (const FBody& Body : Bodies)
+	for (FBody& Body : Bodies)
 	{
-		AddPlayer(Body.Controller.IsValid() ? Body.Controller->GetPawn() : nullptr);
+		AddPlayer(PawnOf(Body));
 	}
 	if (const AGameStateBase* Game = World->GetGameState())
 	{
@@ -530,15 +678,10 @@ void UPlaytestSubsystem::LookAround(UWorld* World)
 Observation UPlaytestSubsystem::Observe(FBody& Body, UWorld* World)
 {
 	Observation Seen;
-	APawn* Pawn = Body.Controller.IsValid() ? Body.Controller->GetPawn() : nullptr;
+	APawn* Pawn = PawnOf(Body);
 	const FPlayer* Self = Players.FindByPredicate([Pawn](const FPlayer& Each) { return Each.Pawn == Pawn; });
 	// A body that is gone counts as dead for one step, even if there is a new one already.
 	const bool bReplaced = Body.bAlive && !Body.LastPawn.IsValid();
-	if (Pawn && Pawn != Body.LastPawn.Get() && Body.bOurs && World->IsPartitionedWorld() && !Pawn->FindComponentByClass<UWorldPartitionStreamingSourceComponent>())
-	{
-		// The level loads around player controllers only, and bots have none.
-		Pawn->AddComponentByClass(UWorldPartitionStreamingSourceComponent::StaticClass(), false, FTransform::Identity, false);
-	}
 	Body.LastPawn = Pawn;
 	Body.bAlive = Self && Self->State.bAlive && !bReplaced;
 	Seen.bAlive = Body.bAlive;
@@ -583,28 +726,27 @@ Observation UPlaytestSubsystem::Observe(FBody& Body, UWorld* World)
 	Seen.Probes = Body.Probes;
 
 	SeenThreats.clear();
-	for (const FPlaytestThreat& Each : Threats)
+	for (const FEnemy& Each : Enemies)
 	{
-		if (IsValid(Each.Actor))
+		if (Each.Actor.IsValid())
 		{
-			const FVector At = FeetOf(*Each.Actor);
-			const bool bVisible = FVector::DistSquared(At, Feet) < SightDistance * SightDistance && PlaytestBots::CanSee(*Pawn, *Each.Actor);
+			const FVector At = FeetOf(*Each.Actor.Get());
+			const bool bVisible = FVector::DistSquared(At, Feet) < SightDistance * SightDistance && PlaytestBots::CanSee(*Pawn, *Each.Actor.Get());
 			SeenThreats.push_back({Each.Actor->GetUniqueID(), ToCore(At), Each.Reach, Each.bHunting, bVisible});
 		}
 	}
 	SeenInterests.clear();
-	for (int32 Index = 0; Index < Interests.Num(); ++Index)
+	for (const FPlace& Each : Places)
 	{
-		const FPlaytestInterest& Each = Interests[Index];
-		if (IsValid(Each.Actor))
+		if (Each.Actor.IsValid())
 		{
-			SeenInterests.push_back({Each.Actor->GetUniqueID(), ToCore(Each.Kind), ToCore(InterestPlaces[Index]), Each.Worth, !Each.Actor->IsHidden()});
+			SeenInterests.push_back({Each.Actor->GetUniqueID(), ToCore(Each.Kind), ToCore(Each.Where), Each.Worth, !Each.Actor->IsHidden()});
 		}
 	}
 	SeenAllies.clear();
 	for (const FPlayer& Each : Players)
 	{
-		if (Each.Pawn != Pawn && (Each.State.bAlive || Each.State.bDown))
+		if (Each.Pawn != Pawn && IsValid(Each.Pawn) && (Each.State.bAlive || Each.State.bDown))
 		{
 			const Vec3 At = ToCore(FeetOf(*Each.Pawn));
 			SeenAllies.push_back({At, Each.State.bDown});

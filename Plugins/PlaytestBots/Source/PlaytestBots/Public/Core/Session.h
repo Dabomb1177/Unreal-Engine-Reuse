@@ -50,6 +50,8 @@ public:
 	void EndStep();
 
 	void AddFrame(const Vec3& Where, double Milliseconds) { Frames.Add(Where, Milliseconds, Time()); }
+	/** Something the game cannot tell the bots, like their health. Kept once per id. */
+	void AddBlindSpot(std::string Id, std::string Detail);
 	void AddMemory(double Megabytes) { Memory.Add(Megabytes, Time()); }
 
 	/** Ends playing, judges what needs the whole run, and starts replaying. From here on Step plays recordings to shorten them. */
@@ -83,8 +85,10 @@ private:
 		int Cell = -1, Home = -1;
 		double CellSince = 0;
 		int SinceLook = 0;
-		bool bAlive = false, bHasSpawn = false, bMoved = true;
-		bool bAway = false, bPromising = false;
+		bool bAlive = false, bHasSpawn = false;
+		bool bMoved = false;  // It was to be put back at Spawn in the last step.
+		double AskedAt = 0;   // When that was.
+		bool bAway = false;
 		std::vector<Reproduction> Entry; // How it got to where it may be trapped or safe.
 		Vec3 EntryPosition;
 
@@ -116,6 +120,8 @@ private:
 	/** True when judged, with the verdict in bShown. */
 	bool Judge(Job& Work, const Observation& Seen, bool& bShown, Action& Input);
 	void StoreResult(const Job& Work);
+	std::vector<BlindSpot> FindBlindSpots() const;
+	bool HasSeenLittle() const { return Known.VisitedCells() < 25; }
 
 	SessionConfig Config;
 	ExplorationMap Known;
@@ -123,6 +129,7 @@ private:
 	std::vector<std::string> GoalNames;
 	std::vector<Vec3> Claims, Tests; // Of the other bots, while one decides.
 	ThreatTracker Threats;
+	AttentionWatch Attention;
 	FightStats Fight;
 	FrameStats Frames;
 	MemoryWatch Memory;
@@ -131,6 +138,10 @@ private:
 	std::vector<Job> Jobs;
 	std::size_t NextJob = 0;
 	int Unfinished = 0;
+	std::vector<BlindSpot> Blind;
+	double PlayedSeconds = 0; // Of all bots together, alive and free to move.
+	bool bProgress = false;   // The game says how far it is.
+	int Refused = 0; // Times a bot was not where it was to be put.
 	std::uint64_t Steps = 0, PlayedSteps = 0;
 	double ProgressNow = -1;
 	int StageNow = 0;

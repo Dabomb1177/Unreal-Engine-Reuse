@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
-#include <set>
 
 namespace reuse::playtestbots
 {
@@ -108,11 +107,17 @@ struct Fields
 };
 }
 
+bool IsSameRun(const RunRecord& A, const RunRecord& B)
+{
+	return A.StartedAt == B.StartedAt && A.Seed == B.Seed && A.Map == B.Map && A.Process == B.Process;
+}
+
 std::string WriteRun(const RunRecord& Run)
 {
 	std::string Text = "playtest-run\t1\n";
 	Text += "map\t" + Escaped(Run.Map) + "\nbuild\t" + Escaped(Run.Build) + "\n";
 	Append(Text, "started\t%lld\nseed\t%llu\nbots\t%d\nseconds\t%.1f\nfinished\t%d\ncovered\t%d\n", (long long)Run.StartedAt, (unsigned long long)Run.Seed, Run.Bots, Run.Seconds, int(Run.bFinished), int(Run.bCovered));
+	Text += "sources\t" + Escaped(Run.Sources) + "\nprocess\t" + Escaped(Run.Process) + "\n";
 	for (const auto& [Name, Value] : Run.Metrics)
 	{
 		if (std::fabs(Value) < 1e15)
@@ -134,6 +139,10 @@ std::string WriteRun(const RunRecord& Run)
 		{
 			Append(Text, "do\t%d\t%d\t%d\t%d\t%u\n", int(Part.Input.Move), int(Part.Input.Buttons), int(Part.Input.Yaw), int(Part.Input.Pitch), unsigned(Part.Steps));
 		}
+	}
+	for (const BlindSpot& Each : Run.BlindSpots)
+	{
+		Text += "blind\t" + Escaped(Each.Id) + "\t" + Escaped(Each.Detail) + "\n";
 	}
 	return Text + "end\n";
 }
@@ -174,6 +183,8 @@ bool ReadRun(std::string_view Text, RunRecord& Run)
 		else if (Kind == "seconds") { Run.Seconds = In.Number(0, 1e9); }
 		else if (Kind == "finished") { Run.bFinished = In.Number(0, 1) != 0; }
 		else if (Kind == "covered") { Run.bCovered = In.Number(0, 1) != 0; }
+		else if (Kind == "sources") { Run.Sources = In.Words(); }
+		else if (Kind == "process") { Run.Process = In.Words(); }
 		else if (Kind == "metric")
 		{
 			const std::string Name = In.Words();
@@ -196,6 +207,12 @@ bool ReadRun(std::string_view Text, RunRecord& Run)
 			New.Id = In.Words();
 			New.Detail = In.Words();
 			In.bGood &= New.Kind != Problem::Count;
+		}
+		else if (Kind == "blind")
+		{
+			BlindSpot& New = Run.BlindSpots.emplace_back();
+			New.Id = In.Words();
+			New.Detail = In.Words();
 		}
 		else if (Kind == "start" && !Run.Findings.empty()) { Run.Findings.back().Repro.Start = In.Place(); }
 		else if (Kind == "do" && !Run.Findings.empty())
@@ -246,7 +263,7 @@ std::uint64_t HashText(std::string_view Text)
 }
 }
 
-History::History(std::vector<RunRecord> InRuns, std::span<const std::string> Accepted) : AllRuns(std::move(InRuns))
+History::History(std::vector<RunRecord> InRuns, std::span<const std::string> Accepted) : AllRuns(std::move(InRuns)), Fine(Accepted.begin(), Accepted.end())
 {
 	std::stable_sort(AllRuns.begin(), AllRuns.end(), [](const RunRecord& A, const RunRecord& B) { return std::tie(A.StartedAt, A.Seed) < std::tie(B.StartedAt, B.Seed); });
 	std::set<std::string, std::less<>> Used;
@@ -288,8 +305,9 @@ History::History(std::vector<RunRecord> InRuns, std::span<const std::string> Acc
 			}
 			KnownProblem& Same = All[Match];
 			Each.Id = Same.Id;
-			// Keep the best instructions found so far: confirmed ones first, then the shortest.
-			const bool bKeepOld = Same.Latest.ReplaysShown > 0 && (Each.ReplaysShown == 0 || Same.Latest.Repro.Steps() < Each.Repro.Steps());
+			// Keep the best instructions found in this build: confirmed ones first, then the shortest. Those of another build
+			// may no longer work.
+			const bool bKeepOld = Same.LastBuild == Run.Build && Same.Latest.ReplaysShown > 0 && (Each.ReplaysShown == 0 || Same.Latest.Repro.Steps() < Each.Repro.Steps());
 			Finding Before = std::move(Same.Latest);
 			Same.Latest = Each;
 			if (bKeepOld)
@@ -305,7 +323,7 @@ History::History(std::vector<RunRecord> InRuns, std::span<const std::string> Acc
 	for (std::size_t I = 0; I < All.size(); ++I)
 	{
 		KnownProblem& Each = All[I];
-		Each.bAccepted = std::find(Accepted.begin(), Accepted.end(), Each.Id) != Accepted.end();
+		Each.bAccepted = IsAccepted(Each.Id);
 		const auto Newest = std::find_if(AllRuns.rbegin(), AllRuns.rend(), [&](const RunRecord& Run) { return Run.Map == Origins[I].Map; });
 		for (const RunRecord& Run : AllRuns)
 		{
@@ -321,7 +339,7 @@ History::History(std::vector<RunRecord> InRuns, std::span<const std::string> Acc
 
 const RunRecord* History::FindRun(const RunRecord& Same) const
 {
-	const auto Found = std::find_if(AllRuns.begin(), AllRuns.end(), [&](const RunRecord& Run) { return Run.StartedAt == Same.StartedAt && Run.Seed == Same.Seed && Run.Map == Same.Map; });
+	const auto Found = std::find_if(AllRuns.begin(), AllRuns.end(), [&](const RunRecord& Run) { return IsSameRun(Run, Same); });
 	return Found == AllRuns.end() ? nullptr : &*Found;
 }
 
@@ -586,12 +604,80 @@ int CountSerious(const RunRecord& Run, const History& Past, const ReportOptions&
 	return int(std::count_if(Problems.begin(), Problems.end(), [&](const KnownProblem& Each) { return IsSerious(Each, Run, Options); }));
 }
 
+const char* VerdictName(Verdict Which)
+{
+	constexpr const char* Names[] = {"passed", "not judged", "problems", "no result", "hung", "running"};
+	return Names[std::size_t(Which)];
+}
+
+int ExitCode(Verdict Which)
+{
+	constexpr int Codes[] = {0, 11, 10, 12, 13, 12};
+	return Codes[std::size_t(Which)];
+}
+
+std::string WriteOutcome(Verdict Which, std::string_view Message, int Serious, const std::vector<std::string>& Reports)
+{
+	std::string Text = "{\n\t\"outcome\": " + Quoted(VerdictName(Which)) + ",\n\t\"exit_code\": " + (Which == Verdict::Running ? "null" : std::to_string(ExitCode(Which)))
+		+ ",\n\t\"serious\": " + std::to_string(Serious) + ",\n\t\"message\": " + Quoted(Message) + ",\n\t\"reports\": [";
+	const char* Comma = "";
+	for (const std::string& Each : Reports)
+	{
+		Text += Comma + Quoted(Each);
+		Comma = ", ";
+	}
+	return Text + "]\n}\n";
+}
+
+Verdict Judge(const RunRecord& Run, const History& Past, const ReportOptions& Options)
+{
+	if (CountSerious(Run, Past, Options) > 0)
+	{
+		return Verdict::Problems;
+	}
+	const bool bSighted = std::all_of(Run.BlindSpots.begin(), Run.BlindSpots.end(), [&](const BlindSpot& Each) { return Past.IsAccepted(Each.Id); });
+	return Run.bFinished && bSighted ? Verdict::Passed : Verdict::NotJudged;
+}
+
+namespace
+{
+/** What not even a run that saw everything can promise. The numbers are those of the tests DeadlyPlacesStandOutFromLuck and ADifficultySpikeIsNoSteadyClimb. */
+std::vector<std::string> Limits(const RunRecord& Run)
+{
+	std::vector<std::string> Result;
+	Result.push_back("Deadly areas and difficulty spikes are only reported when bad luck cannot explain them. In simulated games about one in four real ones went unnoticed, so none reported does not mean none there. Longer runs find more.");
+	if (!Run.bCovered)
+	{
+		Result.push_back("Some places were not tried yet, so nothing is said about which places cannot be reached. A longer run or more bots would tell.");
+	}
+	if (Run.Seconds < 600)
+	{
+		Result.push_back("Memory leaks need a run of ten minutes or more to show.");
+	}
+	return Result;
+}
+}
+
 std::string WriteJson(const RunRecord& Run, const History& Past, const ReportOptions& Options)
 {
-	std::string Text = "{\n\t\"map\": " + Quoted(Run.Map) + ",\n\t\"build\": " + Quoted(Run.Build);
-	Append(Text, ",\n\t\"seed\": %llu,\n\t\"started\": %lld,\n\t\"bots\": %d,\n\t\"minutes\": %.1f,\n\t\"finished\": %s,\n\t\"fully_explored\": %s,\n\t\"serious\": %d,\n\t\"metrics\": {",
+	std::string Text = "{\n\t\"map\": " + Quoted(Run.Map) + ",\n\t\"build\": " + Quoted(Run.Build) + ",\n\t\"verdict\": " + Quoted(VerdictName(Judge(Run, Past, Options)));
+	Append(Text, ",\n\t\"seed\": %llu,\n\t\"started\": %lld,\n\t\"bots\": %d,\n\t\"minutes\": %.1f,\n\t\"finished\": %s,\n\t\"fully_explored\": %s,\n\t\"serious\": %d,\n\t\"not_judged\": [",
 		(unsigned long long)Run.Seed, (long long)Run.StartedAt, Run.Bots, Run.Seconds / 60, Yes(Run.bFinished), Yes(Run.bCovered), CountSerious(Run, Past, Options));
 	const char* Comma = "";
+	for (const BlindSpot& Each : Run.BlindSpots)
+	{
+		Text += std::string(Comma) + "\n\t\t{\"id\": " + Quoted(Each.Id) + ", \"accepted\": " + Yes(Past.IsAccepted(Each.Id)) + ", \"detail\": " + Quoted(Each.Detail) + "}";
+		Comma = ",";
+	}
+	Text += "],\n\t\"limits\": [";
+	Comma = "";
+	for (const std::string& Each : Limits(Run))
+	{
+		Text += std::string(Comma) + "\n\t\t" + Quoted(Each);
+		Comma = ",";
+	}
+	Text += "],\n\t\"read_from_game\": " + Quoted(Run.Sources) + ",\n\t\"metrics\": {";
+	Comma = "";
 	for (const auto& [Name, Value] : Run.Metrics)
 	{
 		Text += Comma + Quoted(Name) + ": " + Number(Value);
@@ -637,7 +723,28 @@ std::string WriteMarkdown(const RunRecord& Run, const History& Past, const Repor
 	std::string Text = "# Playtest of " + Run.Map + ", build " + Run.Build + "\n\n";
 	Append(Text, "%d bots, %.0f minutes, seed %llu. %s. ", Run.Bots, Run.Seconds / 60, (unsigned long long)Run.Seed, Run.bFinished ? "Finished" : "**The game stopped before the run finished**");
 	Append(Text, "%.0f square metres covered; %s.\n\n", Run.Metrics.contains("area_covered_m2") ? Run.Metrics.at("area_covered_m2") : 0.0, Run.bCovered ? "every place that looked reachable was tried" : "some places were not tried yet, so unreachable places are not judged");
-	Append(Text, "**%d serious problems in this run.**\n", CountSerious(Run, Past, Options));
+	const Verdict Result = Judge(Run, Past, Options);
+	const int Serious = CountSerious(Run, Past, Options);
+	if (Result == Verdict::Problems)
+	{
+		Append(Text, "**%d serious problem%s in this run.**\n", Serious, Serious == 1 ? "" : "s");
+	}
+	else
+	{
+		Text += Result == Verdict::Passed ? "**Passed: no serious problems.**\n" : "**Nothing serious was found, but this run was in no position to tell.**\n";
+	}
+	if (!Run.Sources.empty())
+	{
+		Text += "\nWhat the bots read from the game: " + Run.Sources + "\n";
+	}
+	if (!Run.BlindSpots.empty())
+	{
+		Text += "\n## Not judged\n\nThe run could not see the following. That nothing is reported about it means nothing.\n\n";
+		for (const BlindSpot& Each : Run.BlindSpots)
+		{
+			Text += "- **" + Each.Id + "**" + (Past.IsAccepted(Each.Id) ? " (accepted)" : "") + ": " + Each.Detail + "\n";
+		}
+	}
 
 	std::string Gone, Accepted;
 	int Position = 0;
@@ -681,6 +788,8 @@ std::string WriteMarkdown(const RunRecord& Run, const History& Past, const Repor
 	}
 	if (!Gone.empty()) { Text += "\n## No longer seen\n\n" + Gone; }
 	if (!Accepted.empty()) { Text += "\n## Accepted as intended\n\n" + Accepted; }
+	Text += "\n## How far to trust this\n\n";
+	for (const std::string& Each : Limits(Run)) { Text += "- " + Each + "\n"; }
 	return Text;
 }
 }

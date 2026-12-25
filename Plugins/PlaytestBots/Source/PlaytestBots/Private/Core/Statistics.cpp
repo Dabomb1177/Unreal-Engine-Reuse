@@ -30,10 +30,17 @@ double PoissonTail(int Hits, double Expected)
 {
 	if (Hits <= 0) { return 1; }
 	if (!(Expected > 0)) { return 0; }
+	if (Expected > 1e9) { return 1; }
+	const auto Exactly = [&](int K) { return std::exp(K * std::log(Expected) - Expected - std::lgamma(K + 1.0)); };
 	double Sum = 0;
-	for (int K = Hits; K < Hits + 100000; ++K)
+	if (Expected > Hits)
 	{
-		const double Term = std::exp(K * std::log(Expected) - Expected - std::lgamma(K + 1.0));
+		for (int K = 0; K < Hits; ++K) { Sum += Exactly(K); }
+		return std::clamp(1 - Sum, 0.0, 1.0);
+	}
+	for (int K = Hits;; ++K)
+	{
+		const double Term = Exactly(K);
 		Sum += Term;
 		if (K > Expected && Term <= Sum * 1e-12) { break; }
 	}

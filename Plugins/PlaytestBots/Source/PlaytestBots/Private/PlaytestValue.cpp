@@ -1,37 +1,96 @@
 #include "PlaytestValue.h"
 
 #include "Components/ActorComponent.h"
+#include "Core/Names.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/Controller.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerState.h"
+#include "PlaytestFiles.h"
+#include "UObject/Class.h"
+#include "UObject/UObjectHash.h"
 #include "UObject/UnrealType.h"
 
 namespace
 {
-/** Follows a dotted name from a class to the value. Empty if any part is missing or the last is not a number or flag. */
-TArray<const FProperty*> FindPath(const UStruct* Owner, const FName Name)
+const FProperty* FindMember(const UStruct* Owner, const FString& Name)
 {
-	TArray<const FProperty*> Path;
+	if (const FProperty* Exact = FindFProperty<FProperty>(Owner, *Name))
+	{
+		return Exact;
+	}
+	const std::string Wanted = reuse::playtestbots::PlainName(PlaytestBots::ToCore(Name));
+	for (TFieldIterator<FProperty> It(Owner); It; ++It)
+	{
+		if (reuse::playtestbots::PlainName(PlaytestBots::ToCore(It->GetName())) == Wanted)
+		{
+			return *It;
+		}
+	}
+	return nullptr;
+}
+
+bool IsValue(const FProperty* Property)
+{
+	return Property && (CastField<FNumericProperty>(Property) || CastField<FBoolProperty>(Property));
+}
+
+/** Known by name, so that games without gameplay abilities do not need that plugin. */
+bool IsAttributeSet(const UObject& Object)
+{
+	static const FName Base(TEXT("AttributeSet"));
+	for (const UStruct* Class = Object.GetClass(); Class; Class = Class->GetSuperStruct())
+	{
+		if (Class->GetFName() == Base)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+}
+
+/** Follows a dotted name from a class to the value. No steps if any part is missing or the last is not a number or flag. */
+FPlaytestValue::FPath FPlaytestValue::FindPath(const UClass* Class, const FName Name)
+{
+	FPath Path;
 	TArray<FString> Parts;
 	Name.ToString().ParseIntoArray(Parts, TEXT("."));
+	const UStruct* Owner = Class;
 	for (const FString& Part : Parts)
 	{
-		const FProperty* Step = Owner ? FindFProperty<FProperty>(Owner, *Part) : nullptr;
+		const FProperty* Step = Owner ? FindMember(Owner, Part) : nullptr;
 		if (!Step)
 		{
-			return {};
+			Path.Steps.Reset();
+			break;
 		}
-		Path.Add(Step);
+		Path.Steps.Add(Step);
 		const FStructProperty* Struct = CastField<FStructProperty>(Step);
-		Owner = Struct ? Struct->Struct : nullptr;
+		Owner = Struct ? Struct->Struct.Get() : nullptr;
 	}
-	if (Path.IsEmpty() || (!CastField<FNumericProperty>(Path.Last()) && !CastField<FBoolProperty>(Path.Last())))
+	if (!Path.Steps.IsEmpty() && Owner)
 	{
-		return {};
+		// A gameplay attribute is a struct around its value.
+		Path.Steps.Add(FindMember(Owner, TEXT("CurrentValue")));
+	}
+	if (!Path.Steps.IsEmpty() && IsValue(Path.Steps.Last()))
+	{
+		return Path;
+	}
+	Path.Steps.Reset();
+	for (TFieldIterator<UFunction> It(Class); It && Parts.Num() == 1; ++It)
+	{
+		// Only those that promise to change nothing, take nothing and return something.
+		if (It->HasAnyFunctionFlags(FUNC_BlueprintPure | FUNC_Const) && It->NumParms == 1 && IsValue(It->GetReturnProperty())
+			&& reuse::playtestbots::ReturnsValue(PlaytestBots::ToCore(It->GetName()), PlaytestBots::ToCore(Parts[0])))
+		{
+			Path.Getter = *It;
+			Path.Steps.Add(It->GetReturnProperty());
+			break;
+		}
 	}
 	return Path;
-}
 }
 
 bool PlaytestBots::VisitParts(const AActor* Actor, TFunctionRef<bool(UObject*)> Visit)
@@ -55,6 +114,15 @@ bool PlaytestBots::VisitParts(const AActor* Actor, TFunctionRef<bool(UObject*)> 
 		for (UActorComponent* Component : Components)
 		{
 			if (Component && Visit(Component))
+			{
+				return true;
+			}
+		}
+		TArray<UObject*> Others;
+		GetObjectsWithOuter(Part, Others, false);
+		for (UObject* Each : Others)
+		{
+			if (Each && IsAttributeSet(*Each) && Visit(Each))
 			{
 				return true;
 			}
@@ -134,28 +202,35 @@ TOptional<double> FPlaytestValue::ReadObject(const UObject* Object)
 	if (!Path)
 	{
 		Path = &Paths.Add(Class);
-		for (int32 Index = 0; Index < Names.Num() && Path->IsEmpty(); ++Index)
+		for (int32 Index = 0; Index < Names.Num() && Path->Steps.IsEmpty(); ++Index)
 		{
 			*Path = FindPath(Class, Names[Index]);
-			if (!Path->IsEmpty())
+			if (!Path->Steps.IsEmpty())
 			{
 				Source = FString::Printf(TEXT("%s of %s"), *Names[Index].ToString(), *Class->GetName());
 			}
 		}
 	}
-	if (Path->IsEmpty())
+	if (Path->Steps.IsEmpty())
 	{
 		return {};
 	}
 	const void* Data = Object;
-	for (const FProperty* Step : *Path)
+	TArray<uint8> Returned;
+	if (Path->Getter)
+	{
+		Returned.SetNumZeroed(Path->Getter->ParmsSize);
+		const_cast<UObject*>(Object)->ProcessEvent(Path->Getter, Returned.GetData());
+		Data = Returned.GetData();
+	}
+	for (const FProperty* Step : Path->Steps)
 	{
 		Data = Step->ContainerPtrToValuePtr<void>(Data);
 	}
-	if (const FBoolProperty* Flag = CastField<FBoolProperty>(Path->Last()))
+	if (const FBoolProperty* Flag = CastField<FBoolProperty>(Path->Steps.Last()))
 	{
 		return Flag->GetPropertyValue(Data) ? 1. : 0.;
 	}
-	const FNumericProperty* Number = CastField<FNumericProperty>(Path->Last());
+	const FNumericProperty* Number = CastField<FNumericProperty>(Path->Steps.Last());
 	return Number->IsFloatingPoint() ? Number->GetFloatingPointPropertyValue(Data) : double(Number->GetSignedIntPropertyValue(Data));
 }

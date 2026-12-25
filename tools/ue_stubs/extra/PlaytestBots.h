@@ -1,49 +1,38 @@
-// Declarations for Plugins/PlaytestBots that UEStub.h lacks. Members cannot be added to a class that is already
-// declared, so classes are extended and renamed. Where the plugin gets a pointer to the class itself, a macro
-// replaces the missing member by one of the same type; the real declaration stands beside it.
+// Classes for Plugins/PlaytestBots that UEStub.h lacks or only names. Members of its classes are in PlaytestBots.members.
 #pragma once
+
+#include <atomic>
 
 using FTickerDelegate = TStubDelegate<bool, float>;
 class FTSTicker { public: struct FDelegateHandle { }; static FTSTicker& GetCoreTicker(); FDelegateHandle AddTicker(const FTickerDelegate&, float = 0.f); static void RemoveTicker(FDelegateHandle); };
 struct FPlatformMemoryStats { uint64 UsedPhysical; };
 struct FPlatformMemory { static FPlatformMemoryStats GetStats(); };
-struct FPlatformMisc { static void RequestExitWithStatus(bool Force, uint8 ReturnCode, const TCHAR* CallSite = nullptr); };
-struct FStubApp : FApp { static double GetIdleTime(); static const TCHAR* GetBuildVersion(); };
-#define FApp FStubApp
+struct FPlatformMisc { static void RequestExitWithStatus(bool Force, uint8 ReturnCode, const TCHAR* CallSite = nullptr); static bool IsDebuggerPresent(); };
+struct FPlatformProcess { static uint32 GetCurrentProcessId(); static bool IsApplicationRunning(uint32 ProcessId); static const TCHAR* ComputerName(); static void Sleep(float Seconds); };
+class FOutputDeviceRedirector { public: void Flush(); };
+extern FOutputDeviceRedirector* GLog;
+class FRunnable { public: virtual ~FRunnable(); virtual bool Init(); virtual uint32 Run() = 0; virtual void Stop(); virtual void Exit(); };
+class FRunnableThread { public: static FRunnableThread* Create(FRunnable* InRunnable, const TCHAR* ThreadName, uint32 InStackSize = 0); virtual bool Kill(bool bShouldWait = true) = 0; virtual ~FRunnableThread(); };
 
-class UWorldPartitionStreamingSourceComponent : public UActorComponent { public: static UClass* StaticClass(); };
-class UFunction : public UStruct { public: uint8 NumParms; uint16 ParmsSize; };
-class FProperty { public: template <class T> const T* ContainerPtrToValuePtr(const void*, int32 = 0) const; };
+class FProperty { public: FString GetName() const; template <class T> const T* ContainerPtrToValuePtr(const void*, int32 = 0) const; };
 class FBoolProperty : public FProperty { public: bool GetPropertyValue(const void*) const; };
 class FNumericProperty : public FProperty { public: bool IsFloatingPoint() const; int64 GetSignedIntPropertyValue(const void*) const; double GetFloatingPointPropertyValue(const void*) const; };
 class FStructProperty : public FProperty { public: TObjectPtr<UScriptStruct> Struct; };
+enum EFunctionFlags : uint32 { FUNC_BlueprintPure = 0x10000000, FUNC_Const = 0x40000000 };
+constexpr EFunctionFlags operator|(EFunctionFlags A, EFunctionFlags B) { return EFunctionFlags(uint32(A) | uint32(B)); }
+class UFunction : public UStruct { public: uint8 NumParms; uint16 ParmsSize; bool HasAnyFunctionFlags(EFunctionFlags FlagsToCheck) const; FProperty* GetReturnProperty() const; };
 template <class T> const T* CastField(const FProperty*);
 template <class T> T* FindFProperty(const UStruct*, FName);
+template <class T> class TFieldIterator { public: explicit TFieldIterator(const UStruct*); explicit operator bool() const; TFieldIterator& operator++(); T* operator*() const; T* operator->() const; };
+void GetObjectsWithOuter(const UObject* Outer, TArray<UObject*>& Results, bool bIncludeNestedObjects = true);
 
-struct FCollisionResponseContainer { bool SetResponse(ECollisionChannel, ECollisionResponse); };
-struct FStubCollisionResponseParams : FCollisionResponseParams { FCollisionResponseContainer CollisionResponse; };
-#define FCollisionResponseParams FStubCollisionResponseParams
-
-class AStubAIController : public AAIController { public: uint32 bWantsPlayerState : 1; virtual void UpdateControlRotation(float DeltaTime, bool bUpdatePawn = true); };
-#define AAIController AStubAIController
-
-FName CheckSweepArguments(FCollisionQueryParams&, FCollisionResponseParams&);
-#define InitSweepCollisionParams(P, R) FindFunction(CheckSweepArguments(P, R)) // virtual void UPrimitiveComponent::InitSweepCollisionParams(FCollisionQueryParams&, FCollisionResponseParams&) const
-#define GetSimpleCollisionHalfHeight() GetDistanceTo(nullptr) // float AActor::GetSimpleCollisionHalfHeight() const
-#define GetSimpleCollisionRadius() GetDistanceTo(nullptr)     // float AActor::GetSimpleCollisionRadius() const
-#define SetCanBeDamaged(b) SetActorHiddenInGame(b)            // void AActor::SetCanBeDamaged(bool)
-#define IsMoveInputIgnored() IsPlayerControlled()             // virtual bool APawn::IsMoveInputIgnored() const
-#define FaceRotation(R, T) SetActorRotation(R, int(T))        // virtual void APawn::FaceRotation(FRotator, float DeltaTime = 0.f)
-#define Crouch() Jump()                                       // virtual void ACharacter::Crouch(bool bClientSimulation = false)
-#define UnCrouch() StopJumping()                              // virtual void ACharacter::UnCrouch(bool bClientSimulation = false)
-#define GetMaxJumpHeight() GetMaxSpeed()                      // virtual float UCharacterMovementComponent::GetMaxJumpHeight() const
-#define GetWalkableFloorZ() GetWalkableFloorAngle()           // float UCharacterMovementComponent::GetWalkableFloorZ() const
-#define RestartPlayer(C) Logout(C)                            // virtual void AGameModeBase::RestartPlayer(AController*)
-#define SetIsABot(b) SetReplicates(b)                         // void APlayerState::SetIsABot(const bool)
-#define IsPartitionedWorld() HasBegunPlay()                   // bool UWorld::IsPartitionedWorld() const
-#define IsPaused() HasBegunPlay()                             // bool UWorld::IsPaused() const
-#define GetTimeStamp(P) FileSize(P)                           // virtual FDateTime IFileManager::GetTimeStamp(const TCHAR*); FDateTime takes an int64
-#define DeleteDirectory(P, E, T) Delete(P, E, T)              // virtual bool IFileManager::DeleteDirectory(const TCHAR* Path, bool RequireExists = false, bool Tree = false)
-#define InitializeStandalone() AddToRoot()                    // void UGameInstance::InitializeStandalone(const FName InPackageName = NAME_None, UPackage* InWorldPackage = nullptr)
-#define Shutdown() RemoveFromRoot()                           // virtual void UGameInstance::Shutdown()
-#define SetGameMode(U) InitializeActorsForPlay(U)             // bool UWorld::SetGameMode(const FURL&)
+class UPlayer : public UObject { public: TObjectPtr<APlayerController> PlayerController; };
+class ULocalPlayer : public UPlayer { public: template <class T> static T* GetSubsystem(const ULocalPlayer* LocalPlayer); };
+class UGameViewportClient : public UObject { public: int32 MaxSplitscreenPlayers; };
+class UInputComponent : public UActorComponent { };
+class UInputAction : public UDataAsset { };
+class UInputModifier; class UInputTrigger;
+struct FInputActionValue { explicit FInputActionValue(bool); };
+struct FEnhancedInputActionEventBinding { const UInputAction* GetAction() const; };
+class UEnhancedInputComponent : public UInputComponent { public: const TArray<TUniquePtr<FEnhancedInputActionEventBinding>>& GetActionEventBindings() const; };
+class UEnhancedInputLocalPlayerSubsystem : public ULocalPlayerSubsystem { public: virtual void InjectInputForAction(const UInputAction* Action, FInputActionValue RawValue, const TArray<UInputModifier*>& Modifiers, const TArray<UInputTrigger*>& Triggers); };

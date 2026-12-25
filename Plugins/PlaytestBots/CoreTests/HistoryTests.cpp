@@ -2,6 +2,7 @@
 
 #include "Core/Detectors.h"
 #include "Core/History.h"
+#include "Core/Names.h"
 #include "Core/Statistics.h"
 
 #include <algorithm>
@@ -123,6 +124,8 @@ TEST(ExactTestsMatchKnownValues)
 	EXPECT_NEAR(BinomialTail(8, 10, 0.5), 56.0 / 1024, 1e-12);
 	EXPECT_NEAR(BinomialTail(1, 5, 0.1), 1 - std::pow(0.9, 5), 1e-12);
 	EXPECT_NEAR(PoissonTail(3, 2), 1 - std::exp(-2.0) * 5, 1e-12);
+	EXPECT_NEAR(PoissonTail(5, 200000), 1, 1e-12); // Far more was expected.
+	EXPECT_NEAR(PoissonTail(1000, 1000), 0.5042, 1e-3);
 	EXPECT_NEAR(VariedPoissonTail(5, 1.5, 1e-9), PoissonTail(5, 1.5), 1e-9);
 	EXPECT_NEAR(VariedPoissonTail(2, 1, 1), 0.25, 1e-12); // Geometric with chance one half.
 	EXPECT(VariedPoissonTail(10, 2, 0.5) > 20 * PoissonTail(10, 2));
@@ -278,6 +281,12 @@ TEST(TheBestReproductionIsKept)
 	REQUIRE(All.size() == 1);
 	EXPECT_EQ(All[0].Latest.Repro.Steps(), std::uint64_t(5));
 	EXPECT_EQ(All[0].Latest.ReplaysShown, 3);
+
+	// What was confirmed in an older build says nothing about this one: here the replays failed, and the report must say so.
+	Unconfirmed.ReplaysTried = 3;
+	const History Later({RunOf("a", 1, {Short}), RunOf("b", 2, {Unconfirmed})});
+	EXPECT_EQ(Later.Problems("Bunker").at(0).Latest.ReplaysShown, 0);
+	EXPECT_EQ(Later.Problems("Bunker").at(0).Latest.Repro.Steps(), std::uint64_t(2));
 }
 
 // ---------------------------------------------------------------- comparing builds
@@ -375,6 +384,9 @@ TEST(RunFilesSurviveTheRoundTrip)
 	Input.Buttons = 63;
 	Full.Repro.Segments = {{Input, 12}, {{}, 3}};
 	Run.Findings.push_back(Full);
+	Run.BlindSpots = {{"no-enemies", "Tab\there"}, {"ended-early", ""}};
+	Run.Sources = "health: Health of BP_Player";
+	Run.Process = "box:77";
 
 	RunRecord Back;
 	const std::string Text = WriteRun(Run);
@@ -390,6 +402,7 @@ TEST(RunFilesSurviveTheRoundTrip)
 	EXPECT_EQ(Back.Findings.back().Count, 7);
 	EXPECT(Back.Findings.back().Repro.Segments == Full.Repro.Segments);
 	EXPECT(Back.Findings.back().Location == Full.Location);
+	EXPECT(Back.BlindSpots == Run.BlindSpots && Back.Sources == Run.Sources && Back.Process == Run.Process);
 }
 
 TEST(DamagedRunFilesAreRefusedOrHarmless)
@@ -455,6 +468,79 @@ TEST(ReportsAreValidAndComplete)
 	EXPECT(Markdown.find("## Changes since build one") != std::string::npos);
 	EXPECT(Markdown.find("all 40 steps") != std::string::npos);
 	EXPECT(Markdown.find("(serious)") != std::string::npos);
+}
+
+TEST(OnlyARunThatSawEverythingPasses)
+{
+	const std::vector<std::string> Accepted{"no-enemies"};
+	const auto Judged = [&](const RunRecord& Run, std::span<const std::string> Fine)
+	{
+		const History Past({Run}, Fine);
+		const std::string Json = WriteJson(Past.Runs()[0], Past, {}), Markdown = WriteMarkdown(Past.Runs()[0], Past, {});
+		const Verdict Result = Judge(Past.Runs()[0], Past, {});
+		JsonReader Reader{Json};
+		EXPECT(Reader.Whole());
+		EXPECT(Json.find("\"verdict\": \"" + std::string(VerdictName(Result)) + "\"") != std::string::npos);
+		for (const BlindSpot& Each : Run.BlindSpots)
+		{
+			// Before anything else, and with what to do about it.
+			EXPECT(Json.find("{\"id\": \"" + Each.Id + "\"") < Json.find("\"problems\": ["));
+			EXPECT(Markdown.find(Each.Id) < std::min(Markdown.find("## 1."), Markdown.find("## How far")));
+			EXPECT(Markdown.find(Each.Detail) != std::string::npos);
+		}
+		// What even a perfect run cannot promise is always said.
+		EXPECT(Json.find("one in four") != std::string::npos && Markdown.find("one in four") != std::string::npos);
+		return Result;
+	};
+	RunRecord Run = RunOf("a", 1);
+	EXPECT(Judged(Run, {}) == Verdict::Passed);
+	Run.BlindSpots = {{"no-enemies", "No enemy was seen."}};
+	EXPECT(Judged(Run, {}) == Verdict::NotJudged);
+	EXPECT(Judged(Run, Accepted) == Verdict::Passed);
+	Run.BlindSpots.push_back({"ended-early", "The level was left."});
+	EXPECT(Judged(Run, Accepted) == Verdict::NotJudged);
+	Run.Findings = {Found(Problem::Hitches, {0, 0, 0})};
+	EXPECT(Judged(Run, Accepted) == Verdict::NotJudged);
+	Run.Findings.push_back(Found(Problem::Stuck, {0, 0, 0}));
+	EXPECT(Judged(Run, Accepted) == Verdict::Problems);
+	Run = RunOf("a", 1);
+	Run.bFinished = false;
+	EXPECT(Judged(Run, {}) == Verdict::NotJudged);
+}
+
+TEST(TheOutcomeCanBeTrustedByAScript)
+{
+	const auto Written = [](Verdict Which, int Serious) { return WriteOutcome(Which, "Said \"so\"", Serious, {"C:\\a.md", "b.md"}); };
+	for (const Verdict Each : {Verdict::Passed, Verdict::NotJudged, Verdict::Problems, Verdict::NoResult, Verdict::Hung, Verdict::Running})
+	{
+		const std::string Text = Written(Each, 2);
+		JsonReader Reader{Text};
+		EXPECT(Reader.Whole());
+		EXPECT(Text.find("\"outcome\": \"" + std::string(VerdictName(Each)) + "\"") != std::string::npos);
+		// Engine failures end with small numbers, among them 1 and 3.
+		EXPECT(Each == Verdict::Passed ? ExitCode(Each) == 0 : ExitCode(Each) >= 10);
+	}
+	// A process that vanished leaves this behind; it must not look like any result.
+	EXPECT(Written(Verdict::Running, 0).find("\"exit_code\": null") != std::string::npos);
+	EXPECT_EQ(ExitCode(Verdict::Problems), 10);
+	// Of several levels the worst counts.
+	EXPECT(std::max({Verdict::Passed, Verdict::Problems, Verdict::NotJudged}) == Verdict::Problems);
+	EXPECT(std::max(Verdict::Passed, Verdict::NotJudged) == Verdict::NotJudged);
+}
+
+TEST(ValuesAreRecognizedHoweverTheyAreSpelled)
+{
+	EXPECT_EQ(PlainName("bIsDead"), "isdead");
+	EXPECT_EQ(PlainName("Is Dead?"), "isdead");
+	EXPECT_EQ(PlainName("Current_Health"), "currenthealth");
+	EXPECT_EQ(PlainName("bullets"), "bullets");
+	EXPECT_EQ(PlainName("Health_12_0123456789ABCDEF0123456789ABCDEF"), "health"); // In a Blueprint struct.
+	EXPECT_EQ(PlainName("Health_12_0123456789ABCDEF0123456789ABCDEG"), "health120123456789abcdef0123456789abcdeg");
+	EXPECT_EQ(PlainName(""), "");
+	EXPECT(ReturnsValue("GetHealth", "Health") && ReturnsValue("IsDead", "bIsDead") && ReturnsValue("IsDead", "Dead") && ReturnsValue("Health", "Health"));
+	EXPECT(!ReturnsValue("GetMaxHealth", "Health") && !ReturnsValue("ResetHealth", "Health") && !ReturnsValue("Get", ""));
+	EXPECT(IsActionFor("IA_Fire", "Fire") && IsActionFor("InputAction_Primary_Fire", "PrimaryFire") && IsActionFor("Fire", "Fire"));
+	EXPECT(!IsActionFor("IA_FireMode", "Fire") && !IsActionFor("IA_CeaseFire", "Fire") && !IsActionFor("IA", ""));
 }
 
 TEST(ALongHistoryIsReadQuickly)

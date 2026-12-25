@@ -15,7 +15,7 @@ constexpr double ElbowRoom = 130;
 template <class... Values>
 std::string Text(const char* Format, Values... Args)
 {
-	char Buffer[300];
+	char Buffer[500];
 	std::snprintf(Buffer, sizeof Buffer, Format, Args...);
 	return Buffer;
 }
@@ -81,6 +81,7 @@ Command Session::Rescue(PerBot& Bot)
 	Result.bRelocate = true;
 	Result.RelocateTo = Bot.Spawn;
 	Bot.bMoved = true;
+	Bot.AskedAt = Time();
 	Bot.Applied = {};
 	return Result;
 }
@@ -95,13 +96,14 @@ void Session::Enter(PerBot& Bot)
 	Bot.Played.Cut();
 	Bot.Applied = {};
 	Bot.Cell = Bot.Home = -1;
-	Bot.bMoved = Bot.bAway = Bot.bPromising = false;
+	Bot.bAway = false;
 	Bot.Entry.clear();
 }
 
 void Session::BeginStep(double InProgress, int Stage)
 {
 	ProgressNow = InProgress;
+	bProgress |= InProgress >= 0;
 	StageNow = Stage;
 	bAnyPlaying = false;
 }
@@ -158,7 +160,10 @@ Command Session::Step(int Index, const Observation& Seen)
 	const auto Window = std::uint64_t(RecordedSeconds / Config.StepSeconds);
 
 	const bool bThrown = bAlive && Bot.bAlive && Distance(Seen.Position, Bot.Position) > 500 + 5000 * Config.StepSeconds;
-	if (bAlive && (!Bot.bAlive || Bot.bMoved || bThrown))
+	const bool bPutBack = Bot.bMoved && Distance(Seen.Position, Bot.Spawn) <= 300;
+	Refused += bAlive && Bot.bMoved && !bPutBack;
+	Bot.bMoved &= !bAlive;
+	if (bAlive && (!Bot.bAlive || bPutBack || bThrown))
 	{
 		Fight.Forget(Index);
 		Enter(Bot);
@@ -174,7 +179,16 @@ Command Session::Step(int Index, const Observation& Seen)
 		Bot.bAlive = bAlive;
 		return bAlive ? Rescue(Bot) : Command{};
 	}
+	if (Bot.Fall.IsLost())
+	{
+		// Not every game lets the bot be put back. Until it stands again nothing it goes through means anything.
+		Fight.Forget(Index);
+		Bot.bAlive = bAlive;
+		Bot.Position = bAlive ? Seen.Position : Bot.Position;
+		return bAlive && Time() - Bot.AskedAt >= 1 ? Rescue(Bot) : Command{};
+	}
 
+	const int Deaths = Fight.Deaths();
 	int Pressing = 0;
 	bool bWarned = false;
 	bool bCrowded = std::any_of(Seen.Allies.begin(), Seen.Allies.end(), [&](const Ally& Other) { return Distance(Other.Position, Seen.Position) < ElbowRoom; });
@@ -193,13 +207,19 @@ Command Session::Step(int Index, const Observation& Seen)
 	{
 		Report(Problem::UnfairDamage, bAlive ? Seen.Position : Bot.Position, "Lost at least 70% of full health within half a second, without an enemy close by a second earlier.");
 	}
+	if (Fight.Deaths() > Deaths)
+	{
+		Attention.Killed(Index);
+	}
 	Bot.bAlive = bAlive;
 	if (!bAlive)
 	{
 		return {};
 	}
+	Attention.Update(Index, Seen, Config.StepSeconds);
 	Bot.Position = Seen.Position;
 	bAnyPlaying |= Seen.bCanMove;
+	PlayedSeconds += Seen.bCanMove ? Config.StepSeconds : 0;
 	UpdatePlace(Bot, Seen);
 
 	if (Bot.Stuck.Update(Seen, Bot.Applied, Config.StepSeconds, bCrowded))
@@ -271,7 +291,7 @@ void Session::EndStep()
 		return;
 	}
 	++PlayedSteps;
-	Threats.EndStep(Time());
+	Threats.EndStep(Time(), Config.StepSeconds, Attention);
 	for (const ThreatTracker::Halt& Each : Threats.TakeHalted(Time(), Config.EnemyStuckSeconds))
 	{
 		Report(Problem::EnemyStuck, Each.Position, Text("An enemy that was hunting a player elsewhere has not moved for %.0f s.", Each.Seconds));
@@ -297,7 +317,7 @@ void Session::Finish()
 	}
 	bFinished = true;
 	// Only a fully explored level proves that something has no way to it.
-	if (CoveredAt > Known.LastDiscovery())
+	if (CoveredAt > Known.LastDiscovery() && !HasSeenLittle())
 	{
 		for (std::size_t I = 0; I < GoalNames.size(); ++I)
 		{
@@ -479,6 +499,64 @@ Command Session::Replay(PerBot& Bot, const Observation& Seen)
 
 // ---------------------------------------------------------------- results
 
+void Session::AddBlindSpot(std::string Id, std::string Detail)
+{
+	if (std::none_of(Blind.begin(), Blind.end(), [&](const BlindSpot& Each) { return Each.Id == Id; }))
+	{
+		Blind.push_back({std::move(Id), std::move(Detail)});
+	}
+}
+
+/** A run in which nothing could go wrong must not look like one in which nothing did. */
+std::vector<BlindSpot> Session::FindBlindSpots() const
+{
+	std::vector<BlindSpot> Result = Blind;
+	const double Whole = double(PlayedSteps) * Config.StepSeconds;
+	const double Share = Whole > 0 && !Bots.empty() ? PlayedSeconds / (Whole * BotCount()) : 0;
+	if (Share < 0.5 || Whole < 60)
+	{
+		Result.push_back({"hardly-played", Text("%d bots were alive and free to move for %.0f%% of %.0f s. ", BotCount(), Share * 100, Whole)
+			+ (Whole < 60 ? "That is too short to tell anything." : "If a match has to be started, or the dead have to be brought back, let the game do that by itself when bots play, or do it in a game adapter.")});
+	}
+	if (HasSeenLittle())
+	{
+		Result.push_back({"barely-explored", Text("The bots saw only %d square metres of the level. Something keeps them where they start: a door, a wall around the start, or input that does not reach their pawns.", Known.VisitedCells())});
+	}
+	if (!Attention.SawEnemies())
+	{
+		Result.push_back({"no-enemies", "No enemy was seen, so nothing is known about fights, safe spots and stuck enemies. If the level has enemies, set EnemyClasses. If it has none, accept no-enemies."});
+	}
+	else if (Attention.AreAllIgnored())
+	{
+		Result.push_back({"enemies-ignore-bots", (Attention.SecondsInReach() >= 1 ? Text("Enemies never hurt a bot, although bots were within their reach for %.0f s. ", Attention.SecondsInReach()) : std::string("Enemies never hurt a bot and did not come nearer to one. "))
+			+ "Difficulty, safe spots, unfair damage and deadly areas were not tested. "
+			+ "Either enemies do not go for the bots, or damage does not reach them, or their health is not the value that is read. Enemies should look for the nearest pawn in the game state's PlayerArray; those that ask for player 0 or for local players only miss everybody else, in a co-op game real players too."});
+	}
+	else if (const std::vector<int> Ignored = Attention.Ignored(); !Ignored.empty())
+	{
+		std::string Who;
+		for (const int Each : Ignored) { Who += (Who.empty() ? "" : ", ") + std::to_string(Each); }
+		Result.push_back({"enemies-ignore-some-bots", "Enemies attacked some bots and never these, although they stood in reach: bot " + Who + ". Enemies probably ask for player 0. In a co-op game they would ignore every player but the host. Let them look for the nearest pawn in the game state's PlayerArray."});
+	}
+	if (Attention.IsHealthFrozen())
+	{
+		Result.push_back({"health-never-changes", "Bots died, but the health read from them never went down, so unfair damage and safe spots were not judged. Set HealthNames to the property that really changes."});
+	}
+	if (!bProgress)
+	{
+		Result.push_back({"no-progress", "The game tells neither a round nor a score, so a match that stops advancing goes unnoticed. Set StageNames to the property that counts rounds."});
+	}
+	if (Frames.Frames() < 600)
+	{
+		Result.push_back({"no-frame-times", "Hardly any frame times were measured, so performance was not judged."});
+	}
+	if (Refused > 0)
+	{
+		Result.push_back({"cannot-put-back", Text("%d times a bot that fell or was stuck could not be put back, so it was out of play until the game helped it. On a client only the server can move players: run the bots on the server or standalone.", Refused)});
+	}
+	return Result;
+}
+
 RunRecord Session::Record() const
 {
 	RunRecord Run;
@@ -488,6 +566,7 @@ RunRecord Session::Record() const
 	Run.Seconds = Seconds;
 	Run.bCovered = CoveredAt > Known.LastDiscovery();
 	Run.Findings = Found;
+	Run.BlindSpots = FindBlindSpots();
 	int Reached = 0;
 	for (const ExplorationMap::Goal& Each : Known.Goals())
 	{
@@ -496,6 +575,7 @@ RunRecord Session::Record() const
 	Run.Metrics["area_covered_m2"] = Known.VisitedCells();
 	Run.Metrics["frontiers_left"] = Known.OpenFrontiers();
 	Run.Metrics["deaths"] = Fight.Deaths();
+	Run.Metrics["minutes_in_reach_of_enemies"] = Attention.SecondsInReach() / 60;
 	if (!GoalNames.empty())
 	{
 		Run.Metrics["goals"] = double(GoalNames.size());

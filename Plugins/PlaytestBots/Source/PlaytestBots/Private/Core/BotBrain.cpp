@@ -10,9 +10,19 @@ constexpr double UseRadius = 150;
 constexpr double EnemySpeed = 300;     // Assumed until the enemy has been seen moving.
 constexpr double CampSeconds = 30;
 constexpr double PokeSeconds = 1.0;
+constexpr double GiveUpSeconds = 25;   // On something that cannot be used, or not be reached at half of walking speed.
 
 double Mixed(double From, double To, double Share) { return From + (To - From) * Share; }
 double Limited(double Value, double Low, double High, double Default) { return std::isfinite(Value) ? std::clamp(Value, Low, High) : Default; }
+bool Within(double Time, double Cycle, double Held) { return std::fmod(std::max(Time, 0.0), Cycle) < Held; }
+
+/** Things react to a press or want the button held, and there is no telling which: three presses, then a long hold. */
+bool PressesUse(InterestKind Kind, double Elapsed)
+{
+	const double Taps = Kind == InterestKind::Revive ? 0 : 1.8;
+	const double Now = std::fmod(std::max(Elapsed, 0.0), Taps + 6.5);
+	return Now < Taps ? Within(Now, 0.6, 0.3) : Now < Taps + 6;
+}
 double SecondsToContact(const Threat& Enemy, const Vec3& Player)
 {
 	return std::max(Distance(Enemy.Position, Player) - Limited(Enemy.Reach, 0, 1e5, 100), 0.0) / EnemySpeed;
@@ -144,13 +154,20 @@ const Interest* BotBrain::BestInterest(const Observation& Seen, const Context& N
 	return Best;
 }
 
+void BotBrain::Ignore(std::uint32_t Id, double Time, double Seconds)
+{
+	std::erase_if(Ignored, [&](const Avoided& Old) { return Old.Until <= Time || Old.Id == Id; });
+	Ignored.push_back({Id, Time + Seconds});
+	bHasInterest = false;
+}
+
 /** Runs along known ways that enemies cannot cut off; without one, or in a panic, simply away from them. */
 void BotBrain::Flee(const Observation& Seen, const Context& Now, const Interest* Wanted, double Desire, Action& Result)
 {
 	const bool bWanted = Wanted && Desire > 0.3;
 	const bool bPanic = UnitOf(Mix(Seed, std::uint64_t(Now.Time / 2))) < Character.Clumsiness;
 	Result.Buttons |= ButtonSprint;
-	if (bWanted && Distance(Wanted->Position, Seen.Position) <= UseRadius && std::fmod(Now.Time, 0.6) < 0.3)
+	if (bWanted && Distance(Wanted->Position, Seen.Position) <= UseRadius && Within(Now.Time, 0.6, 0.3))
 	{
 		Result.Buttons |= ButtonInteract; // In passing.
 	}
@@ -400,7 +417,8 @@ void BotBrain::Aim(const Observation& Seen, const Context& Now, Action& Result)
 	Result.Look(YawOf(Toward) + AimError, Pitch + AimErrorPitch);
 	if (!Now.bHoldStill && Doing.Kind != TaskKind::Camp && Seen.Ammo > 0)
 	{
-		Result.Buttons |= ButtonFire;
+		// Let go now and then: many weapons fire once per pull.
+		Result.Buttons |= Within(Now.Time, 0.6, 0.5) ? ButtonFire : 0;
 	}
 	if (!(Seen.Ammo > 0))
 	{
@@ -465,36 +483,35 @@ Action BotBrain::Think(const Observation& Seen, const Context& Now)
 		FleeUntil = Now.Time + 1;
 	}
 
-	if (Feeling == Mood::Collect && (!bHasInterest || InterestId != Wanted->Id || Now.Time - InterestSince > 25))
+	if (Feeling == Mood::Collect && (!bHasInterest || InterestId != Wanted->Id || Now.Time > InterestUntil))
 	{
 		// Give up for a while on what could not be reached or used in time.
 		if (bHasInterest && InterestId == Wanted->Id)
 		{
-			std::erase_if(Ignored, [&](const Avoided& Old) { return Old.Until <= Now.Time; });
-			Ignored.push_back({InterestId, Now.Time + 60});
-			bHasInterest = false;
+			Ignore(InterestId, Now.Time, 60);
 			DropPlan();
 			Feeling = Mood::Explore;
 		}
 		else
 		{
 			InterestId = Wanted->Id;
-			InterestSince = Now.Time;
+			InterestUntil = Now.Time + GiveUpSeconds + Distance(Wanted->Position, Seen.Position) / 200;
 			bHasInterest = true;
 			DropPlan();
 		}
 	}
 	if (Feeling == Mood::Collect && Distance(Wanted->Position, Seen.Position) <= UseRadius)
 	{
-		// Press and release, as doors and pickups react to the press.
-		Result.Look(YawOf(Wanted->Position - Seen.Position), 0);
-		if (std::fmod(Now.Time - InterestSince, 0.6) < 0.3)
+		if (UseSince < 0)
 		{
-			Result.Buttons |= ButtonInteract;
+			UseSince = Now.Time;
 		}
+		Result.Look(YawOf(Wanted->Position - Seen.Position), 0);
+		Result.Buttons |= PressesUse(Wanted->Kind, Now.Time - UseSince) ? ButtonInteract : 0;
 		return Result;
 	}
 
+	UseSince = -1;
 	Advance(Seen, Now);
 	const bool bCanPlan = Now.Cell >= 0 && Seen.bGrounded && Now.Time >= PlanAt;
 	if (bCanPlan && Feeling == Mood::Explore && Doing.Kind == TaskKind::None)
@@ -509,8 +526,7 @@ Action BotBrain::Think(const Observation& Seen, const Context& Now)
 			// The way is not known yet: explore, and ask again later.
 			if (Feeling == Mood::Collect)
 			{
-				Ignored.push_back({InterestId, Now.Time + 20});
-				bHasInterest = false;
+				Ignore(InterestId, Now.Time, 20);
 			}
 			DropPlan();
 			Feeling = Mood::Explore;

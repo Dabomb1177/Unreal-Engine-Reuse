@@ -1,7 +1,7 @@
 {
 	"name": "PlaytestBots",
 	"summary": "Bots that play a level unattended through the real player pawn and report stuck spots, holes, traps, safe spots, unreachable places, hanging enemies, unfair fights, soft locks, slow places, leaks and crashes, ranked and with short steps to reproduce.",
-	"multiplayer": "Runs in the process that gets -PlaytestBots on its command line: a dedicated or listen server, a standalone game, or a client that plays its own local player. On a server the bots are server-owned players with controller, player state and the game mode's default pawn, which clients see as ordinary characters. The plugin replicates nothing itself, clients cannot ask for anything, and shipping builds contain no playtests.",
+	"multiplayer": "Runs in the process that gets -PlaytestBots on its command line: a standalone game, a listen or dedicated server, or a client. Up to four bots per game with a viewport are real local players with the game's own controller, input and, on clients, prediction. Those of a dedicated server or beyond four are server-owned player controllers of the plugin with player state and the game mode's default pawn, which clients see as ordinary characters. The plugin replicates nothing itself, clients cannot ask for anything, and shipping builds contain no playtests.",
 	"tags": ["testing", "bots", "qa", "exploration", "automation", "exploits", "performance", "soft lock", "crash", "level design"],
 	"requires": []
 }

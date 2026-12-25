@@ -8,6 +8,7 @@
 #include "GameFramework/PlayerStart.h"
 #include "GameFramework/PlayerState.h"
 #include "HAL/FileManager.h"
+#include "Kismet/GameplayStatics.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
@@ -103,6 +104,8 @@ bool FPlaytestWholeRunTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("enemies take it for a person"), Pawn->IsPlayerControlled());
 		Before.Add(Pawn->GetActorLocation());
 	}
+	APawn* First = UGameplayStatics::GetPlayerPawn(Test.World, 0);
+	TestTrue(TEXT("and whoever asks for the first player gets a bot"), First && Pawns.Contains(First));
 	Test.RunFrames(90);
 	for (int32 Index = 0; Index < Pawns.Num(); ++Index)
 	{
@@ -128,6 +131,10 @@ bool FPlaytestWholeRunTest::RunTest(const FString& Parameters)
 	FString Report;
 	TestTrue(TEXT("which can be read"), Files.Num() == 1 && FFileHelper::LoadFileToString(Report, *(Options.Folder / Files[0])));
 	TestTrue(TEXT("and names the problem"), Report.Contains(TEXT("FellOutOfWorld")));
+	TestTrue(TEXT("and what was not judged"), Report.Contains(TEXT("no-enemies")) && Report.Contains(TEXT("no-health")));
+	FString Result;
+	TestTrue(TEXT("there is a result"), FFileHelper::LoadFileToString(Result, *(Options.Folder / TEXT("Result.json"))));
+	TestTrue(TEXT("that says problems"), Result.Contains(TEXT("\"outcome\": \"problems\"")));
 	IFileManager::Get().DeleteDirectory(*Options.Folder, false, true);
 	return true;
 }
@@ -184,13 +191,21 @@ bool FPlaytestNamesTest::RunTest(const FString& Parameters)
 	State = Adapter->DescribePlayer(Pawn);
 	TestTrue(TEXT("dead"), !State.bAlive && !State.bDown);
 
-	FPlaytestValue Charge, Speed, Missing;
+	FPlaytestValue Charge, Speed, Missing, Loose, Attribute, Getter, Unsafe;
 	Charge.SetNames({TEXT("Nothing"), TEXT("Stats.Charge")});
 	Speed.SetNames({TEXT("MaxWalkSpeed")});
 	Missing.SetNames({TEXT("Stats"), TEXT("Stats.Nothing"), TEXT("Tags")});
 	TestEqual(TEXT("a dot reaches into a struct"), Charge.Read(Pawn).Get(0.), 7.);
 	TestTrue(TEXT("components count"), Speed.Read(Pawn).Get(0.) > 0.);
 	TestFalse(TEXT("only numbers and flags do"), Missing.Read(Pawn).IsSet());
+	Loose.SetNames({TEXT("Is Downed")});
+	Attribute.SetNames({TEXT("Mana")});
+	Getter.SetNames({TEXT("Shield")});
+	Unsafe.SetNames({TEXT("Armour")});
+	TestTrue(TEXT("spelling does not matter"), Loose.Read(Pawn).IsSet());
+	TestEqual(TEXT("an attribute stands for its current value"), Attribute.Read(Pawn).Get(0.), 60.);
+	TestEqual(TEXT("a function that returns the value will do"), Getter.Read(Pawn).Get(0.), 12.);
+	TestTrue(TEXT("one that may change something will not"), !Unsafe.Read(Pawn).IsSet() && Pawn->Interactions == 0);
 
 	Adapter->PressButton(Pawn, EPlaytestButton::Fire, true);
 	Adapter->PressButton(Pawn, EPlaytestButton::Fire, false);
@@ -202,6 +217,12 @@ bool FPlaytestNamesTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("one without is repeated"), Pawn->Interactions, 2);
 	Adapter->PressButton(Pawn, EPlaytestButton::Reload, true);
 	TestEqual(TEXT("functions with parameters are left alone"), Pawn->Interactions, 2);
+
+	APlaytestBotController* Bot = Test.World->SpawnActor<APlaytestBotController>();
+	Bot->Possess(Pawn);
+	Adapter->Look(Pawn, FRotator(0., 90., 0.));
+	Test.RunFrames(2);
+	TestEqual(TEXT("the pawn faces where the bot looks"), Pawn->GetActorRotation().Yaw, 90., 1.);
 	return true;
 }
 

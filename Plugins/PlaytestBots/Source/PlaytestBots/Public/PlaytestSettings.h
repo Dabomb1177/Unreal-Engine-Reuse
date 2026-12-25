@@ -6,6 +6,7 @@
 #include "PlaytestGameTypes.h"
 #include "PlaytestSettings.generated.h"
 
+class UInputAction;
 class UPlaytestGameAdapter;
 
 /** Which actors players want to go to. */
@@ -30,7 +31,11 @@ struct PLAYTESTBOTS_API FPlaytestInterestRule
 	float Worth = 0.6f;
 };
 
-/** Functions that do what a button does. They need UFUNCTION in C++, or are custom events, and take and return nothing. */
+/**
+ * What a button does in this game. Bots that are local players press the input action, as the device of a person would. Without
+ * one, and for bots on a dedicated server or beyond the fourth, a function is called. Functions need UFUNCTION in C++, or are
+ * custom events, and take and return nothing.
+ */
 USTRUCT()
 struct PLAYTESTBOTS_API FPlaytestButtonRule
 {
@@ -38,6 +43,14 @@ struct PLAYTESTBOTS_API FPlaytestButtonRule
 
 	UPROPERTY(EditAnywhere, Category = "Button")
 	EPlaytestButton Button = EPlaytestButton::Interact;
+
+	/** The Enhanced Input action. */
+	UPROPERTY(EditAnywhere, Category = "Button")
+	TSoftObjectPtr<UInputAction> Action;
+
+	/** Without Action: the first of these the pawn or its controller listens to. Fire stands for assets called Fire, IA_Fire or InputAction_Fire. */
+	UPROPERTY(EditAnywhere, Category = "Button")
+	TArray<FName> ActionNames;
 
 	/** The first one found on the pawn, its components, its controller or what it carries is called when the button goes down. */
 	UPROPERTY(EditAnywhere, Category = "Button")
@@ -85,16 +98,12 @@ public:
 	UPROPERTY(config, EditAnywhere, Category = "Game|Players")
 	TArray<FName> DownNames;
 
-	/** Of the round, wave or level number on the game state. */
+	/** Of the round, wave or level number on the game state or the game mode. */
 	UPROPERTY(config, EditAnywhere, Category = "Game")
 	TArray<FName> StageNames;
 
 	UPROPERTY(config, EditAnywhere, Category = "Game|Players")
 	TArray<FPlaytestButtonRule> Buttons;
-
-	/** Bots pass for people: IsPlayerControlled() is true for their pawns, so that enemies go for them. */
-	UPROPERTY(config, EditAnywhere, Category = "Game|Players")
-	bool bBotsCountAsPlayers = true;
 
 	/** Seconds after which a dead bot is brought back, if the game has not done so. */
 	UPROPERTY(config, EditAnywhere, Category = "Game|Players", meta = (ClampMin = 0, Units = "s"))
@@ -144,11 +153,15 @@ public:
 	UPROPERTY(config, EditAnywhere, Category = "Findings", meta = (ClampMin = 0, ClampMax = 100))
 	float SeriousSeverity = 50.f;
 
-	/** Ids of problems that are meant to be that way. They stay in the report and no longer make a run fail. */
+	/** Ids of problems that are meant to be that way, and of what need not be judged, like no-enemies. They stay in the report and no longer keep a run from passing. */
 	UPROPERTY(config, EditAnywhere, Category = "Findings")
 	TArray<FString> AcceptedProblems;
 
 	/** How long bots may spend after the run on shortening the steps to reproduce. */
 	UPROPERTY(config, EditAnywhere, Category = "Findings", meta = (ClampMin = 0, Units = "min"))
 	float ReplayMinutes = 10.f;
+
+	/** A game started for a playtest is ended when it does not finish a frame for this long. 0: never. */
+	UPROPERTY(config, EditAnywhere, Category = "Findings", meta = (ClampMin = 0, Units = "s"))
+	float HangSeconds = 600.f;
 };
