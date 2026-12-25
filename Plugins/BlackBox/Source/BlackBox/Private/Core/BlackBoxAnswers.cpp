@@ -227,7 +227,7 @@ void Answerer::Entities()
 	Out.Key("total").Number(std::uint64_t(Wanted.size())).Key("entities").Open('[');
 	for (std::size_t I = 0; I < std::min(Wanted.size(), Limit(50)); ++I)
 	{
-		Scan.WriteEntity(Out, Wanted[I]);
+		Scan.WriteEntity(Out, Wanted[I], true);
 	}
 	Out.Close(']');
 }

@@ -5,7 +5,6 @@
 #include "UObject/ObjectPtr.h"
 
 #include <initializer_list>
-#include <type_traits>
 
 #include "BlackBox.generated.h"
 
@@ -33,20 +32,13 @@ struct BLACKBOX_API FBlackBoxValue
 	GENERATED_BODY()
 
 	FBlackBoxValue() = default;
-	template <class T> requires std::is_arithmetic_v<T>
-	FBlackBoxValue(FName InName, T Value) : Name(InName)
-	{
-		if constexpr (std::is_floating_point_v<T>)
-		{
-			Kind = EBlackBoxKind::Number;
-			Vector.X = Value;
-		}
-		else
-		{
-			Kind = std::is_same_v<T, bool> ? EBlackBoxKind::Bool : EBlackBoxKind::Whole;
-			Whole = int64(Value);
-		}
-	}
+	FBlackBoxValue(FName InName, bool bInValue) : Name(InName), Kind(EBlackBoxKind::Bool), Whole(bInValue) {}
+	FBlackBoxValue(FName InName, int32 InValue) : Name(InName), Kind(EBlackBoxKind::Whole), Whole(InValue) {}
+	FBlackBoxValue(FName InName, uint32 InValue) : Name(InName), Kind(EBlackBoxKind::Whole), Whole(InValue) {}
+	FBlackBoxValue(FName InName, int64 InValue) : Name(InName), Kind(EBlackBoxKind::Whole), Whole(InValue) {}
+	FBlackBoxValue(FName InName, uint64 InValue) : Name(InName), Kind(EBlackBoxKind::Whole), Whole(int64(InValue)) {}
+	FBlackBoxValue(FName InName, float InValue) : Name(InName), Kind(EBlackBoxKind::Number), Vector(InValue, 0, 0) {}
+	FBlackBoxValue(FName InName, double InValue) : Name(InName), Kind(EBlackBoxKind::Number), Vector(InValue, 0, 0) {}
 	FBlackBoxValue(FName InName, const FVector& Position) : Name(InName), Kind(EBlackBoxKind::Position), Vector(Position) {}
 	FBlackBoxValue(FName InName, const FString& InText) : Name(InName), Kind(EBlackBoxKind::Text), Text(InText) {}
 	FBlackBoxValue(FName InName, const TCHAR* InText) : Name(InName), Kind(EBlackBoxKind::Text), Text(InText) {}
@@ -54,6 +46,8 @@ struct BLACKBOX_API FBlackBoxValue
 	FBlackBoxValue(FName InName, FName InText) : Name(InName), Kind(EBlackBoxKind::Text), Text(InText.ToString()) {}
 	/** An actor, or anything else that events can be about. */
 	FBlackBoxValue(FName InName, const UObject* InThing) : Name(InName), Kind(EBlackBoxKind::Thing), Thing(InThing) {}
+	/** Any other pointer would become a bool. If this is an actor, include its header. */
+	FBlackBoxValue(FName InName, const void* InOther) = delete;
 
 	UPROPERTY()
 	FName Name;

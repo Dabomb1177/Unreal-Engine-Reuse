@@ -8,6 +8,8 @@ namespace reuse::blackbox
 struct RecorderConfig
 {
 	std::uint64_t Recording = 1;       // tells recordings apart; choose it at random
+	EventId FirstEvent = 0;            // ids start above this. Leave room between recordings that one process makes, or
+	                                   // a cause that was remembered from an earlier one points at an unrelated event
 	std::string Role = "standalone";   // server, client, standalone
 	std::int64_t StartedUtcMs = 0;     // wall clock when time 0 was
 	std::string App;                   // which game and version
@@ -25,11 +27,11 @@ struct RecorderStats
 	std::uint64_t Offered = 0;   // events the game reported
 	std::uint64_t Recorded = 0;  // reached a chunk
 	std::uint64_t Sampled = 0;   // left out on purpose; the kept ones weigh more
-	std::uint64_t Lost = 0;      // a buffer was full; written to the recording as bb_lost
+	std::uint64_t Lost = 0;      // a buffer was full or storage failed; written to the recording as bb_lost
 	std::uint64_t Rejected = 0;  // unknown type or wrong number of values
 	std::uint64_t Written = 0;   // bytes handed to storage
 	std::uint32_t Threads = 0;
-	bool bStorageStopped = false; // storage kept failing; memory still records
+	bool bStorageStopped = false; // storage kept failing and is only tried now and then; memory still records
 };
 
 /**
@@ -79,10 +81,17 @@ public:
 	 * to put several recordings of one session on one time line.
 	 */
 	void Sync(TimeUs Time, std::string_view Session, TimeUs ServerTime, double RoundTripMs);
+	/** Notes that Mine is what the recording of that session's server calls Theirs. For clients. */
+	void SameAs(TimeUs Time, EntityId Mine, std::string_view Session, EntityId Theirs);
 
 	/** Moves what the threads recorded into chunks. Now decides when a chunk is old enough to be written. */
 	void Drain(TimeUs Now);
-	/** Drains and writes everything at once. For crash handlers: gives up instead of waiting for a lock. */
+	/** Takes the memory and the lock that the first event of a thread needs, so that no later one does. */
+	void PrepareThread();
+	/**
+	 * Drains and writes everything at once, but gives up when another thread holds a lock: after a crash it may
+	 * never let go. This still allocates, so a crash handler has to leave it to another thread; see CrashNote.
+	 */
 	bool TryFlush(TimeUs Now);
 	/** Drains, writes everything and completes the files. Recording after this only reaches memory. */
 	void Close(TimeUs Now);

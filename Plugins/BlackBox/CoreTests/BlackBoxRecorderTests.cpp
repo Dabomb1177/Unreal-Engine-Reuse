@@ -377,31 +377,7 @@ TEST(HostileFilesAreHarmless)
 	{
 		std::vector<Bytes> Bad = Files;
 		Bytes& Data = Bad[std::size_t(R.Below(std::int64_t(Bad.size())))];
-		// Change contents and then repair every checksum, so that the decoder sees the nonsense.
-		std::vector<std::size_t> Chunks;
-		ChunkHeader Header;
-		for (std::size_t At = FileMagic.size(); ReadHeader(std::span(Data).subspan(std::min(At, Data.size())), Header); At += HeaderBytes + Header.PayloadBytes)
-		{
-			Chunks.push_back(At);
-		}
-		for (int Changes = 1 + int(R.Below(4)); Changes > 0; --Changes)
-		{
-			const std::size_t At = Chunks[std::size_t(R.Below(std::int64_t(Chunks.size())))];
-			ReadHeader(std::span(Data).subspan(At), Header);
-			if (R.Chance(0.1))
-			{
-				Header.Events = std::uint32_t(R.Next());
-				Header.Last = std::int64_t(R.Next() >> R.Below(60));
-			}
-			for (std::int64_t Edits = R.Below(6); Edits > 0 && Header.PayloadBytes; --Edits)
-			{
-				Data[At + HeaderBytes + std::size_t(R.Below(Header.PayloadBytes))] = R.Chance(0.3) ? 0xFF : std::uint8_t(R.Next());
-			}
-			Header.PayloadCrc = Crc32(std::span(Data).subspan(At + HeaderBytes, Header.PayloadBytes));
-			Bytes Repaired;
-			WriteHeader(Repaired, Header);
-			std::copy(Repaired.begin(), Repaired.end(), Data.begin() + std::ptrdiff_t(At));
-		}
+		ForgeContents(Data, R);
 		const std::shared_ptr<Recording> Read = Open(Bad);
 		REQUIRE(Read);
 		const Node Answer = Query(*Read, Questions[std::size_t(R.Below(std::int64_t(Questions.size())))]);
@@ -419,6 +395,49 @@ TEST(HostileFilesAreHarmless)
 		{
 			EXPECT(Query(*Read, "events *")["ok"].True());
 		}
+	}
+}
+
+TEST(LyingSizesDoNotCostHours)
+{
+	// A small file full of intact headers that each claim the rest of the file, which then does not match.
+	Bytes File(FileMagic.begin(), FileMagic.end());
+	const std::size_t Count = 40'000, Whole = FileMagic.size() + Count * HeaderBytes;
+	while (File.size() < Whole)
+	{
+		ChunkHeader Header;
+		Header.Type = ChunkKind::Events;
+		Header.PayloadBytes = std::uint32_t(Whole - File.size() - HeaderBytes);
+		WriteHeader(File, Header);
+	}
+	const auto Start = std::chrono::steady_clock::now();
+	const std::shared_ptr<Recording> Read = Open({File});
+	REQUIRE(Read);
+	EXPECT(Query(*Read, "info")["warnings"].Size() > 0);
+	EXPECT(SecondsSince(Start) < (bSlowBuild ? 20 : 4)); // checking every claim takes minutes
+}
+
+TEST(EveryTypeThatFitsIsReadable)
+{
+	MemoryStorage Folder;
+	Recorder Mine({}, &Folder);
+	int Fitting = 0;
+	for (int I = 0; I < 600; ++I)
+	{
+		const TypeId Type = Mine.Register({"kind_" + std::to_string(I), {{"n", Kind::Int}}});
+		const Value V[] = {Value::OfInt(I)};
+		EXPECT_EQ(Mine.Record(Type, I, 0, V) != 0, Type != 0);
+		EXPECT(Type != 0 ? Fitting == I : I >= 500); // the first ones, and at least as many as the README says
+		Fitting += Type != 0;
+	}
+	Mine.Close(1000); // all in one chunk
+	const std::shared_ptr<Recording> Read = Open(Folder);
+	REQUIRE(Read);
+	EXPECT_EQ(Query(*Read, "info")["types"].Size(), std::size_t(Fitting));
+	for (int I = 0; I < Fitting; I += 7)
+	{
+		const std::string Number = std::to_string(I);
+		EXPECT_EQ(Query(*Read, "count kind_" + Number + " where n = " + Number)["result"]["count"].Number(), 1);
 	}
 }
 
@@ -668,6 +687,14 @@ TEST(RotationDeletesTheRightFiles)
 		== std::vector<std::string>({"a.main.0001.bbox", "b.main.0001.bbox", "b.detail.0009.bbox", "b.detail.0010.bbox"}));
 }
 
+TEST(RotationSparesOtherRunningGames)
+{
+	// Another process records too. Important events are rare, so its main file has not been written for a while.
+	const std::vector<StoredFile> Files = {{"a.main.0001.bbox", 100, 900}, {"a.main.0002.bbox", 100, 300}, {"a.detail.0007.bbox", 100, 90},
+		{"a.detail.0008.bbox", 100, 1}, {"b.main.0001.bbox", 100, 900}};
+	EXPECT(PlanRotation(Files, 0, {}) == std::vector<std::string>({"a.main.0001.bbox", "b.main.0001.bbox", "a.detail.0007.bbox"}));
+}
+
 TEST(FailingDiskCostsLittle)
 {
 	for (const bool bForever : {false, true})
@@ -687,6 +714,7 @@ TEST(FailingDiskCostsLittle)
 				Folder.FailNext = bForever ? 1000000 : 3; // the second failure of a chunk loses it
 			}
 		}
+		EXPECT_EQ(Folder.Failures, bForever ? 10 : 3); // twenty chunks were due, but after five it rests
 		const std::shared_ptr<Recording> Memory = Open({Mine.Snapshot(2'000'000)});
 		EXPECT_EQ(Query(*Memory, "count tick")["result"]["count"].Number(), 2000);
 		Mine.Close(2'000'000);
@@ -700,6 +728,65 @@ TEST(FailingDiskCostsLittle)
 			EXPECT_EQ(Answer["warnings"][0].Text(), std::string("50 tick events of this time are missing: a buffer was full or a file could not be written"));
 		}
 	}
+}
+
+TEST(ALossIsToldEvenWhenTheTellingIsLost)
+{
+	MemoryStorage Folder;
+	RecorderConfig Config;
+	Config.ChunkEvents = 50;
+	Recorder Mine(Config, &Folder);
+	const TypeId Type = Mine.Register({"tick", {}});
+	for (int I = 0; I < 10'000; ++I)
+	{
+		Mine.Record(Type, I * 1000, 0, {});
+		Mine.Drain(I * 1000);
+		if (I == 1000)
+		{
+			Folder.FailNext = 2; // one chunk
+		}
+		if (I == 1100)
+		{
+			Folder.FailOnly = "main";
+			Folder.FailNext = 2; // and the one with the note about it
+		}
+	}
+	EXPECT_EQ(Folder.Failures, 4);
+	Mine.Close(10'000'000);
+	const Node Answer = Query(*Open(Folder), "count tick");
+	EXPECT_EQ(Answer["result"]["count"].Number(), 9950);
+	EXPECT_EQ(Answer["warnings"][0].Text(), std::string("50 tick events of this time are missing: a buffer was full or a file could not be written"));
+}
+
+TEST(RecordingGoesOnWhenTheDiskRecovers)
+{
+	MemoryStorage Folder;
+	RecorderConfig Config;
+	Config.ChunkEvents = 50;
+	Recorder Mine(Config, &Folder);
+	const TypeId Type = Mine.Register({"tick", {{"n", Kind::Int}}, Lane::Main});
+	std::size_t FilesWhileFull = 0;
+	for (int I = 0; I < 6000; ++I) // ten minutes
+	{
+		Folder.FailNext = I >= 1000 && I < 2000 ? 1000 : 0; // no room from 1:40 to 3:20
+		const Value V[] = {Value::OfInt(I)};
+		Mine.Record(Type, I * 100'000, 0, V);
+		Mine.Drain(I * 100'000);
+		if (I == 1900)
+		{
+			FilesWhileFull = Folder.Files.size();
+			EXPECT(Mine.Stats().bStorageStopped);
+		}
+	}
+	EXPECT(!Mine.Stats().bStorageStopped);
+	EXPECT(FilesWhileFull <= 2); // failing does not fill the folder with pieces
+	Mine.Close(600'000'000);
+	const std::shared_ptr<Recording> Read = Open(Folder);
+	const double Saved = Query(*Read, "count tick")["result"]["count"].Number();
+	EXPECT(Saved > 4400 && Saved <= 5050); // it tries again within a minute
+	EXPECT_EQ(Query(*Read, "count tick from 270s")["result"]["count"].Number(), 3300);
+	const std::string Warning = std::to_string(6000 - int(Saved)) + " tick events of this time are missing: a buffer was full or a file could not be written";
+	EXPECT_EQ(Query(*Read, "count tick")["warnings"][0].Text(), Warning);
 }
 
 TEST(NamesReachLaterFiles)

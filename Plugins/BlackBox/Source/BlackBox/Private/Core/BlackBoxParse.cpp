@@ -70,13 +70,13 @@ public:
 				Next.Is = Token::What::Name;
 				At = End(At, NameChar);
 			}
+			else if (C == '#' || (DigitChar(C) && Char(End(At, DigitChar)) == '/'))
+			{
+				ReadId(Next);
+			}
 			else if (DigitChar(C) || (C == '-' && At + 1 < Text.size() && DigitChar(Text[At + 1])))
 			{
 				ReadNumber(Next);
-			}
-			else if (C == '#')
-			{
-				ReadId(Next);
 			}
 			else if (C == '"' || C == '\'')
 			{
@@ -220,12 +220,13 @@ private:
 		}
 	}
 
-	/** "#123" is an event or entity of the first recording, "#2/123" of the second. */
+	/** "#123" is an event or entity of the first recording, "#2/123" or "2/123" of the second. */
 	void ReadId(Token& Into)
 	{
 		const std::size_t Start = At;
-		At = End(At + 1, DigitChar);
-		double Part = 1, Id = At > Start + 1 ? Decimal(Start + 1, At) : 0;
+		const std::size_t FirstDigit = At + (Text[At] == '#');
+		At = End(FirstDigit, DigitChar);
+		double Part = 1, Id = At > FirstDigit ? Decimal(FirstDigit, At) : 0;
 		if (Char(At) == '/' && Digit(At + 1))
 		{
 			const std::size_t From = At + 1;
@@ -235,7 +236,7 @@ private:
 		}
 		if (Id < 1 || Id > double(MaxEntityId) || Part < 1 || Part > 1024 || NameChar(Char(At)))
 		{
-			Fail("cannot read this id", Start, "ids look like #123, or #2/123 for the second recording");
+			Fail("cannot read this id", Start, "ids look like #123, or 2/123 for the second recording");
 			return;
 		}
 		Into.Is = Token::What::Id;

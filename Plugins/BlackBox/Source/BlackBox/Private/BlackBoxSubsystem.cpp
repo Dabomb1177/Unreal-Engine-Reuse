@@ -21,18 +21,16 @@
 
 #if BLACKBOX_ENABLED
 
-DEFINE_LOG_CATEGORY_STATIC(LogBlackBox, Log, All);
-
 using namespace reuse::blackbox;
 
 namespace
 {
-const TCHAR* const Standalone = TEXT("standalone");
+constexpr int32 MaxNumbers = 1000; // the engine refuses to replicate arrays of more than 2048
 
 FString RoleIn(const UWorld& World)
 {
 	const ENetMode Mode = World.GetNetMode();
-	return Mode == NM_Client ? TEXT("client") : Mode == NM_Standalone ? Standalone : TEXT("server");
+	return Mode == NM_Client ? TEXT("client") : Mode == NM_Standalone ? TEXT("standalone") : TEXT("server");
 }
 
 Value PositionOf(const AActor& Actor)
@@ -101,6 +99,7 @@ void UBlackBoxSubsystem::Stop()
 	}
 	Tracked.Reset();
 	TrackedKeys.Reset();
+	Matched.Reset();
 	Players = -1;
 }
 
@@ -108,7 +107,7 @@ FBlackBox UBlackBoxSubsystem::Current()
 {
 	UWorld* World = GetGameInstance()->GetWorld();
 	// Within one world only the start of hosting counts: a lost connection is part of the client's story.
-	if (World && World->IsGameWorld() && (World != Observed.Get() || !Session || (Session->Role == Standalone && RoleIn(*World) != Standalone)))
+	if (World && World->IsGameWorld() && (World != Observed.Get() || !Session || (Session->bAlone && World->GetNetMode() != NM_Standalone)))
 	{
 		Follow(*World);
 	}
@@ -212,27 +211,59 @@ void UBlackBoxSubsystem::LookAround(UWorld& World)
 		Session->Sync(Reading.Session, Reading.Time, 0);
 		if (World.HasBegunPlay())
 		{
-			if (!Clock.IsValid())
+			if (!Clock.IsValid() || Clock->GetWorld() != &World)
 			{
 				Clock = World.SpawnActor<ABlackBoxClock>();
 			}
 			if (Clock.IsValid())
 			{
-				Clock->Show(Reading);
+				Clock->Show(Reading, NumbersForClients());
 			}
 		}
 	}
 	Session->Sweep();
 }
 
-void UBlackBoxSubsystem::HearServerClock(const FString& ServerSession, int64 ServerTime)
+TArray<FBlackBoxNumber> UBlackBoxSubsystem::NumbersForClients() const
+{
+	TArray<FBlackBoxNumber> Numbers;
+	for (const FTracked& Mine : Tracked)
+	{
+		AActor* Actor = Mine.Actor.Get();
+		if (Actor && Actor->GetIsReplicated() && Numbers.Num() < MaxNumbers)
+		{
+			FBlackBoxNumber& Number = Numbers.AddDefaulted_GetRef();
+			Number.Actor = Actor;
+			Number.Number = int64(Mine.Entity);
+		}
+	}
+	return Numbers;
+}
+
+void UBlackBoxSubsystem::HearServer(const FBlackBoxReading& Reading, const TArray<FBlackBoxNumber>& Numbers)
 {
 	Current();
-	if (Session && Session->Role != Standalone && !ServerSession.IsEmpty())
+	if (!Session || Session->bAlone || Reading.Session.IsEmpty())
 	{
-		const APlayerController* Player = Observed.IsValid() ? Observed->GetFirstPlayerController() : nullptr;
-		Session->Sync(ServerSession, ServerTime, Player && Player->PlayerState ? Player->PlayerState->GetPingInMilliseconds() : 0);
+		return;
 	}
+	const APlayerController* Player = Observed.IsValid() ? Observed->GetFirstPlayerController() : nullptr;
+	Session->Sync(Reading.Session, Reading.Time, Player && Player->PlayerState ? Player->PlayerState->GetPingInMilliseconds() : 0);
+	TSet<TObjectKey<AActor>> Here;
+	for (const FBlackBoxNumber& Theirs : Numbers)
+	{
+		const AActor* Actor = Theirs.Actor;
+		if (Actor && Theirs.Number > 0)
+		{
+			const TObjectKey<AActor> Key(Actor);
+			Here.Add(Key);
+			if (!Matched.Contains(Key))
+			{
+				Session->SameAs(Actor, Reading.Session, uint64(Theirs.Number));
+			}
+		}
+	}
+	Matched = MoveTemp(Here);
 }
 
 void UBlackBoxSubsystem::OnActorSpawned(AActor* Actor)
@@ -269,7 +300,6 @@ void UBlackBoxSubsystem::Follow(AActor& Actor, bool bPlaced)
 	Mine.Actor = &Actor;
 	Mine.Key = Key;
 	Mine.Entity = Session->Find(&Actor);
-	Mine.LastPosition = Actor.GetActorLocation();
 	Actor.OnTakeAnyDamage.AddUniqueDynamic(this, &UBlackBoxSubsystem::OnActorDamaged);
 	Actor.OnEndPlay.AddUniqueDynamic(this, &UBlackBoxSubsystem::OnActorEnded);
 	Session->Record(Session->Types.Spawn, Mine.Entity, {PositionOf(Actor), Value::OfBool(bPlaced)});
@@ -292,15 +322,11 @@ void UBlackBoxSubsystem::RecordPositions(double Seconds)
 			Tracked.RemoveAtSwap(NextPosition);
 			continue;
 		}
-		// Something that stands still is written once more and then not until it moves.
 		const FVector At = Actor->GetActorLocation();
-		const bool bRests = (At - Mine.LastPosition).SizeSquared() < 1;
-		if (!bRests || !Mine.bResting)
+		if (Mine.Motion.Keep(Session->Now(), At.X, At.Y, At.Z))
 		{
 			Session->Record(Session->Types.Position, Mine.Entity, {PositionOf(*Actor), Value::OfFloat(Actor->GetVelocity().Size())});
 		}
-		Mine.LastPosition = At;
-		Mine.bResting = bRests;
 		++NextPosition;
 	}
 }
@@ -358,7 +384,7 @@ void UBlackBoxSubsystem::Track(AActor* Actor) {}
 FString UBlackBoxSubsystem::Ask(const FString& Question) { return FString(); }
 FString UBlackBoxSubsystem::GetRecordingPath() const { return FString(); }
 bool UBlackBoxSubsystem::Update(float DeltaSeconds) { return false; }
-void UBlackBoxSubsystem::HearServerClock(const FString& ServerSession, int64 ServerTime) {}
+void UBlackBoxSubsystem::HearServer(const FBlackBoxReading& Reading, const TArray<FBlackBoxNumber>& Numbers) {}
 void UBlackBoxSubsystem::OnActorDamaged(AActor*, float, const UDamageType*, AController*, AActor*) {}
 void UBlackBoxSubsystem::OnActorEnded(AActor*, EEndPlayReason::Type) {}
 

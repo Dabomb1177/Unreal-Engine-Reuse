@@ -4,6 +4,7 @@
 
 #if BLACKBOX_ENABLED
 
+#include "Core/BlackBoxCrash.h"
 #include "Core/BlackBoxRecorder.h"
 #include "HAL/Runnable.h"
 #include "Misc/OutputDevice.h"
@@ -16,6 +17,8 @@
 #include <unordered_map>
 
 class FRunnableThread;
+
+DECLARE_LOG_CATEGORY_EXTERN(LogBlackBox, Log, All);
 
 /** Recordings are files in Saved/BlackBox. */
 class FBlackBoxFolder final : public reuse::blackbox::Storage
@@ -38,7 +41,7 @@ private:
 
 /**
  * One recording. Everything but Finish may be called from any thread. Its own thread writes the files, so that
- * the last events before the game hangs are saved too.
+ * a slow disk does not hold up the game, and the last events before it hangs or crashes are saved too.
  */
 class FBlackBoxSession final : private FRunnable, private FOutputDevice
 {
@@ -61,11 +64,14 @@ public:
 	void Sweep();
 	void HidePlayers(const TArray<FString>& Names);
 	void Sync(const FString& ServerSession, int64 ServerTime, double RoundTripMs);
+	/** Notes what the server's recording calls this. */
+	void SameAs(const UObject* Thing, const FString& ServerSession, uint64 Theirs);
 	FString Ask(const FString& Question);
 	/** Without this for five seconds, the game is reported as stalled. */
 	void NoteFrame() { LastFrame = Now(); }
 
 	const FString Role;
+	const bool bAlone; // no network
 	const FString Id;
 	const FString Stem;
 	FBlackBoxFolder Folder;
@@ -95,7 +101,7 @@ private:
 	virtual void Serialize(const TCHAR* Text, ELogVerbosity::Type Verbosity, const FName& Category) override;
 	virtual bool CanBeUsedOnAnyThread() const override { return true; }
 	virtual bool CanBeUsedOnMultipleThreads() const override { return true; }
-	void Crash();
+	void SaveCrash();
 	reuse::blackbox::TypeId FindType(FName Name, TConstArrayView<FBlackBoxValue> Values, bool bDecision, bool bImportant);
 
 	std::shared_mutex Lock; // for the two maps
@@ -111,7 +117,9 @@ private:
 	std::atomic<int64> LastFrame{0};
 	std::atomic<int64> ErrorSecond{0};
 	std::atomic<int32> ErrorsThisSecond{0};
+	reuse::blackbox::CrashNote Crash;
 	FDelegateHandle CrashHandle;
+	std::vector<std::string> AlwaysHidden;
 };
 
 #endif

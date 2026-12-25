@@ -17,6 +17,7 @@ using TypeId = std::uint16_t;  // 0 is "none"
 using Bytes = std::vector<std::uint8_t>;
 
 inline constexpr EntityId MaxEntityId = (std::uint64_t(1) << 48) - 1;
+inline constexpr std::size_t MaxTypes = 512; // in one recording
 inline constexpr std::size_t MaxFields = 32;
 inline constexpr std::size_t MaxOptions = 32;
 inline constexpr std::size_t MaxText = 1024;

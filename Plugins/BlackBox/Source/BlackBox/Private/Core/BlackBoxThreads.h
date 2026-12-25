@@ -11,7 +11,6 @@
 /** The part of the recorder that runs on the threads of the game. */
 namespace reuse::blackbox
 {
-inline constexpr std::size_t MaxTypes = 512;
 inline constexpr std::size_t MaxWriters = 256;
 inline constexpr std::size_t MaxOverflow = 1 << 20;
 
@@ -160,7 +159,7 @@ struct WriterPool
 	std::vector<Writer*> Free;
 };
 
-/** The calling thread's writer for the recorder with this serial number, or null when there are too many threads. */
+/** The calling thread's writer for the recorder with this serial number. Null when there are too many threads or this one ends. */
 Writer* FindWriter(std::uint64_t Serial, const std::shared_ptr<WriterPool>& Pool);
 
 template <class Function>

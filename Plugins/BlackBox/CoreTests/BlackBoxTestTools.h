@@ -1,9 +1,11 @@
 #pragma once
 
+#include "Core/BlackBoxFormat.h"
 #include "Core/BlackBoxQuery.h"
 #include "Core/BlackBoxRecorder.h"
 #include "coretest.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <map>
@@ -45,9 +47,10 @@ class MemoryStorage final : public Storage
 public:
 	virtual bool Append(const std::string& Name, std::span<const std::uint8_t> Data) override
 	{
-		if (FailNext > 0)
+		if (FailNext > 0 && Name.find(FailOnly) != std::string::npos)
 		{
 			--FailNext;
+			++Failures;
 			// Half of it arrives, as on a full disk.
 			Files[Name].insert(Files[Name].end(), Data.begin(), Data.begin() + std::ptrdiff_t(Data.size() / 2));
 			return false;
@@ -78,6 +81,8 @@ public:
 
 	std::map<std::string, Bytes> Files;
 	int FailNext = 0;
+	std::string FailOnly; // part of a file's name
+	int Failures = 0;
 };
 
 inline std::shared_ptr<Recording> Open(const std::vector<Bytes>& Files)
@@ -98,6 +103,35 @@ inline std::shared_ptr<Recording> Open(const MemoryStorage& Folder)
 		Files.push_back(Data);
 	}
 	return Open(Files);
+}
+
+/** Changes contents of a file and then repairs every checksum, so that the decoder sees the nonsense. */
+inline void ForgeContents(Bytes& File, Random& R)
+{
+	std::vector<std::size_t> Chunks;
+	ChunkHeader Header;
+	for (std::size_t At = FileMagic.size(); ReadHeader(std::span(File).subspan(std::min(At, File.size())), Header); At += HeaderBytes + Header.PayloadBytes)
+	{
+		Chunks.push_back(At);
+	}
+	for (int Changes = 1 + int(R.Below(4)); Changes > 0; --Changes)
+	{
+		const std::size_t At = Chunks[std::size_t(R.Below(std::int64_t(Chunks.size())))];
+		ReadHeader(std::span(File).subspan(At), Header);
+		if (R.Chance(0.1))
+		{
+			Header.Events = std::uint32_t(R.Next());
+			Header.Last = std::int64_t(R.Next() >> R.Below(60));
+		}
+		for (std::int64_t Edits = R.Below(6); Edits > 0 && Header.PayloadBytes; --Edits)
+		{
+			File[At + HeaderBytes + std::size_t(R.Below(Header.PayloadBytes))] = R.Chance(0.3) ? 0xFF : std::uint8_t(R.Next());
+		}
+		Header.PayloadCrc = Crc32(std::span(File).subspan(At + HeaderBytes, Header.PayloadBytes));
+		Bytes Repaired;
+		WriteHeader(Repaired, Header);
+		std::copy(Repaired.begin(), Repaired.end(), File.begin() + std::ptrdiff_t(At));
+	}
 }
 
 /** A parsed answer. Missing members give an empty node, so tests can write Answer["a"]["b"][0]. */

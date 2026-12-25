@@ -37,7 +37,7 @@ struct StorageConfig
 /**
  * Which files to delete so that the folder fits its budget. Detail goes first, oldest first. Main files may
  * fill half of the budget before they are deleted, so important events outlive detail without starving it.
- * Files of others that were written in the last minute, and files that are not recordings, are left alone.
+ * What another running game writes to, going by the last minute, and files that are not recordings are left alone.
  */
 std::vector<std::string> PlanRotation(std::vector<StoredFile> Files, std::uint64_t MaxTotalBytes,
 	std::span<const std::string> InUse);

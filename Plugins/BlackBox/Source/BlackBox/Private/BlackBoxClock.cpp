@@ -16,11 +16,13 @@ void ABlackBoxClock::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLi
 {
 	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
 	DOREPLIFETIME(ABlackBoxClock, Reading);
+	DOREPLIFETIME(ABlackBoxClock, Numbers);
 }
 
-void ABlackBoxClock::Show(const FBlackBoxReading& Now)
+void ABlackBoxClock::Show(const FBlackBoxReading& Now, TArray<FBlackBoxNumber>&& Tracked)
 {
 	Reading = Now;
+	Numbers = MoveTemp(Tracked);
 	ForceNetUpdate();
 }
 
@@ -29,6 +31,6 @@ void ABlackBoxClock::OnRep_Reading()
 	const UGameInstance* Game = GetWorld() ? GetWorld()->GetGameInstance() : nullptr;
 	if (UBlackBoxSubsystem* BlackBox = Game ? Game->GetSubsystem<UBlackBoxSubsystem>() : nullptr)
 	{
-		BlackBox->HearServerClock(Reading.Session, Reading.Time);
+		BlackBox->HearServer(Reading, Numbers);
 	}
 }

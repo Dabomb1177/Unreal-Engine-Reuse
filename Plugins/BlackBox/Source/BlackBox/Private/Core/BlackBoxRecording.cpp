@@ -1,12 +1,32 @@
 #include "Core/BlackBoxRecording.h"
 
 #include <algorithm>
+#include <set>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 
 namespace reuse::blackbox
 {
+namespace
+{
+/** Where the first intact header in this data starts, or the size of the data. */
+std::size_t FindHeader(std::span<const std::uint8_t> Data)
+{
+	constexpr std::array<std::uint8_t, 4> Marker = {0x42, 0x42, 0x43, 0x4B};
+	ChunkHeader Header;
+	for (auto Found = Data.begin(); Found != Data.end(); ++Found)
+	{
+		Found = std::search(Found, Data.end(), Marker.begin(), Marker.end());
+		if (Found == Data.end() || ReadHeader(std::span(Found, Data.end()), Header))
+		{
+			return std::size_t(Found - Data.begin());
+		}
+	}
+	return Data.size();
+}
+}
+
 bool MemorySource::Read(std::uint64_t At, std::span<std::uint8_t> Into)
 {
 	if (At > Data.size() || Into.size() > Data.size() - At)
@@ -101,12 +121,14 @@ void Recording::ListByScanning(std::size_t File, std::vector<RawChunk>& Into)
 {
 	const std::uint64_t Size = Files[File]->Size();
 	std::uint64_t At = FileMagic.size();
+	std::uint64_t Patience = 4 * Size + (1 << 26); // bytes to read for chunks that are not what their header says
 	bool bLooking = false; // for the next intact chunk after damage
 	Bytes Data, Payload;
 	while (At + HeaderBytes <= Size)
 	{
 		RawChunk Raw;
-		if (ReadBytes(File, At, HeaderBytes, Data) && ReadHeader(Data, Raw.Header) && ReadPayload(File, At, Raw.Header, Payload))
+		const bool bHeader = ReadBytes(File, At, HeaderBytes, Data) && ReadHeader(Data, Raw.Header);
+		if (bHeader && ReadPayload(File, At, Raw.Header, Payload))
 		{
 			Raw.Offset = At;
 			Raw.bVerified = true;
@@ -118,18 +140,24 @@ void Recording::ListByScanning(std::size_t File, std::vector<RawChunk>& Into)
 		}
 		DamagedChunks += bLooking ? 0 : 1;
 		bLooking = true;
-		// The size in a damaged chunk may itself be wrong, so look for the next marker right after this one.
-		constexpr std::array<std::uint8_t, 4> Marker = {0x42, 0x42, 0x43, 0x4B};
+		if (bHeader && Raw.Header.PayloadBytes <= Size - At - HeaderBytes)
+		{
+			if (Raw.Header.PayloadBytes > Patience)
+			{
+				break; // no accident looks like this
+			}
+			Patience -= Raw.Header.PayloadBytes;
+		}
+		// The size in a damaged chunk may itself be wrong, so look for the next header right after this one.
 		for (++At; At + HeaderBytes <= Size;)
 		{
 			ReadBytes(File, At, std::min<std::uint64_t>(Size - At, 1 << 16), Data);
-			const auto Found = std::search(Data.begin(), Data.end(), Marker.begin(), Marker.end());
-			if (Found != Data.end())
+			const std::size_t Found = FindHeader(Data);
+			At += std::min(Found, Data.size() - (HeaderBytes - 1));
+			if (Found < Data.size())
 			{
-				At += std::uint64_t(Found - Data.begin());
 				break;
 			}
-			At += Data.size() - (Marker.size() - 1);
 		}
 	}
 	if (At < Size && !bLooking)
@@ -273,7 +301,10 @@ bool Recording::Open(std::vector<std::unique_ptr<ByteSource>> InFiles)
 			{
 				const std::string_view Key = In.Text();
 				const std::string_view Text = In.Text();
-				Info.try_emplace(ValidText(Key), ValidText(Text));
+				if (In.Ok())
+				{
+					Info.try_emplace(ValidText(Key), ValidText(Text));
+				}
 			}
 		}
 		const auto Note = [&](const char* Key) { return Info.contains(Key) ? Info[Key] : std::string(); };
@@ -343,6 +374,7 @@ bool Recording::Open(std::vector<std::unique_ptr<ByteSource>> InFiles)
 	{
 		AlignParts();
 	}
+	FindCopies();
 	for (ChunkRead& Chunk : Chunks)
 	{
 		Chunk.First = Parts[Chunk.Part].Align(Chunk.Header.First);
@@ -411,6 +443,13 @@ void Recording::AlignParts()
 	const std::map<std::uint32_t, Clock>* Best = nullptr;
 	for (const std::string_view Session : Order)
 	{
+		for (const auto& [P, Mine] : Sessions[Session])
+		{
+			if (Parts[P].Role == "server")
+			{
+				Servers.try_emplace(Session, P);
+			}
+		}
 		if (!Best || Sessions[Session].size() > Best->size())
 		{
 			Best = &Sessions[Session];
@@ -473,6 +512,47 @@ void Recording::AlignParts()
 		{
 			Mine.AlignedBy = "wall clock";
 			Mine.Offset = Parts[Reference].Offset - double(Mine.StartedUtcMs - Parts[Reference].StartedUtcMs) * 1000;
+		}
+	}
+}
+
+void Recording::FindCopies()
+{
+	std::map<std::pair<std::string_view, std::int64_t>, std::set<EntityId>> Groups; // by session and the server's number
+	for (ChunkRead& Chunk : Chunks)
+	{
+		const bool bAny = std::any_of(Chunk.Types.begin(), Chunk.Types.end(), [&](std::uint32_t T) { return Types[T].Name == "bb_same"; });
+		DecodedChunk Data;
+		if (!bAny || !Decode(Chunk, Data))
+		{
+			continue;
+		}
+		for (const EventRead& E : Data.Events)
+		{
+			const Value* V = Data.Values.data() + E.FirstValue;
+			if (Types[E.Type].Name == "bb_same" && Types[E.Type].Fields.size() == 2 && E.Entity && V[0].Type == Kind::Text
+				&& V[1].Type == Kind::Int && V[1].Int > 0 && EntityId(V[1].Int) <= MaxEntityId)
+			{
+				Groups[{V[0].Text, V[1].Int}].insert(E.Entity);
+			}
+		}
+	}
+	for (auto& [Key, Group] : Groups)
+	{
+		if (const auto Server = Servers.find(Key.first); Server != Servers.end())
+		{
+			if (const EntityId Original = GlobalId(Server->second, EntityId(Key.second)); Entities.contains(Original))
+			{
+				Group.insert(Original);
+			}
+		}
+		if (Group.size() > 1)
+		{
+			for (const EntityId Id : Group)
+			{
+				CopiesOf.try_emplace(Id, std::uint32_t(Copies.size()));
+			}
+			Copies.emplace_back(Group.begin(), Group.end());
 		}
 	}
 }

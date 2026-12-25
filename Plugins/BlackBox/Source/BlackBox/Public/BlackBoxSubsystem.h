@@ -2,6 +2,7 @@
 
 #include "BlackBox.h"
 #include "Containers/Ticker.h"
+#include "Core/BlackBoxMotion.h"
 #include "CoreMinimal.h"
 #include "Engine/EngineTypes.h"
 #include "Subsystems/GameInstanceSubsystem.h"
@@ -15,6 +16,8 @@ class AActor;
 class AController;
 class UDamageType;
 class UWorld;
+struct FBlackBoxNumber;
+struct FBlackBoxReading;
 
 /**
  * Starts by itself, records the basics and keeps the recording that FBlackBox::For finds. Joining or hosting a
@@ -39,8 +42,8 @@ public:
 
 	/** Runs every frame by itself. */
 	bool Update(float DeltaSeconds);
-	/** The server said that its recording was at this time when it sent the message. */
-	void HearServerClock(const FString& ServerSession, int64 ServerTime);
+	/** The server said what its recording is, what time it shows there, and what it calls the actors. */
+	void HearServer(const FBlackBoxReading& Reading, const TArray<FBlackBoxNumber>& Numbers);
 
 private:
 	struct FTracked
@@ -48,8 +51,7 @@ private:
 		TWeakObjectPtr<AActor> Actor;
 		TObjectKey<AActor> Key;
 		uint64 Entity = 0;
-		FVector LastPosition = FVector::ZeroVector;
-		bool bResting = false;
+		reuse::blackbox::MotionFilter Motion;
 	};
 
 	/** Starts a recording if there is none for this world and role. */
@@ -59,6 +61,7 @@ private:
 	void Follow(AActor& Actor, bool bPlaced);
 	void LookAround(UWorld& World);
 	void RecordPositions(double Seconds);
+	TArray<FBlackBoxNumber> NumbersForClients() const;
 	void Stop();
 
 	UFUNCTION()
@@ -76,6 +79,8 @@ private:
 	TWeakObjectPtr<ABlackBoxClock> Clock;
 	TArray<FTracked> Tracked;
 	TSet<TObjectKey<AActor>> TrackedKeys;
+	/** On a client: actors whose number on the server is already noted. */
+	TSet<TObjectKey<AActor>> Matched;
 	int32 NextPosition = 0;
 	double PositionsDue = 0;
 	double LastFrame = 0;

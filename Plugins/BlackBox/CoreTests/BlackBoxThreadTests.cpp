@@ -1,4 +1,5 @@
 #include "BlackBoxTestTools.h"
+#include "Core/BlackBoxCrash.h"
 #include "Core/BlackBoxRecording.h"
 
 #include <atomic>
@@ -138,6 +139,165 @@ TEST(ThreadsThatEndAreReplaced)
 	const std::shared_ptr<Recording> Read = Open({Mine.Snapshot(0)}), Other = Open({Second.Snapshot(0)});
 	EXPECT_EQ(Query(*Read, "stats count, distinct(wave), distinct(id) of tick")["result"]["distinct(id)"].Number(), 6000);
 	EXPECT_EQ(Query(*Other, "count tock")["result"]["count"].Number(), 6000);
+}
+
+namespace
+{
+/** Records when its thread is already taking itself apart. */
+struct LastWords
+{
+	Recorder* Target = nullptr;
+	TypeId Type = 0;
+
+	~LastWords()
+	{
+		if (Target)
+		{
+			Target->Record(Type, 1, 0, {});
+		}
+	}
+};
+}
+
+TEST(RecordingIsHarmlessWhileAThreadEnds)
+{
+	Recorder Mine({});
+	const TypeId Type = Mine.Register({"word", {}, Lane::Main});
+	for (int I = 0; I < 5; ++I)
+	{
+		std::thread([&]
+		{
+			thread_local LastWords Words; // made before the recorder's own, so it goes after them
+			Words.Target = &Mine;
+			Words.Type = Type;
+			Mine.Record(Type, 0, 0, {});
+		}).join();
+	}
+	Mine.Drain(1);
+	const RecorderStats Stats = Mine.Stats();
+	EXPECT_EQ(Stats.Threads, 1u); // no thread kept its buffer
+	EXPECT_EQ(Stats.Recorded + Stats.Rejected, 10u);
+}
+
+namespace
+{
+/** A disk that does not answer until it is told to, or until a broken test has waited long enough. */
+class StuckStorage final : public Storage
+{
+public:
+	virtual bool Append(const std::string&, std::span<const std::uint8_t>) override
+	{
+		bInside = true;
+		for (int Waited = 0; bStuck && Waited < 10'000; ++Waited)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		return true;
+	}
+	virtual void Close(const std::string&) override {}
+	virtual bool Remove(const std::string&) override { return true; }
+	virtual std::vector<StoredFile> List() override { return {}; }
+
+	std::atomic<bool> bStuck{true}, bInside{false};
+};
+}
+
+TEST(NothingWaitsForASlowDisk)
+{
+	StuckStorage Disk;
+	Recorder Mine({}, &Disk);
+	const TypeId Type = Mine.Register({"tick", {{"n", Kind::Int}}, Lane::Main});
+	const Value V[] = {Value::OfInt(1)};
+	Mine.Record(Type, 0, 0, V);
+	Mine.Drain(0);
+	std::thread Writer([&] { Mine.Drain(10'000'000); });
+	while (!Disk.bInside)
+	{
+		std::this_thread::yield();
+	}
+	const auto Start = std::chrono::steady_clock::now();
+	EXPECT(!Mine.TryFlush(10'000'000));
+	int Kept = 0;
+	std::thread([&] // a thread that is new to the recorder, with an event that is new too
+	{
+		Kept += Mine.Record(Mine.Register({"new", {}}), 0, 0, {}) != 0;
+		const std::string Names[] = {"Ann"};
+		Mine.HidePlayers(Names);
+	}).join();
+	for (int I = 0; I < 20'000; ++I)
+	{
+		Kept += Mine.Record(Type, I, 0, V) != 0;
+	}
+	EXPECT_EQ(Kept, 20'001);
+	EXPECT(SecondsSince(Start) < 5);
+	Disk.bStuck = false;
+	Writer.join();
+	Mine.Close(20'000'000);
+	EXPECT_EQ(Mine.Stats().Recorded + Mine.Stats().Lost, 20'002u);
+}
+
+TEST(AnotherThreadSavesACrash)
+{
+	MemoryStorage Folder;
+	Recorder Mine({}, &Folder);
+	const TypeId Tick = Mine.Register({"tick", {{"n", Kind::Int}}});
+	const TypeId Crash = Mine.Register({"crash", {{"text", Kind::Text}}, Lane::Main});
+	CrashNote Note;
+	const auto Start = std::chrono::steady_clock::now();
+	EXPECT(!Note.Tell(60'000)); // a game without threads
+	EXPECT(SecondsSince(Start) < 5);
+	EXPECT(!Note.Crashed());
+
+	std::atomic<bool> bStop{false}, bReady{false};
+	std::thread Saver([&]
+	{
+		Mine.PrepareThread();
+		Note.Watch(true);
+		bReady = true;
+		while (!bStop)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			if (Note.Crashed())
+			{
+				const Value V[] = {Value::OfText("Assertion failed")};
+				Mine.Record(Crash, 7000, 0, V);
+				if (Mine.TryFlush(7000))
+				{
+					Note.Saved();
+					return;
+				}
+			}
+		}
+	});
+	while (!bReady)
+	{
+		std::this_thread::yield();
+	}
+	for (int I = 0; I < 7; ++I)
+	{
+		const Value V[] = {Value::OfInt(I)};
+		Mine.Record(Tick, I * 1000, 0, V);
+	}
+	EXPECT(Note.Tell(60'000));
+	// The process is gone now, so nothing else gets written.
+	const std::map<std::string, Bytes> Files = Folder.Files;
+	bStop = true;
+	Saver.join();
+	std::vector<Bytes> Data;
+	for (const auto& [Name, File] : Files)
+	{
+		Data.push_back(File);
+	}
+	const std::shared_ptr<Recording> Read = Open(Data);
+	REQUIRE(Read);
+	EXPECT_EQ(Query(*Read, "count tick")["result"]["count"].Number(), 7);
+	EXPECT_EQ(Query(*Read, "events crash")["events"][0]["values"]["text"].Text(), std::string("Assertion failed"));
+
+	// A thread that cannot save keeps the handler for the time it was given, and no longer.
+	CrashNote Hopeless;
+	Hopeless.Watch(true);
+	EXPECT(!Hopeless.Tell(30));
+	EXPECT(Hopeless.Crashed());
 }
 
 TEST(EverythingAtOnce)

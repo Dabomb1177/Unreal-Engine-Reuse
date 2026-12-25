@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Answers questions about BlackBox recordings, without Unreal. Prints one line of JSON for each question.
 
-  python blackbox.py [--in PATH]... [--with PATH] QUESTION...
+  python blackbox.py [--in PATH]... [--with PATH] "QUESTION"...
   python blackbox.py [--in FOLDER] list
 
-PATH is a folder (its newest session, or a project folder), a file, or the start of a file name. Without
+PATH is a folder (its newest session, or a project folder), a file, or a name from `list` in its folder. Without
 --in it is ./Saved/BlackBox. Give --in several times to put recordings on one time line. --with is the
 second recording for "compare".
 
@@ -20,7 +20,8 @@ QUESTIONS
 
   SELECT   * | * except TYPE, TYPE | TYPE, TYPE | important
   CLAUSES  where CONDITION       = != < <= > >= ~ (contains) in (...) has(F) and or not ( )
-           for ENTITY            41, zombie, zombie 41, "Name", #2/41 in the second recording
+           for ENTITY            41, zombie, zombie 41, "Name", 2/41 in the second recording;
+                                 same 41: also what the server and the other clients call it
            from TIME to TIME     12:30, 1:02:03.5, 750 (seconds); or: last 30s
            within 10s before|after|around EVENT [same entity]
            by KEY, KEY           a field, last(round.number), own(health.amount), bucket(30s)
@@ -46,6 +47,7 @@ import zlib
 
 MAX_ID = (1 << 48) - 1
 MAX_TIME = 1 << 52
+MAX_TYPES = 512
 PART_SHIFT = 48
 MAGIC = b"BBOX\x01\r\n\x1a"
 MARKER = b"BBCK"
@@ -164,6 +166,14 @@ def read_header(data):
             or directory > payload or first > last):
         return None
     return Header(kind, payload, events, first, last, directory, crc)
+
+
+def find_header(data):
+    """Where the first intact header in this data starts, or -1."""
+    found = data.find(MARKER)
+    while found >= 0 and not read_header(data[found:found + HEADER.size]):
+        found = data.find(MARKER, found + 1)
+    return found
 
 
 # Event chunks are most of a recording, so the loop over them is generated for the types in the chunk. Lines
@@ -347,6 +357,11 @@ def make_decoder(shapes, cache={}):
     return cache[shapes]
 
 
+def started_ms(info):
+    digits = re.match("[0-9]*", info.get("started_utc_ms", "")).group()
+    return min(int(digits[:19] or "0"), 1 << 50)
+
+
 def global_id(part, number):
     return part << PART_SHIFT | number if number else 0
 
@@ -382,8 +397,7 @@ class Recording:
                 self.problems.append(which + " was ignored: too many recordings at once")
                 continue
             if place == len(self.parts):
-                started = re.match(r"\d*", info.get("started_utc_ms", "")).group() or "0"
-                self.parts.append(Part(name, info.get("role", ""), info.get("app", ""), min(int(started), 1 << 50)))
+                self.parts.append(Part(name, info.get("role", ""), info.get("app", ""), started_ms(info)))
             self.parts[place].files += 1
             chunks = self.list_from_index(file)
             if chunks is None:
@@ -402,8 +416,10 @@ class Recording:
             for raw in chunks:
                 if raw[1].kind == CHUNK_EVENTS and not self.add_chunk(number, place, *raw):
                     self.damaged += 1
+        sessions = self.sessions() if len(self.parts) > 1 else {}
         if len(self.parts) > 1:
-            self.align_parts()
+            self.align_parts(sessions)
+        self.copies = self.find_copies(sessions)  # id: what the server and the clients call the same thing
         for chunk in self.chunks:
             align = self.parts[chunk.part].align
             chunk.first, chunk.last = align(chunk.header.first), align(chunk.header.last)
@@ -472,6 +488,7 @@ class Recording:
     def list_by_scanning(self, file):
         """For files that were never completed, or that are damaged."""
         chunks, at, looking = [], len(MAGIC), False
+        patience = 4 * file.size + (1 << 26)  # bytes to read for chunks that are not what their header says
         while at + HEADER.size <= file.size:
             header = read_header(file.read(at, HEADER.size))
             payload = self.read_payload(file, at, header) if header else None
@@ -482,14 +499,18 @@ class Recording:
                 continue
             self.damaged += not looking
             looking = True
+            if header and header.payload <= file.size - at - HEADER.size:
+                if header.payload > patience:
+                    break  # no accident looks like this
+                patience -= header.payload
             at += 1
             while at + HEADER.size <= file.size:
                 data = file.read(at, min(file.size - at, 1 << 16)) or b""
-                found = data.find(MARKER)
+                found = find_header(data)
                 if found >= 0:
                     at += found
                     break
-                at += max(1, len(data) - (len(MARKER) - 1))
+                at += max(1, len(data) - (HEADER.size - 1))
         self.damaged += at < file.size and not looking
         return chunks
 
@@ -531,7 +552,8 @@ class Recording:
             for _ in range(data.varint()):
                 type_id, events, weighted, flags = data.varint(), data.varint(), data.varint(), data.u8()
                 kinds = tuple(data.u8() for _ in range(data.varint()))
-                if not 0 < type_id <= 0xFFFF or len(kinds) > 32 or not all(1 <= k <= POSITION for k in kinds):
+                if (not 0 < type_id <= 0xFFFF or len(kinds) > 32 or not all(1 <= k <= POSITION for k in kinds)
+                        or len(entries) == MAX_TYPES):
                     return False
                 entries.append((type_id, events, weighted, flags, kinds))
             first_id = data.varint()
@@ -604,10 +626,35 @@ class Recording:
                 trips.append(min(max(trip, 0.0), 10000.0) * 1000)
         return result
 
-    def align_parts(self):
+    def find_copies(self, sessions):
+        """What the server and the clients call the same thing, and what a client called it before it lost sight of it."""
+        groups = {}  # by session and the server's number
+        for chunk in self.chunks:
+            if not any(self.types[t].name == "bb_same" for t in chunk.types):
+                continue
+            for event in self.decode(chunk):
+                kinds = self.types[event.type].kinds
+                if (self.types[event.type].name == "bb_same" and kinds == (TEXT, INT) and event.entity
+                        and None not in event.values and 0 < event.values[1] <= MAX_ID):
+                    groups.setdefault(tuple(event.values), set()).add(event.entity)
+        result = {}
+        for session, number in sorted(groups):
+            group = groups[session, number]
+            for place in sorted(sessions.get(session, ())):
+                if self.parts[place].role == "server":
+                    if global_id(place, number) in self.entities:
+                        group.add(global_id(place, number))
+                    break
+            if len(group) > 1:
+                group = sorted(group)
+                for entity in group:
+                    result.setdefault(entity, group)
+        return result
+
+    def align_parts(self, sessions):
         """BlackBoxRecording.cpp explains why the lower convex hull gives the true clock difference."""
         best = {}
-        for clocks in self.sessions().values():
+        for clocks in sessions.values():
             if len(clocks) > len(best):
                 best = clocks
         reference = self.parts[min(best) if best else 0]
@@ -730,16 +777,16 @@ def tokenize(text):
         if name:
             at = name.end()
             tokens.append(Token("name", name.group(), None, start + 1))
-        elif re.compile(r"-?[0-9]").match(text, at):
-            kind, value, at = read_time(text, start)
-            tokens.append(Token(kind, text[start:at], value, start + 1))
-        elif c == "#":
-            match = re.compile(r"#([0-9]+)(?:/([0-9]+))?(?![A-Za-z0-9_])").match(text, at)
+        elif re.compile("#|[0-9]+/").match(text, at):
+            match = re.compile("#?([0-9]+)(?:/([0-9]+))?").match(text, at)
             part, number = (float(match[1]), float(match[2])) if match and match[2] else (1.0, float(match[1]) if match else 0.0)
-            if not (1 <= number <= MAX_ID and 1 <= part <= 1024):
-                raise Problem("cannot read this id", start + 1, "ids look like #123, or #2/123 for the second recording")
+            if not (1 <= number <= MAX_ID and 1 <= part <= 1024) or re.compile("[A-Za-z0-9_]").match(text, match.end()):
+                raise Problem("cannot read this id", start + 1, "ids look like #123, or 2/123 for the second recording")
             at = match.end()
             tokens.append(Token("id", text[start:at], (int(part) - 1) << PART_SHIFT | int(number), start + 1))
+        elif re.compile("-?[0-9]").match(text, at):
+            kind, value, at = read_time(text, start)
+            tokens.append(Token(kind, text[start:at], value, start + 1))
         elif c in "\"'":
             closing = text.find(c, at + 1)
             if closing < 0:
@@ -1227,15 +1274,21 @@ class Scanner:
             kind = named[0] if named else "thing without a name"
             if not named and not any(wanted.id in chunk.entities for chunk in self.recording.chunks):
                 raise Problem(f"there is no entity {self.id_text(wanted.id)}", wanted.at, "`entities` lists them")
-            if wanted.name and lower(kind) != lower(wanted.name):
+            if lower(wanted.name) == "same":
+                if wanted.id not in self.recording.copies:
+                    raise Problem("nothing else is known to be the same as entity " + self.id_text(wanted.id), wanted.at,
+                                  "clients note what the server calls the replicated actors that both track; "
+                                  "open the recordings of both sides together")
+                return self.recording.copies[wanted.id]
+            if lower(wanted.name) not in lower(kind):  # "zombie 41" may be a ZombieCharacter
                 raise Problem(f"entity {self.id_text(wanted.id)} is a {kind}, not a {wanted.name}", wanted.at)
             return [wanted.id]
         name = lower(wanted.name)
         result = [i for i in self.recording.entity_order if name in (lower(entities[i][0]), lower(entities[i][1]))]
         if not result:
             names = dict.fromkeys(text for i in self.recording.entity_order for text in entities[i])
-            raise Problem(f"no entity or kind is called '{wanted.name}'", wanted.at,
-                          did_you_mean(suggest(wanted.name, names), "`entities` lists them"))
+            known = suggest(wanted.name, names) or next((text for text in names if name in lower(text)), "")
+            raise Problem(f"no entity or kind is called '{wanted.name}'", wanted.at, did_you_mean(known, "`entities` lists them"))
         return result
 
     def resolve_field(self, operand, among):
@@ -1531,13 +1584,17 @@ class Scanner:
 
     @classmethod
     def id_text(cls, number):
-        return json.dumps(cls.id_json(number))
+        return str(cls.id_json(number))
 
     def entity_json(self, entity):
         result = {"id": self.id_json(entity)}
         if entity in self.recording.entities:
             result["kind"], result["name"] = self.recording.entities[entity]
         return result
+
+    def same_json(self, entity):
+        copies = self.recording.copies.get(entity, ())
+        return {"same_as": [self.id_json(other) for other in copies[:20] if other != entity]} if copies else {}
 
     def value_json(self, value):
         if value is None or value[0] in (C_NUMBER, C_TEXT, C_BOOL):
@@ -1723,7 +1780,8 @@ class Answerer:
         wanted = self.recording.entity_order
         if self.query.events.entity:
             wanted = self.scan.resolve_entities(self.query.events.entity)
-        return {"total": len(wanted), "entities": [self.scan.entity_json(entity) for entity in wanted[:self.limit(50)]]}
+        return {"total": len(wanted), "entities": [{**self.scan.entity_json(entity), **self.scan.same_json(entity)}
+                                                   for entity in wanted[:self.limit(50)]]}
 
     def events(self):
         asked, scan, types = self.query.events, self.scan, self.recording.types
@@ -1998,7 +2056,12 @@ class Answerer:
             raise Problem(f"{len(ids)} entities match, but this needs one", self.query.who.at, "use its number, for example: why " + first)
         plan = Plan()
         plan.selected = [not kind.name.startswith("bb_") for kind in types]
-        position_field = [kind.kinds.index(POSITION) if POSITION in kind.kinds else -1 for kind in types]
+        # Where it is. Other positions, such as where it wants to go, only count when nothing is called "position".
+        for by_name in (True, False):
+            position_field = [next((f for f, name in enumerate(kind.fields) if kind.kinds[f] == POSITION
+                                    and (not by_name or "position" in (lower(kind.name), lower(name)))), -1) for kind in types]
+            if max(position_field, default=-1) >= 0:
+                break
         plan.start = recording.first
         plan.end = to_time(self.query.when) if self.query.when is not None else recording.last
         plan.who = frozenset(ids)
@@ -2014,7 +2077,7 @@ class Answerer:
                     track.append((event.time, event.values[f]))
         if not recent:
             raise Problem(f"entity {first} has no events up to {clock(plan.end)}", self.query.who.at)
-        result = {"entity": scan.entity_json(ids[0]), "at": clock(plan.end)}
+        result = {"entity": {**scan.entity_json(ids[0]), **scan.same_json(ids[0])}, "at": clock(plan.end)}
         if track:
             still = len(track) - 1
             while still > 0 and distance_cm(track[still - 1][1], track[-1][1]) <= 50:
@@ -2369,6 +2432,7 @@ class Summary:
 # ---------------------------------------------------------------- command line
 
 
+USUAL_FOLDER = os.path.join("Saved", "BlackBox")
 FILE_NAME = re.compile(r"(.+)\.(main|detail)\.([0-9]+)\.bbox")
 
 
@@ -2385,8 +2449,7 @@ def recordings_in(folder):
 
 def describe_recording(paths):
     info = Recording.read_info(File(paths[0]))
-    started = int(info.get("started_utc_ms", "0") or 0)
-    return {"role": info.get("role", ""), "app": info.get("app", ""), "started": started / 1000,
+    return {"role": info.get("role", ""), "app": info.get("app", ""), "started": started_ms(info) / 1000,
             "written": max(os.path.getmtime(path) for path in paths), "bytes": sum(os.path.getsize(path) for path in paths)}
 
 
@@ -2413,14 +2476,15 @@ def newest_session(folder):
 
 def find_files(path):
     if os.path.isdir(path):
-        inside = os.path.join(path, "Saved", "BlackBox")
+        inside = os.path.join(path, USUAL_FOLDER)
         return newest_session(inside if os.path.isdir(inside) else path)
     folder, name = os.path.split(path)
-    recordings = recordings_in(folder or ".") if os.path.isdir(folder or ".") else {}
     match = FILE_NAME.fullmatch(name)
     stem = match[1] if match else name
-    if stem in recordings:
-        return recordings[stem]
+    for place in [folder] if folder else [".", USUAL_FOLDER]:
+        recordings = recordings_in(place) if os.path.isdir(place) else {}
+        if stem in recordings:
+            return recordings[stem]
     if os.path.isfile(path):
         return [path]
     raise Problem(f"there is no recording at {path}", 0, "give a folder, a file, or a name that `list` shows")
@@ -2434,25 +2498,34 @@ def open_recording(paths):
     return recording
 
 
+def utc(seconds):
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
+    except (OSError, OverflowError, ValueError):
+        return None  # a time that this system cannot show
+
+
 def list_recordings(folder):
-    if os.path.isdir(os.path.join(folder, "Saved", "BlackBox")):
-        folder = os.path.join(folder, "Saved", "BlackBox")
+    if os.path.isdir(os.path.join(folder, USUAL_FOLDER)):
+        folder = os.path.join(folder, USUAL_FOLDER)
     result = []
     for stem, paths in recordings_in(folder).items() if os.path.isdir(folder) else ():
         about = describe_recording(paths)
         for key in ("started", "written"):
-            about[key] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(about[key]))
+            about[key] = utc(about[key])
         result.append(dict(name=stem, files=len(paths), **about))
-    return {"ok": True, "folder": folder, "recordings": sorted(result, key=lambda item: item["written"], reverse=True)}
+    return {"ok": True, "folder": folder, "recordings": sorted(result, key=lambda item: item["written"] or "", reverse=True)}
 
 
 def tidy(value):
-    """Whole numbers without the ".0"."""
+    """Whole numbers without the ".0", and null for what JSON has no number for."""
     if isinstance(value, dict):
         return {key: tidy(inner) for key, inner in value.items()}
     if isinstance(value, list):
         return [tidy(inner) for inner in value]
-    return int(value) if type(value) is float and value.is_integer() and abs(value) < 1e15 else value
+    if type(value) is float:
+        return None if not math.isfinite(value) else int(value) if value.is_integer() and abs(value) < 1e15 else value
+    return value
 
 
 def main(arguments):
@@ -2469,14 +2542,16 @@ def main(arguments):
     if not questions:
         print(__doc__)
         return 2
-    sys.stdout.reconfigure(encoding="utf-8")
+    if len(questions) > 1 and questions[0] in VERBS and questions[1] not in [*VERBS, "list"] and not any(" " in word for word in questions):
+        questions = [" ".join(questions)]  # somebody forgot the quotes
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")  # a file name may hold anything
     good, recording, other = True, None, None
     for question in questions:
         try:
             if question.strip() == "list":
-                result = list_recordings(paths[0] if paths else os.path.join("Saved", "BlackBox"))
+                result = list_recordings(paths[0] if paths else USUAL_FOLDER)
             else:
-                recording = recording or open_recording(paths or [os.path.join("Saved", "BlackBox")])
+                recording = recording or open_recording(paths or [USUAL_FOLDER])
                 other = other or (open_recording(others) if others else None)
                 result = answer(recording, question, other)
         except Problem as problem:

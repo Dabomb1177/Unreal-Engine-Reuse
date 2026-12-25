@@ -1,7 +1,7 @@
 {
 	"name": "BlackBox",
 	"summary": "Flight recorder: records events, AI decisions with scores and causes, positions, damage, frame times and errors at low cost, survives crashes, and answers questions from the command line.",
-	"multiplayer": "Server and clients each write their own files of what they see; nothing recorded crosses the network and clients can ask the server for nothing. The server owns one always-relevant actor that replicates the identity and clock of its recording once a second as a property, so late joiners get it too and files of all machines can be read on one time line.",
+	"multiplayer": "Server and clients each write their own files of what they see; no event crosses the network and clients can ask the server for nothing. The server owns one always-relevant actor that replicates, once a second as properties, the identity and clock of its recording and the numbers it gave to tracked, replicated actors. So late joiners get them too, and files of all machines can be read on one time line and compared actor by actor.",
 	"tags": ["debugging", "recording", "telemetry", "ai decisions", "crash", "performance", "multiplayer", "command line", "agents"],
 	"requires": []
 }

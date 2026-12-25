@@ -1,0 +1,3 @@
+IFileManager: double GetFileAgeSeconds(const TCHAR* Filename);
+UWorld: FDelegateHandle AddOnActorSpawnedHandler(const TStubMulticast<AActor*>::FDelegate& Handler) const; void RemoveOnActorSpawnedHandler(FDelegateHandle Handle) const;
+UGameInstance: void InitializeStandalone(const FName InPackageName = NAME_None, class UPackage* InWorldPackage = nullptr); virtual void Shutdown();

@@ -93,6 +93,9 @@ public:
 	std::vector<Part> Parts;
 	std::vector<Schema> Types;
 	std::map<EntityId, EntityRead> Entities;
+	/** What the server and the clients call the same thing, and what a client called it before it lost sight of it. */
+	std::vector<std::vector<EntityId>> Copies;
+	std::unordered_map<EntityId, std::uint32_t> CopiesOf; // which of these an entity is in
 	std::vector<ChunkRead> Chunks; // of events, by time
 	TimeUs First = 0;
 	TimeUs Last = 0;
@@ -120,11 +123,13 @@ private:
 	void ReadDefinitions(std::uint32_t PartNumber, std::span<const std::uint8_t> Payload);
 	bool AddChunk(std::uint32_t File, std::uint32_t PartNumber, const RawChunk& Raw);
 	void AlignParts();
+	void FindCopies();
 	bool DecodeEvents(const ChunkRead& Chunk, ByteReader& In, DecodedChunk& Into);
 	std::string_view ReadTextRef(const Part& Owner, ByteReader& In);
 	std::string_view Keep(std::string_view Text);
 
 	std::vector<std::unique_ptr<ByteSource>> Files;
 	std::unordered_set<std::string> Texts;
+	std::map<std::string_view, std::uint32_t> Servers; // of the network sessions
 };
 }

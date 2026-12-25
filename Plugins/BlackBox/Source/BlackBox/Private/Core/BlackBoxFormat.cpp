@@ -224,7 +224,7 @@ bool ReadDirectory(std::span<const std::uint8_t> Data, Directory& Contents)
 		Type.Weighted = In.Varint();
 		Type.Flags = In.U8();
 		const std::uint64_t Fields = In.Varint();
-		if (Id == 0 || Id > 0xFFFF || Fields > MaxFields)
+		if (Id == 0 || Id > 0xFFFF || Fields > MaxFields || Contents.Types.size() == MaxTypes)
 		{
 			return false;
 		}

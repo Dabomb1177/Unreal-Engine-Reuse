@@ -501,24 +501,33 @@ void Answerer::Why()
 	{
 		return;
 	}
-	Json First;
-	Scan.WriteId(First, Ids[0]);
 	if (Ids.size() > 1)
 	{
-		Scan.Fail(std::to_string(Ids.size()) + " entities match, but this needs one", Asked.Who->At, "use its number, for example: why " + First.Text);
+		Scan.Fail(std::to_string(Ids.size()) + " entities match, but this needs one", Asked.Who->At, "use its number, for example: why " + Scanner::IdText(Ids[0]));
 		return;
 	}
 	const EntityId Id = Ids[0];
 	Plan Mine;
 	Mine.Selected.resize(From.Types.size());
+	// Where it is. Other positions, such as where it wants to go, only count when nothing is called "position".
 	std::vector<int> PositionField(From.Types.size(), -1);
+	bool bNamed = false;
+	for (const bool bByName : {true, false})
+	{
+		for (std::size_t T = 0; T < From.Types.size() && !bNamed; ++T)
+		{
+			const Schema& Type = From.Types[T];
+			for (std::size_t F = Type.Fields.size(); F-- > 0;)
+			{
+				const bool bWanted = !bByName || SameText(Type.Name, "position") || SameText(Type.Fields[F].Name, "position");
+				PositionField[T] = bWanted && Type.Fields[F].Type == Kind::Position ? int(F) : PositionField[T];
+			}
+		}
+		bNamed = std::any_of(PositionField.begin(), PositionField.end(), [](int F) { return F >= 0; });
+	}
 	for (std::size_t T = 0; T < From.Types.size(); ++T)
 	{
 		Mine.Selected[T] = !From.Types[T].Name.starts_with("bb_");
-		for (std::size_t F = From.Types[T].Fields.size(); F-- > 0;)
-		{
-			PositionField[T] = From.Types[T].Fields[F].Type == Kind::Position ? int(F) : PositionField[T];
-		}
 	}
 	Mine.From = From.First;
 	Mine.To = Asked.When ? ToTime(*Asked.When) : From.Last;
@@ -549,11 +558,11 @@ void Answerer::Why()
 	});
 	if (Recent.empty())
 	{
-		Scan.Fail("entity " + First.Text + " has no events up to " + Clock(Mine.To), Asked.Who->At);
+		Scan.Fail("entity " + Scanner::IdText(Id) + " has no events up to " + Clock(Mine.To), Asked.Who->At);
 		return;
 	}
 	Out.Key("entity");
-	Scan.WriteEntity(Out, Id);
+	Scan.WriteEntity(Out, Id, true);
 	Out.Key("at").String(Clock(Mine.To));
 	if (!Track.empty())
 	{

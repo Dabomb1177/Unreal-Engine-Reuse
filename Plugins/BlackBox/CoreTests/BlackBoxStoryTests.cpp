@@ -1,5 +1,7 @@
 #include "BlackBoxTestTools.h"
 
+#include "Core/BlackBoxMotion.h"
+
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -80,6 +82,89 @@ TEST(WhyDidZombie41Stop)
 	{
 		EXPECT_EQ(Outliers["outliers"][int(I)]["entity"]["id"].Number(), 41);
 	}
+}
+
+TEST(StandingStillIsSeenAlthoughItIsHardlyWritten)
+{
+	// Exactly what the game records without any help: positions twice a second, filtered.
+	Recorder Mine({});
+	const TypeId Position = Mine.Register({"position", {{"position", Kind::Position}, {"speed", Kind::Float}}});
+	const TypeId Plan = Mine.Register({"plan", {{"goal", Kind::Position}}, Lane::Main});
+	std::map<EntityId, MotionFilter> Filters;
+	std::map<EntityId, int> Written;
+	for (TimeUs T = 0; T <= 60'000'000; T += 500'000)
+	{
+		for (EntityId Z = 40; Z < 50; ++Z)
+		{
+			Mine.DefineEntity(Z, "Zombie", "Zombie_" + std::to_string(Z));
+			const bool bStuck = Z == 41 && T >= 30'000'000;
+			const double Along = double(bStuck ? 30'000'000 : T) / 1e6 * 150;
+			if (Filters[Z].Keep(T, Along, double(Z) * 100, 0))
+			{
+				const Value At[] = {Value::OfPosition(Along, double(Z) * 100, 0), Value::OfFloat(bStuck ? 0 : 150)};
+				Mine.Record(Position, T, Z, At);
+				++Written[Z];
+			}
+			const Value Goal[] = {Value::OfPosition(double(T) / 1000, 0, 0)}; // where it wants to be is not where it is
+			Mine.Record(Plan, T, Z, Goal);
+		}
+		Mine.Drain(T);
+	}
+	EXPECT(Written[41] < 61 + 10);
+	EXPECT_EQ(Written[42], 121);
+	const std::shared_ptr<Recording> Read = Open({Mine.Snapshot(60'000'000)});
+	const Node Motion = Query(*Read, "why zombie 41")["motion"];
+	EXPECT_EQ(Motion["still_since"].Text(), std::string("0:30.000"));
+	EXPECT(Motion["still_for_s"].Number() >= 25);
+	EXPECT_NEAR(Motion["speed_before"].Number(), 150, 1);
+	EXPECT_EQ(Query(*Read, "why zombie 42")["motion"]["still_for_s"].Number(), 0);
+	const Node Outlier = Query(*Read, "outliers position for zombie")["outliers"][0];
+	EXPECT_EQ(Outlier["entity"]["id"].Number(), 41);
+	bool bStop = false;
+	const Node All = Query(*Read, "outliers position for zombie")["outliers"];
+	for (std::size_t I = 0; I < All.Size(); ++I)
+	{
+		bStop |= All[int(I)]["metric"].Text() == "longest stop of position.position" && All[int(I)]["value"].Number() >= 25;
+	}
+	EXPECT(bStop);
+}
+
+TEST(SlowThingsAreFollowed)
+{
+	// 0.6 cm between samples, which is less than counts as moving; it still arrives.
+	MotionFilter Filter;
+	double Last = 0, Worst = 0;
+	int Written = 0;
+	for (int I = 0; I <= 1000; ++I)
+	{
+		const double X = 1000 + I * 0.6;
+		if (Filter.Keep(I * 500'000, X, 0, 0))
+		{
+			Last = X;
+			++Written;
+		}
+		Worst = std::max(Worst, std::fabs(X - Last));
+	}
+	EXPECT(Worst < 1);
+	EXPECT(Written > 400);
+	// The first sample at rest is written at once, so that short stops show as well.
+	MotionFilter Stops;
+	const double Path[] = {0, 75, 75, 75, 150};
+	std::string Which;
+	for (int I = 0; I < 5; ++I)
+	{
+		Which += Stops.Keep(I * 500'000, Path[I], 0, 0) ? 'w' : '-';
+	}
+	EXPECT_EQ(Which, std::string("www-w"));
+	// The first position is written even at the world's origin, and one that rests is written every few seconds.
+	MotionFilter Rests;
+	int Kept = 0;
+	for (int I = 0; I < 600; ++I)
+	{
+		Kept += Rests.Keep(I * 500'000, 0, 0, 0);
+		EXPECT(I > 0 || Kept == 1);
+	}
+	EXPECT(Kept >= 55 && Kept <= 65);
 }
 
 TEST(WhichRoundHadTheMostDowns)
@@ -344,6 +429,89 @@ TEST(ServerAndClientShareOneTimeLine)
 	const std::shared_ptr<Recording> Twice = Open({Files[0], Files[0]});
 	EXPECT_EQ(Query(*Twice, "count fired")["result"]["count"].Number(), 360);
 	EXPECT_EQ(Query(*Twice, "count fired")["warnings"][0].Text(), std::string("file 2 repeats another file and was ignored"));
+}
+
+TEST(ServerAndClientsCanBeCompared)
+{
+	// Every process counts for itself, and a client meets things in its own order.
+	const std::string Session = "0002a7c1b2d3e4f5";
+	std::vector<Bytes> Files;
+	for (int Process = 0; Process < 3; ++Process)
+	{
+		RecorderConfig Config;
+		Config.Recording = std::uint64_t(Process) + 1;
+		Config.Role = Process ? "client" : "server";
+		Recorder Mine(Config);
+		const TypeId Health = Mine.Register({"health", {{"value", Kind::Int}}, Lane::Main});
+		for (EntityId Z = 1; Z <= 50; ++Z)
+		{
+			const EntityId Own = Process == 0 ? Z : Process == 1 ? 51 - Z : Z + 100;
+			Mine.DefineEntity(Own, "Zombie", "Zombie_" + std::to_string(Own));
+			const Value V[] = {Value::OfInt(std::int64_t(Z) * 10 - Process)};
+			Mine.Sync(TimeUs(Z), Session, TimeUs(Z), 0);
+			if (Process && Z != 9) // the clients never saw this one
+			{
+				Mine.SameAs(TimeUs(Z), Own, Session, Z);
+			}
+			Mine.Record(Health, TimeUs(Z), Own, V);
+		}
+		if (Process == 1)
+		{
+			// Number 3 left its sight and came back as something new.
+			Mine.DefineEntity(99, "Zombie", "Zombie_99");
+			Mine.SameAs(60, 99, Session, 3);
+			const Value V[] = {Value::OfInt(5)};
+			Mine.Record(Health, 60, 99, V);
+		}
+		Files.push_back(Mine.Snapshot(100));
+	}
+	const std::shared_ptr<Recording> Read = Open(Files);
+	const Node Both = Query(*Read, "events health for same 41")["events"];
+	REQUIRE(Both.Size() == 3);
+	EXPECT_EQ(Both[0]["values"]["value"].Number(), 410);
+	EXPECT_EQ(Both[1]["values"]["value"].Number(), 409);
+	EXPECT_EQ(Both[1]["entity"]["id"].Text(), std::string("2/10"));
+	EXPECT_EQ(Both[2]["entity"]["id"].Text(), std::string("3/141"));
+	EXPECT_EQ(Query(*Read, "count health for same 3/141")["result"]["count"].Number(), 3); // from any side
+	EXPECT_EQ(Query(*Read, "entities for same 3")["total"].Number(), 4);
+	const Node Copies = Query(*Read, "why 2/48")["entity"]["same_as"];
+	REQUIRE(Copies.Size() == 3);
+	EXPECT_EQ(Copies[0].Number(), 3);
+	EXPECT_EQ(Copies[1].Text(), std::string("2/99"));
+	EXPECT_EQ(Copies[2].Text(), std::string("3/103"));
+	const Node Alone = Query(*Read, "count health for same 1/9");
+	EXPECT(Alone["error"].Text().find("nothing else is known to be the same as entity 9") != std::string::npos);
+	EXPECT(!Alone["hint"].Text().empty());
+	// Two clients can be compared without the server, and with a server of another match nothing is mixed up.
+	EXPECT_EQ(Query(*Open({Files[1], Files[2]}), "count health for same 1/10")["result"]["count"].Number(), 2);
+	RecorderConfig Config;
+	Config.Recording = 9;
+	Config.Role = "server";
+	Recorder Other(Config);
+	Other.DefineEntity(41, "Zombie", "Stranger");
+	Other.Sync(0, "another", 0, 0);
+	EXPECT_EQ(Query(*Open({Other.Snapshot(0), Files[1], Files[2]}), "entities for same 2/10")["total"].Number(), 2);
+}
+
+TEST(CausesOfAnEarlierRecordingStayUnknown)
+{
+	// Hosting after a game alone starts a new recording, while a pawn may still remember what happened to it before.
+	EventId Remembered = 0;
+	{
+		Recorder Before({});
+		Remembered = Before.Record(Before.Register({"hit", {}}), 0, 0, {});
+	}
+	RecorderConfig Config;
+	Config.FirstEvent = 1'000'000'000;
+	Recorder Mine(Config);
+	const TypeId Step = Mine.Register({"step", {}});
+	const EventId First = Mine.Record(Step, 1, 0, {});
+	const EventId Second = Mine.Record(Step, 2, 0, {}, Remembered);
+	EXPECT(First > Config.FirstEvent && Second > First);
+	const std::shared_ptr<Recording> Read = Open({Mine.Snapshot(0)});
+	const Node Trace = Query(*Read, "trace #" + std::to_string(Second));
+	EXPECT_EQ(Trace["causes"].Size(), 1u);
+	EXPECT_EQ(Trace["earlier_cause"]["id"].Number(), double(Remembered));
 }
 
 namespace

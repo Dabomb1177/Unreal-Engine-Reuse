@@ -10,6 +10,7 @@
 #include "GameFramework/Controller.h"
 #include "GameFramework/Pawn.h"
 #include "HAL/FileManager.h"
+#include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
 #include "HAL/RunnableThread.h"
 #include "Misc/CoreDelegates.h"
@@ -23,6 +24,8 @@
 #include <limits>
 #include <thread>
 
+DEFINE_LOG_CATEGORY(LogBlackBox);
+
 using namespace reuse::blackbox;
 
 namespace
@@ -30,6 +33,20 @@ namespace
 constexpr double DrainSeconds = 0.25;
 constexpr TimeUs StallAfter = 5'000'000;
 constexpr int32 MaxErrorsPerSecond = 50;
+constexpr int32 CrashMilliseconds = 1500; // how long a crash may be held up to save the last events
+
+/** Recordings that this process has started. Each gets its own range of event numbers; see RecorderConfig. */
+std::atomic<uint64> Recordings{0};
+std::atomic<bool> bToldOfTooMuch{false};
+
+/** Once is enough: this is a mistake in the code that records, and it repeats. */
+void TellOfTooMuch(FName Event, const TCHAR* Problem)
+{
+	if (!bToldOfTooMuch.exchange(true))
+	{
+		UE_LOG(LogBlackBox, Warning, TEXT("\"%s\" is not recorded: %s"), *Event.ToString(), Problem);
+	}
+}
 
 std::string ToUtf8(const TCHAR* Text, int32 Size)
 {
@@ -67,6 +84,7 @@ RecorderConfig MakeConfig(const FString& Role, const FString& Id)
 	const std::size_t Memory = std::size_t(FMath::Clamp(GetDefault<UBlackBoxSettings>()->MemoryMegabytes, 1, 256)) << 20;
 	RecorderConfig Config;
 	Config.Recording = std::strtoull(ToUtf8(Id).c_str(), nullptr, 16);
+	Config.FirstEvent = Recordings++ % 100'000 * 1'000'000'000;
 	Config.Role = ToUtf8(Role);
 	Config.StartedUtcMs = UtcMilliseconds();
 	Config.App = ToUtf8(FPaths::GetBaseFilename(FPaths::GetPath(FPaths::ConvertRelativePathToFull(FPaths::ProjectDir()))));
@@ -152,6 +170,7 @@ std::vector<StoredFile> FBlackBoxFolder::List()
 
 FBlackBoxSession::FBlackBoxSession(const FString& InRole)
 	: Role(InRole)
+	, bAlone(InRole == TEXT("standalone"))
 	, Id(FGuid::NewGuid().ToString().Left(12))
 	, Stem(FDateTime::UtcNow().ToString(TEXT("%Y%m%d-%H%M%S")) + TEXT("-") + InRole + TEXT("-") + Id.Left(4))
 	, Started(FPlatformTime::Seconds())
@@ -164,7 +183,7 @@ FBlackBoxSession::FBlackBoxSession(const FString& InRole)
 	Types.Spawn = Core.Register({"spawn", {{"position", Position}, {"placed", Bool}}, Main});
 	Types.End = Core.Register({"end", {{"reason", Text}, {"position", Position}}, Main});
 	Types.Position = Core.Register({"position", {{"position", Position}, {"speed", Float}}});
-	Types.Damage = Core.Register({"damage", {{"amount", Float}, {"by", Entity}, {"with", Text}, {"type", Text}, {"position", Position}}, Main});
+	Types.Damage = Core.Register({"damage", {{"amount", Float}, {"by", Entity}, {"with", Text}, {"damage_type", Text}, {"position", Position}}, Main});
 	Types.Frame = Core.Register({"frame", {{"ms", Float}}});
 	Types.Hitch = Core.Register({"hitch", {{"ms", Float}}, Main});
 	Types.Stall = Core.Register({"stall", {{"seconds", Float}}, Main});
@@ -173,8 +192,19 @@ FBlackBoxSession::FBlackBoxSession(const FString& InRole)
 	Types.LogErrorBurst = Core.Register({"log_error_burst", {{"category", Text}, {"text", Text}}, Lane::Detail, false, MaxErrorsPerSecond});
 	Types.LogWarning = Core.Register({"log_warning", {{"category", Text}, {"text", Text}}, Lane::Detail, false, MaxErrorsPerSecond});
 
+	// Both turn up in log messages, for example when a network session takes its name from them.
+	for (const TCHAR* const Raw : {FPlatformProcess::ComputerName(), FPlatformProcess::UserName(false)})
+	{
+		const FString Name(Raw);
+		if (Name != TEXT("root") && Name != TEXT("user") && Name != TEXT("admin")) // these are words, and nobody's name
+		{
+			AlwaysHidden.push_back(ToUtf8(Name));
+		}
+	}
+	HidePlayers({});
+
 	Thread = FRunnableThread::Create(this, TEXT("BlackBox"), 0, TPri_BelowNormal);
-	CrashHandle = FCoreDelegates::OnHandleSystemError.AddLambda([this] { Crash(); });
+	CrashHandle = FCoreDelegates::OnHandleSystemError.AddLambda([this] { Crash.Tell(CrashMilliseconds); });
 	if (GLog && (Settings.bRecordLogErrors || Settings.bRecordLogWarnings))
 	{
 		GLog->AddOutputDevice(this);
@@ -218,11 +248,18 @@ void FBlackBoxSession::Stop()
 
 uint32 FBlackBoxSession::Run()
 {
-	bool bStalled = false;
+	Core.PrepareThread();
+	Crash.Watch(true);
+	bool bStalled = false, bStorageStopped = false;
 	std::unique_lock Guard(WakeLock);
 	while (!Wake.wait_for(Guard, std::chrono::duration<double>(DrainSeconds), [this] { return bStop; }))
 	{
 		Guard.unlock();
+		if (Crash.Crashed())
+		{
+			SaveCrash();
+			return 0;
+		}
 		const TimeUs Quiet = Now() - LastFrame;
 		if (Quiet > StallAfter && !bStalled)
 		{
@@ -230,22 +267,39 @@ uint32 FBlackBoxSession::Run()
 		}
 		bStalled = Quiet > StallAfter;
 		Core.Drain(Now());
+		if (Core.Stats().bStorageStopped != bStorageStopped)
+		{
+			bStorageStopped = !bStorageStopped;
+			UE_LOG(LogBlackBox, Warning, TEXT("%s: %s"), bStorageStopped ? TEXT("Cannot write; is the disk full? Trying again every 30 seconds")
+				: TEXT("Writing again"), *Folder.Path);
+		}
 		Guard.lock();
 	}
+	Crash.Watch(false);
 	return 0;
 }
 
-void FBlackBoxSession::Crash()
+/** On the thread of this session, while the one that crashed waits. Whatever lock that one holds is never released. */
+void FBlackBoxSession::SaveCrash()
 {
 	Record(Types.Crash, 0, {Value::OfText(ToUtf8(FString(GErrorHist).Left(int32(MaxText))))});
-	for (int32 Try = 0; !Core.TryFlush(Now()) && Try < 20; ++Try) // the other thread may be writing just now
+	for (int32 Waited = 0; Waited < CrashMilliseconds; Waited += 10)
 	{
+		if (Core.TryFlush(Now()))
+		{
+			Crash.Saved();
+			return;
+		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(10));
 	}
 }
 
 void FBlackBoxSession::Serialize(const TCHAR* Text, ELogVerbosity::Type Verbosity, const FName& Category)
 {
+	if (Crash.Crashed())
+	{
+		return; // the engine logs the call stack now, on a thread that must not take any locks
+	}
 	const int32 Level = int32(Verbosity) & int32(ELogVerbosity::VerbosityMask);
 	const UBlackBoxSettings& Settings = *GetDefault<UBlackBoxSettings>();
 	const bool bError = Level == ELogVerbosity::Error || Level == ELogVerbosity::Fatal;
@@ -319,6 +373,10 @@ TypeId FBlackBoxSession::FindType(FName Name, TConstArrayView<FBlackBoxValue> Va
 		Known.Fields.Add(TPair<FName, EBlackBoxKind>(V.Name, V.Kind));
 	}
 	Known.Number = Core.Register(Shape);
+	if (!Known.Number)
+	{
+		TellOfTooMuch(Name, TEXT("there are too many kinds of events. Put what varies into the values, not into the names"));
+	}
 	const std::unique_lock Guard(Lock);
 	if (KnownTypes.size() < 8192) // more only when names are made up at run time; those are not worth remembering
 	{
@@ -330,12 +388,17 @@ TypeId FBlackBoxSession::FindType(FName Name, TConstArrayView<FBlackBoxValue> Va
 int64 FBlackBoxSession::Record(FName Name, const UObject* About, TConstArrayView<FBlackBoxValue> Values,
 	const TArray<FBlackBoxOption>* Options, int32 Chosen, bool bImportant, int64 Cause)
 {
-	if (bFinished || Values.Num() > int32(MaxFields))
+	if (bFinished)
 	{
 		return 0;
 	}
+	if (Values.Num() > int32(MaxFields))
+	{
+		TellOfTooMuch(Name, TEXT("it has more than 32 values"));
+		return 0;
+	}
 	// All texts of the event, one after the other. The room is reserved first, so views into it stay valid.
-	thread_local std::string Texts;
+	std::string Texts;
 	std::size_t Room = 0;
 	for (const FBlackBoxValue& V : Values)
 	{
@@ -345,9 +408,8 @@ int64 FBlackBoxSession::Record(FName Name, const UObject* About, TConstArrayView
 	{
 		Room += std::size_t((*Options)[I].Name.Len());
 	}
-	Texts.clear();
 	Texts.reserve(Room * 3);
-	const auto Keep = [](const FString& Text)
+	const auto Keep = [&Texts](const FString& Text)
 	{
 		const FTCHARToUTF8 Converted(*Text, FMath::Min(Text.Len(), int32(MaxText)));
 		const std::size_t At = Texts.size();
@@ -461,7 +523,7 @@ void FBlackBoxSession::Sweep()
 
 void FBlackBoxSession::HidePlayers(const TArray<FString>& Names)
 {
-	std::vector<std::string> All;
+	std::vector<std::string> All = AlwaysHidden;
 	for (const FString& Name : Names)
 	{
 		All.push_back(ToUtf8(Name));
@@ -472,6 +534,14 @@ void FBlackBoxSession::HidePlayers(const TArray<FString>& Names)
 void FBlackBoxSession::Sync(const FString& ServerSession, int64 ServerTime, double RoundTripMs)
 {
 	Core.Sync(Now(), ToUtf8(ServerSession), ServerTime, RoundTripMs);
+}
+
+void FBlackBoxSession::SameAs(const UObject* Thing, const FString& ServerSession, uint64 Theirs)
+{
+	if (const uint64 Mine = Find(Thing))
+	{
+		Core.SameAs(Now(), Mine, ToUtf8(ServerSession), Theirs);
+	}
 }
 
 FString FBlackBoxSession::Ask(const FString& Question)

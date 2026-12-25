@@ -236,12 +236,6 @@ bool Scanner::ResolveTypes(const Selection& Wanted, Plan& Into, bool bLenient)
 
 bool Scanner::ResolveEntities(const EntityQuestion& Wanted, std::vector<EntityId>& Into)
 {
-	const auto IdText = [&](EntityId Id)
-	{
-		Json Text;
-		WriteId(Text, Id);
-		return Text.Text;
-	};
 	if (Wanted.Id)
 	{
 		const auto Named = From.Entities.find(*Wanted.Id);
@@ -254,7 +248,18 @@ bool Scanner::ResolveEntities(const EntityQuestion& Wanted, std::vector<EntityId
 		{
 			Fail("there is no entity " + IdText(*Wanted.Id), Wanted.At, "`entities` lists them");
 		}
-		else if (!Wanted.Name.empty() && !SameText(TypeName, Wanted.Name))
+		else if (SameText(Wanted.Name, "same"))
+		{
+			const auto Found = From.CopiesOf.find(*Wanted.Id);
+			if (Found != From.CopiesOf.end())
+			{
+				Into = From.Copies[Found->second];
+				return true;
+			}
+			Fail("nothing else is known to be the same as entity " + IdText(*Wanted.Id), Wanted.At,
+				"clients note what the server calls the replicated actors that both track; open the recordings of both sides together");
+		}
+		else if (LowerCase(TypeName).find(LowerCase(Wanted.Name)) == std::string::npos) // "zombie 41" may be a ZombieCharacter
 		{
 			Fail("entity " + IdText(*Wanted.Id) + " is a " + TypeName + ", not a " + Wanted.Name, Wanted.At);
 		}
@@ -279,7 +284,11 @@ bool Scanner::ResolveEntities(const EntityQuestion& Wanted, std::vector<EntityId
 	}
 	if (Into.empty())
 	{
-		const std::string Known = Suggest(Wanted.Name, Names);
+		std::string Known = Suggest(Wanted.Name, Names);
+		for (std::size_t N = 0; N < Names.size() && Known.empty(); ++N)
+		{
+			Known = LowerCase(Names[N]).find(LowerCase(Wanted.Name)) != std::string::npos ? Names[N] : Known;
+		}
 		Fail("no entity or kind is called '" + Wanted.Name + "'", Wanted.At,
 			Known.empty() ? "`entities` lists them" : "did you mean '" + Known + "'?");
 	}
@@ -439,9 +448,7 @@ FoundEvent Scanner::ResolveOne(const Reference& Wanted)
 	const FoundEvent Found = Error ? FoundEvent() : Find(Id);
 	if (!Found)
 	{
-		Json Text;
-		WriteId(Text, Id);
-		Fail("event " + Text.Text + " is not in this recording", Wanted.At, "it may have been sampled out, lost, or deleted with old files");
+		Fail("event " + IdText(Wanted.Id) + " is not in this recording", Wanted.At, "it may have been sampled out, lost, or deleted with old files");
 	}
 	return Found;
 }
@@ -846,26 +853,37 @@ FoundEvent Scanner::Find(EventId Id)
 	return {};
 }
 
-void Scanner::WriteId(Json& Out, std::uint64_t Id) const
+std::string Scanner::IdText(std::uint64_t Id)
 {
-	const std::uint64_t PartNumber = Id >> PartShift, Local = Id & MaxEntityId;
-	if (PartNumber == 0)
-	{
-		Out.Number(Local);
-	}
-	else
-	{
-		Out.String(std::to_string(PartNumber + 1) + "/" + std::to_string(Local));
-	}
+	const std::uint64_t PartNumber = Id >> PartShift;
+	return (PartNumber ? std::to_string(PartNumber + 1) + "/" : "") + std::to_string(Id & MaxEntityId);
 }
 
-void Scanner::WriteEntity(Json& Out, EntityId Id) const
+void Scanner::WriteId(Json& Out, std::uint64_t Id) const
+{
+	Id >> PartShift ? Out.String(IdText(Id)) : Out.Number(Id);
+}
+
+void Scanner::WriteEntity(Json& Out, EntityId Id, bool bCopies) const
 {
 	Out.Open('{').Key("id");
 	WriteId(Out, Id);
 	if (const auto Found = From.Entities.find(Id); Found != From.Entities.end())
 	{
 		Out.Key("kind").String(Found->second.TypeName).Key("name").String(Found->second.Name);
+	}
+	if (const auto Found = From.CopiesOf.find(Id); bCopies && Found != From.CopiesOf.end())
+	{
+		const std::vector<EntityId>& Copies = From.Copies[Found->second];
+		Out.Key("same_as").Open('[');
+		for (std::size_t I = 0; I < std::min<std::size_t>(20, Copies.size()); ++I)
+		{
+			if (Copies[I] != Id)
+			{
+				WriteId(Out, Copies[I]);
+			}
+		}
+		Out.Close(']');
 	}
 	Out.Close('}');
 }

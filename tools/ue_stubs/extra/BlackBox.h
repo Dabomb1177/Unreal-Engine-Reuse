@@ -1,12 +1,6 @@
 // What Plugins/BlackBox needs beyond UEStub.h. Written from knowledge of the public API.
 #pragma once
 
-// Members of classes that UEStub.h already declares. Each becomes a declared member of the same shape.
-#define GetFileAgeSeconds(File) FileSize(File)                                                 // double IFileManager::GetFileAgeSeconds(const TCHAR*)
-#define AddOnActorSpawnedHandler(Delegate) GetSubsystem<FOnActorSpawned>()->Add(Delegate)       // FDelegateHandle UWorld::AddOnActorSpawnedHandler(const FOnActorSpawned::FDelegate&) const
-#define RemoveOnActorSpawnedHandler(Handle) GetSubsystem<FOnActorSpawned>()->Remove(Handle)     // void UWorld::RemoveOnActorSpawnedHandler(FDelegateHandle) const
-#define InitializeStandalone() AddToRoot()                                                     // void UGameInstance::InitializeStandalone(FName = NAME_None, UPackage* = nullptr)
-#define Shutdown() RemoveFromRoot()                                                            // virtual void UGameInstance::Shutdown()
 using FOnActorSpawned = TStubMulticast<AActor*>;
 
 namespace ELogVerbosity { enum Type : uint8 { NoLogging, Fatal, Error, Warning, Display, Log, Verbose, VeryVerbose, All = VeryVerbose, NumVerbosity, VerbosityMask = 0xf }; }
@@ -23,3 +17,5 @@ class FRunnableThread { public: virtual ~FRunnableThread(); static FRunnableThre
 
 using FTickerDelegate = TStubDelegate<bool, float>;
 struct FTSTicker { struct FDelegateHandle { }; static FTSTicker& GetCoreTicker(); FDelegateHandle AddTicker(const FTickerDelegate&, float = 0.f); static void RemoveTicker(FDelegateHandle); };
+
+struct FPlatformProcess { static const TCHAR* ComputerName(); static const TCHAR* UserName(bool bOnlyAlphaNumeric = true); };

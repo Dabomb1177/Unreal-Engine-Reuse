@@ -117,6 +117,9 @@ struct ThreadSlot
 	Writer* Mine;
 };
 
+/** Outlives MySlots: what other parts of the program do when a thread ends may still record something. */
+thread_local bool bThreadEnds = false;
+
 /** A thread's writers, usually one. A thread that ends returns them, with its last writes made visible by the lock. */
 struct ThreadSlots
 {
@@ -124,6 +127,7 @@ struct ThreadSlots
 
 	~ThreadSlots()
 	{
+		bThreadEnds = true;
 		for (const ThreadSlot& Slot : All)
 		{
 			if (const std::shared_ptr<WriterPool> Pool = Slot.Pool.lock())
@@ -139,6 +143,10 @@ thread_local ThreadSlots MySlots;
 
 Writer* FindWriter(std::uint64_t Serial, const std::shared_ptr<WriterPool>& Pool)
 {
+	if (bThreadEnds)
+	{
+		return nullptr;
+	}
 	std::vector<ThreadSlot>& Slots = MySlots.All;
 	for (const ThreadSlot& Slot : Slots)
 	{

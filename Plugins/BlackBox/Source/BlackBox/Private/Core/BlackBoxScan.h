@@ -78,8 +78,10 @@ public:
 	Value Evaluate(const Operand& Of, const Row& At, const Plan& With) const;
 	FoundEvent Find(EventId Id);
 
+	/** As in answers and questions: 41, or 2/41 for number 41 of the second recording. */
+	static std::string IdText(std::uint64_t Id);
 	void WriteId(Json& Out, std::uint64_t Id) const;
-	void WriteEntity(Json& Out, EntityId Id) const;
+	void WriteEntity(Json& Out, EntityId Id, bool bCopies = false) const;
 	void WriteValue(Json& Out, const Value& V) const;
 	/** The fields of an event as a JSON object, up to but without its closing bracket. */
 	void WriteEvent(Json& Out, const Row& At) const;

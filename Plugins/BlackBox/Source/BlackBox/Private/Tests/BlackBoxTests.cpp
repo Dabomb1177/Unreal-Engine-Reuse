@@ -79,6 +79,32 @@ bool FBlackBoxAnswersTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("the weights give the flip point: ") + Explained, Explained.Contains(TEXT("recorded weights")));
 	const FString Trace = UBlackBoxLibrary::AskBlackBox(Zombie, TEXT("trace last stopped"));
 	TestTrue(TEXT("the cause is linked: ") + Trace, Trace.Contains(TEXT("choose_action")));
+
+	const TObjectPtr<APawn> Held = Player;
+	const AActor* Nobody = nullptr;
+	const uint8 Small = 7;
+	const uint64 Large = 1ull << 40;
+	Box.Important("kinds", Zombie, {{"small", Small}, {"unsigned", 9u}, {"large", Large}, {"negative", int64(-5)}, {"half", 0.5f}, {"held", Held},
+		{"nobody", Nobody}, {"tag", FName(TEXT("Red"))}, {"wide", TEXT("w")}, {"string", FString(TEXT("s"))}});
+	const FString Kinds = Test.BlackBox->Ask(TEXT("count kinds where small = 7 and unsigned = 9 and large = 1099511627776 and negative = -5 and half = 0.5"
+		" and held.kind = 'Pawn' and not has(nobody) and tag = 'Red' and wide = 'w' and string = 's'"));
+	TestTrue(TEXT("every kind of value arrives: ") + Kinds, Kinds.Contains(TEXT("\"count\":1}")));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBlackBoxWhyTest, "Reuse.BlackBox.WhyWorksWithoutAnyCode",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FBlackBoxWhyTest::RunTest(const FString& Parameters)
+{
+	FScopedGame Test;
+	if (!TestNotNull(TEXT("recording starts by itself"), Test.BlackBox))
+	{
+		return false;
+	}
+	AActor* Thing = Test.World->SpawnActor<APawn>();
+	const FString Why = Test.BlackBox->Ask(FString::Printf(TEXT("why '%s'"), *Thing->GetName()));
+	TestTrue(TEXT("it is known where it is: ") + Why, Why.Contains(TEXT("\"still_since\"")));
 	return true;
 }
 
@@ -132,7 +158,7 @@ bool FBlackBoxFilesTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBlackBoxClockTest, "Reuse.BlackBox.ClientsHearTheServerClock",
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBlackBoxClockTest, "Reuse.BlackBox.ClientsHearTheServer",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
 
 bool FBlackBoxClockTest::RunTest(const FString& Parameters)
@@ -140,9 +166,10 @@ bool FBlackBoxClockTest::RunTest(const FString& Parameters)
 	const ABlackBoxClock* Clock = GetDefault<ABlackBoxClock>();
 	TestTrue(TEXT("replicates"), Clock->GetIsReplicated());
 	TestTrue(TEXT("to everyone"), Clock->bAlwaysRelevant);
-	TArray<FLifetimeProperty> Properties;
+	TArray<FLifetimeProperty> Properties, Usual;
 	Clock->GetLifetimeReplicatedProps(Properties);
-	TestTrue(TEXT("with its reading"), Properties.Num() > 0);
+	GetDefault<AInfo>()->GetLifetimeReplicatedProps(Usual);
+	TestEqual(TEXT("with its reading and the numbers of actors"), Properties.Num() - Usual.Num(), 2);
 	return true;
 }
 

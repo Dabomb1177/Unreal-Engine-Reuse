@@ -20,6 +20,23 @@ TArray<FBlackBoxOption> Options = {{"chase", ChaseScore}, {"wait", WaitScore}};
 FBlackBox::For(this).Decision("choose_action", Zombie, {{"distance", Distance}, {"sees_player", bSees}}, Options, 1, Blocked);
 ```
 
+An answer can only name a reason that was recorded. What stops an AI most often is a failed move, so record that:
+
+```cpp
+#include "Navigation/PathFollowingComponent.h"
+
+void AZombieController::OnMoveCompleted(FAIRequestID RequestID, const FPathFollowingResult& Result)
+{
+	Super::OnMoveCompleted(RequestID, Result);
+	if (!Result.IsSuccess())
+	{
+		LastFailure = FBlackBox::For(this).Event("move_failed", this, {{"result", Result.ToString()}, {"goal", Goal}});
+	}
+}
+```
+
+Give `LastFailure` as the cause of the decision to wait, and `why zombie 41` shows the whole chain.
+
 Blueprint: `Record Event (Event, About, Values, Important)` and `Record Decision`. Build the values with
 `Number Value`, `Whole Value`, `Bool Value`, `Text Value`, `Thing Value` and `Position Value`.
 
@@ -38,15 +55,16 @@ Recorded without your help:
 |---|---|---|
 | `map`, `players` | `name`; `count` | a world starts; someone joins or leaves |
 | `spawn`, `end` | `position`, `placed`; `reason`, `position` | pawns, classes in `AlsoTrack`, and `TrackActor` |
-| `position` | `position`, `speed` in cm/s | those actors, twice a second while they move |
-| `damage` | `amount`, `by`, `with`, `type`, `position` | they take damage through Unreal's damage functions |
+| `position` | `position`, `speed` in cm/s | those actors, twice a second while they move, every 5 s while they stand still |
+| `damage` | `amount`, `by`, `with`, `damage_type`, `position` | they take damage through Unreal's damage functions |
 | `frame`, `hitch`, `stall` | `ms`; `ms`; `seconds` | every frame; frames over 100 ms; no frame for 5 s |
 | `log_error`, `crash` | `category`, `text`; `text` | errors in the log; a fatal error |
 
 ## Ask
 
-`Tools/blackbox.py` needs only Python 3 (tested with 3.13). It reads `./Saved/BlackBox`, or the folder or file after `--in`,
-takes the newest session, and prints one line of JSON for each question. It works while the game runs.
+`Tools/blackbox.py` needs only Python: written for 3.9 or later, tested with 3.11 and 3.13. It reads
+`./Saved/BlackBox`, or the folder or file after `--in`, takes the newest session, and prints one line of JSON for
+each question. It works while the game runs.
 
 ```
 python <plugin>/Tools/blackbox.py "why zombie 41 at 12:30"
@@ -69,7 +87,8 @@ python <plugin>/Tools/blackbox.py "count downed by last(round_started.number) or
 
 `python Tools/blackbox.py --help` has the whole language. A mistake in a question gives an error with its
 position and a suggestion. Times count from the start of the recording; `started_utc_ms` in `info` ties them to
-the wall clock. "Zombie 41" is the 41st thing recorded, a `BP_Zombie`; `entities` lists numbers and names.
+the wall clock. "Zombie 41" is the 41st thing recorded, a `BP_Zombie` or a `BP_ZombieCharacter`; `entities` lists
+numbers and names. Without a number, write the whole kind: `for ZombieCharacter`.
 
 In the game: `BlackBox.Ask why zombie 41` in the console, or `Ask Black Box`, covers the last minutes, which are
 in memory. Use single quotes for text in the console. `BlackBox.Mark <text>` leaves a mark to find later.
@@ -99,29 +118,43 @@ include `count_error`. If a buffer overflows, the loss is recorded as `bb_lost` 
 
 ## Multiplayer
 
-Server and clients each write their own recording of what they see. Nothing recorded crosses the network. Joining
-or hosting starts a new recording. The server spawns one small replicated actor that tells clients the server's
-recording and clock once a second; late joiners get it as a property. To see both sides on one time line, copy
-the files into one folder, or:
+Server and clients each write their own recording of what they see. No event crosses the network. Joining or
+hosting starts a new recording. The server spawns one small replicated actor. It tells clients once a second what
+the server's clock shows and which numbers the server gave to its tracked, replicated actors (the first 1000).
+To see both sides on one time line, copy the files into one folder, or:
 
 ```
-python Tools/blackbox.py --in <server's Saved/BlackBox> --in <client's Saved/BlackBox> "events damage last 30s"
+python Tools/blackbox.py --in <server's Saved/BlackBox> --in <client's Saved/BlackBox> "events position for same 41 last 30s"
 ```
 
-Events have a `source`: `events * where source = "client" ...`. Things have their own numbers on each machine;
-`#2/41` is number 41 of the second recording. Damage appears on the server only, because Unreal deals it there.
+Things have their own numbers on each machine: `2/41` is number 41 of the second recording. **`same 41` means number
+41 and whatever the other recordings call it**, from any side, also after a client lost sight of it and got it
+back. `why 41` and `entities for same 41` list these as `same_as`. An actor that was never replicated, or not
+tracked on the server, has no counterpart, and `same` says so. Events have a `source`: `events * where
+source = "client"`. Damage appears on the server only, because Unreal deals it there.
+
+Play in Editor with several players makes one recording for each, but errors in the log belong to the whole
+process, so every one of them has them all.
 
 ## Is it working?
 
 The log says `LogBlackBox: Recording to .../Saved/BlackBox/<date>-<role>-<id>.*.bbox`. Within two seconds
 `python Tools/blackbox.py info` shows the types and counts, also while the game runs. `"ended": "cut short"`
-means that the game still runs or did not end properly; everything up to about a second before is there.
+means that the game still runs or did not end properly; everything up to about a second before is there. When the
+engine's crash handler runs, it waits up to 1.5 s for the recorder's own thread to save the rest and a `crash` event.
+If the disk is full, the log says so, recording goes on in memory, and writing is tried again every 30 s. What is
+missing in the files is recorded as `bb_lost`.
 
 ## Privacy
 
-Before anything is written, the names of players in the game, network and e-mail addresses, home folders and long
-account numbers are replaced in all texts by `<player>`, `<address>` and so on. Names of events, values and
-classes come from your code and are kept.
+Before anything is written, all texts, also from the log and the names of actors, are searched. The names of
+players in the game, of this computer and its user, network, adapter and e-mail addresses, home folders, and account
+numbers of the common platforms become `<player>`, `<address>` and so on. The rest is not searched, so do not put
+personal data there:
+
+- Numbers. A `{"steam_id", uint64}` is kept as it is.
+- Names of events, values and classes. They come from your code.
+- Player names of one letter. A player called like a word in your texts hides that word.
 
 ## Limits
 

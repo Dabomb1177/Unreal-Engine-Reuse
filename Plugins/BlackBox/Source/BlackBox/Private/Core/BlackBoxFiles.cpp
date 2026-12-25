@@ -1,6 +1,9 @@
 #include "Core/BlackBoxFiles.h"
 
 #include <algorithm>
+#include <map>
+#include <set>
+#include <tuple>
 
 namespace reuse::blackbox
 {
@@ -62,27 +65,40 @@ std::vector<std::string> PlanRotation(std::vector<StoredFile> Files, std::uint64
 		return Key(X, A) < Key(Y, B);
 	});
 	std::uint64_t Total = 0, Main = 0;
+	std::set<std::string_view> Busy(InUse.begin(), InUse.end()), Running;
+	std::map<std::pair<std::string_view, Lane>, std::string_view> Newest; // of each recording and lane
 	for (const StoredFile& F : Files)
 	{
 		FileParts Parts;
 		SplitName(F.Name, Parts);
 		Total += F.Size;
 		Main += Parts.Which == Lane::Main ? F.Size : 0;
+		Newest[{Parts.Stem, Parts.Which}] = F.Name;
+		if (F.IdleSeconds < 60)
+		{
+			Busy.insert(F.Name);
+			Running.insert(Parts.Stem);
+		}
+	}
+	for (const auto& [Which, Name] : Newest)
+	{
+		if (Running.contains(Which.first))
+		{
+			Busy.insert(Name); // open, even if nothing important has happened for a while
+		}
 	}
 	std::vector<std::string> Doomed;
 	const auto Delete = [&](Lane Which, auto Enough)
 	{
-		for (StoredFile& F : Files)
+		for (const StoredFile& F : Files)
 		{
 			FileParts Parts;
-			const bool bRightLane = SplitName(F.Name, Parts) && Parts.Which == Which;
-			const bool bBusy = F.IdleSeconds < 60 || std::find(InUse.begin(), InUse.end(), F.Name) != InUse.end();
-			if (bRightLane && !bBusy && !Enough())
+			SplitName(F.Name, Parts);
+			if (Parts.Which == Which && !Enough() && Busy.insert(F.Name).second) // which also keeps it from being deleted twice
 			{
 				Total -= F.Size;
 				Main -= Which == Lane::Main ? F.Size : 0;
-				Doomed.push_back(std::move(F.Name));
-				F.Name.clear();
+				Doomed.push_back(F.Name);
 			}
 		}
 	};

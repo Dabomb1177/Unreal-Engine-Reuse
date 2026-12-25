@@ -14,9 +14,11 @@ namespace reuse::blackbox
 namespace
 {
 constexpr int ChunksBetweenRepeats = 64; // how often a file repeats its definitions
-constexpr int MaxStorageFailures = 5;
+constexpr int MaxStorageFailures = 5; // before it is left alone for a while
+constexpr TimeUs StorageRest = 30'000'000;
 constexpr std::size_t MaxChunkBytes = 256 * 1024;
-constexpr TypeId LostType = 1, SyncType = 2;
+constexpr std::uint64_t IdBlock = 1024;
+constexpr TypeId LostType = 1, SyncType = 2, SameType = 3; // about the recording itself; the game's come after
 
 /** Names that mean something else in queries. The second group only does so for decisions. */
 constexpr std::string_view ReservedNames[] = {"time", "type", "entity", "kind", "name", "id", "cause", "weight",
@@ -107,6 +109,14 @@ struct PendingEvent
 	std::uint32_t FirstOption;
 };
 
+/** Events that did not reach the recording. */
+struct Loss
+{
+	TimeUs Time;
+	TypeId Type;
+	std::int64_t Count;
+};
+
 /** Events on their way into one chunk. Texts are string numbers, or -1 - position in Literals. */
 struct Batch
 {
@@ -115,6 +125,7 @@ struct Batch
 	std::vector<PendingOption> Options;
 	std::vector<double> Weights;
 	std::vector<std::string> Literals;
+	std::vector<Loss> Losses; // that the events tell of, in case they get lost themselves
 	std::size_t Size = 0; // about how many bytes the chunk will have at most
 	TimeUs OpenedAt = 0;
 
@@ -125,6 +136,7 @@ struct Batch
 		Options.clear();
 		Weights.clear();
 		Literals.clear();
+		Losses.clear();
 		Size = 0;
 	}
 };
@@ -346,6 +358,8 @@ struct Recorder::Implementation
 	{
 		return Type < MaxTypes ? Types[Type].load(std::memory_order_acquire) : nullptr;
 	}
+	/** The first of IdBlock new ids. Threads take them in blocks, so that they rarely meet. */
+	EventId NewIds() { return Config.FirstEvent + NextBlock.fetch_add(1, std::memory_order_relaxed) * IdBlock + 1; }
 	TypeId Register(Schema Type);
 	EventId PutEvent(TypeId Type, TimeUs Time, EntityId Entity, std::span<const Value> Values,
 		std::span<const Option> Options, int Chosen, EventId Cause, bool bDecision);
@@ -362,7 +376,8 @@ struct Recorder::Implementation
 	void Seal(Lane Which);
 	void SealOld(TimeUs Now);
 	void Keep(Lane Which, const ChunkHeader& Header, Bytes Data);
-	void Save(Lane Which, const ChunkHeader& Header, const Bytes& Data);
+	bool Save(Lane Which, const ChunkHeader& Header, const Bytes& Data);
+	void Lose(const Loss& What);
 	bool AppendChunk(Lane Which, const ChunkHeader& Header, const Bytes& Data);
 	void FinishFile(Lane Which);
 	void Rotate();
@@ -388,11 +403,12 @@ struct Recorder::Implementation
 	std::deque<KeptChunk> Memory[2];
 	std::size_t MemoryBytes[2] = {};
 	OpenFile Current[2];
-	int StorageFailures = 0;
+	int StorageFailures = 0; // in a row
+	TimeUs NextTry = 0;
 	TimeUs LastDrain = 0;
 	RecorderStats Totals;
-	/** Events that reached a chunk but not the disk, by type; reported like other losses. */
-	std::map<TypeId, std::int64_t> NotSaved;
+	/** Losses by time and type, until an event can tell of them. That has to wait while the disk fails. */
+	std::map<std::pair<TimeUs, TypeId>, std::int64_t> Losses;
 };
 
 TypeId Recorder::Implementation::Register(Schema Type)
@@ -471,11 +487,10 @@ EventId Recorder::Implementation::PutEvent(TypeId Type, TimeUs Time, EntityId En
 		Rejected.fetch_add(1, std::memory_order_relaxed);
 		return 0;
 	}
-	constexpr std::uint64_t BlockSize = 1024; // threads take numbers in blocks, so they rarely meet
 	if (Mine->NextId == Mine->IdEnd)
 	{
-		Mine->NextId = NextBlock.fetch_add(1, std::memory_order_relaxed) * BlockSize + 1;
-		Mine->IdEnd = Mine->NextId + BlockSize;
+		Mine->NextId = NewIds();
+		Mine->IdEnd = Mine->NextId + IdBlock;
 	}
 	RecordHead Head{};
 	Head.What = RecordHead::Event;
@@ -556,6 +571,7 @@ bool Recorder::Implementation::Collect(TimeUs Now, bool bWait)
 		Bytes Overflow;
 	};
 	std::vector<Source> Sources;
+	std::vector<std::string> Players;
 	{
 		std::unique_lock PoolLock(Pool->Mutex, std::defer_lock), RegisterLock(RegisterMutex, std::defer_lock);
 		if (bWait)
@@ -576,26 +592,42 @@ bool Recorder::Implementation::Collect(TimeUs Now, bool bWait)
 		{
 			Defs.AddType(TypeId(KnownTypes + 1), *OwnedTypes[KnownTypes]);
 		}
-		Defs.HidePlayers(std::exchange(NewPlayers, {}));
+		Players = std::exchange(NewPlayers, {});
 	}
+	Defs.HidePlayers(Players); // can take a while, and threads of the game may want these locks
 	LastDrain = std::max(LastDrain, Now);
 	for (Source& S : Sources)
 	{
 		const auto Use = [&](const RecordHead& Head, const std::uint8_t* Body) { Take(Head, Body, Now); };
 		S.From->Consume(S.End, Use);
 		ForEachRecord(S.Overflow.data(), S.Overflow.size(), Use);
-		S.From->TakeLost([&](TypeId Type, std::uint32_t Count) { NotSaved[Type] += Count; });
-	}
-	for (const auto& [Type, Count] : std::exchange(NotSaved, {})) // writing about it can add to it
-	{
-		if (Type > SyncType)
+		S.From->TakeLost([&](TypeId Type, std::uint32_t Count)
 		{
-			Totals.Lost += std::uint64_t(Count);
+			Totals.Lost += Type > SameType ? Count : 0;
+			Lose({Now, Type, Count});
+		});
+	}
+	if (StorageFailures == 0)
+	{
+		for (const auto& [What, Count] : std::exchange(Losses, {})) // writing about it can add to it
+		{
+			const auto [Time, Type] = What;
 			const Value Values[] = {Value::OfText(TypeOf(Type)->Name), Value::OfInt(Count)};
-			AddOwn(LostType, Now, Values, Now);
+			AddOwn(LostType, Time, Values, Now);
+			Open[std::size_t(Lane::Main)].Losses.push_back({Time, Type, Count});
 		}
 	}
 	return true;
+}
+
+void Recorder::Implementation::Lose(const Loss& What)
+{
+	if (What.Type > SameType)
+	{
+		// While the disk fails they pile up, so then one for each rest is enough.
+		const TimeUs Time = StorageFailures ? What.Time / StorageRest * StorageRest : What.Time;
+		Losses[{Time, What.Type}] += What.Count;
+	}
 }
 
 std::int64_t Recorder::Implementation::TextNumber(Batch& Into, std::string_view Text)
@@ -677,7 +709,7 @@ void Recorder::Implementation::AddOwn(TypeId Type, TimeUs Time, std::span<const 
 	Head.What = RecordHead::Event;
 	Head.Type = Type;
 	Head.Time = std::clamp<TimeUs>(Time, 0, MaxTime);
-	Head.Id = NextBlock.fetch_add(1, std::memory_order_relaxed) * 1024 + 1;
+	Head.Id = NewIds();
 	Take(Head, Record + sizeof(RecordHead), Now);
 }
 
@@ -690,11 +722,18 @@ void Recorder::Implementation::Seal(Lane Which)
 	}
 	Bytes Payload, Data;
 	const ChunkHeader Header = Encoder.Encode(Source, Payload);
+	const std::vector<Loss> Told = std::exchange(Source.Losses, {});
 	Source.Clear();
 	WriteChunk(Data, Header, Payload);
 	ChunkHeader Complete; // with sizes and checksum
 	ReadHeader(Data, Complete);
-	Save(Which, Complete, Data);
+	if (!Save(Which, Complete, Data))
+	{
+		for (const Loss& Untold : Told)
+		{
+			Lose(Untold);
+		}
+	}
 	Keep(Which, Complete, std::move(Data));
 }
 
@@ -729,34 +768,38 @@ Notes Recorder::Implementation::Info(std::string_view LaneName, std::uint32_t Se
 		{"segment", std::to_string(Segment)}};
 }
 
-void Recorder::Implementation::Save(Lane Which, const ChunkHeader& Header, const Bytes& Data)
+/** False when the disk does not take it. After several failures it is only tried now and then. */
+bool Recorder::Implementation::Save(Lane Which, const ChunkHeader& Header, const Bytes& Data)
 {
 	if (!Files)
 	{
-		return;
+		return true;
 	}
-	OpenFile& File = Current[std::size_t(Which)];
-	if (File.bOpen && File.Size + Data.size() > FileConfig.MaxFileBytes)
+	if (!Totals.bStorageStopped || LastDrain >= NextTry)
 	{
-		FinishFile(Which);
-	}
-	// A failed write may have left half a chunk behind. Readers skip it, but only a new file is sure to be whole.
-	if (AppendChunk(Which, Header, Data) || AppendChunk(Which, Header, Data))
-	{
-		StorageFailures = 0;
-		return;
+		OpenFile& File = Current[std::size_t(Which)];
+		if (File.bOpen && File.Size + Data.size() > FileConfig.MaxFileBytes)
+		{
+			FinishFile(Which);
+		}
+		// A failed write may have left half a chunk behind. Readers skip it, but only a new file is sure to be whole.
+		if (AppendChunk(Which, Header, Data) || AppendChunk(Which, Header, Data))
+		{
+			StorageFailures = 0;
+			Totals.bStorageStopped = false;
+			return true;
+		}
+		Totals.bStorageStopped |= ++StorageFailures >= MaxStorageFailures;
+		NextTry = LastDrain + StorageRest;
 	}
 	Directory Contents;
 	ReadDirectory(std::span(Data).subspan(HeaderBytes, Header.DirectoryBytes), Contents);
 	for (const TypeEntry& Type : Contents.Types)
 	{
-		NotSaved[Type.Id] += std::int64_t(Type.Weighted);
+		Totals.Lost += Type.Id > SameType ? Type.Weighted : 0;
+		Lose({Header.Last, Type.Id, std::int64_t(Type.Weighted)});
 	}
-	if (++StorageFailures >= MaxStorageFailures)
-	{
-		Files = nullptr;
-		Totals.bStorageStopped = true;
-	}
+	return false;
 }
 
 bool Recorder::Implementation::AppendChunk(Lane Which, const ChunkHeader& Header, const Bytes& Data)
@@ -792,6 +835,10 @@ bool Recorder::Implementation::AppendChunk(Lane Which, const ChunkHeader& Header
 	if (!Files->Append(File.Name, Target))
 	{
 		Files->Close(File.Name);
+		if (File.Size == 0)
+		{
+			Files->Remove(File.Name); // there is nothing of value in it
+		}
 		File.bOpen = false;
 		return false;
 	}
@@ -846,6 +893,7 @@ Recorder::Recorder(RecorderConfig Config, Storage* Files, StorageConfig FileConf
 {
 	Impl->Register({"bb_lost", {{"what", Kind::Text}, {"count", Kind::Int}}, Lane::Main});
 	Impl->Register({"bb_sync", {{"session", Kind::Text}, {"server_us", Kind::Int}, {"round_trip_ms", Kind::Float}}, Lane::Main});
+	Impl->Register({"bb_same", {{"session", Kind::Text}, {"number", Kind::Int}}, Lane::Main});
 }
 
 Recorder::~Recorder()
@@ -919,9 +967,11 @@ void Recorder::HidePlayers(std::span<const std::string> Names)
 	Impl->NewPlayers.insert(Impl->NewPlayers.end(), Names.begin(), Names.end());
 }
 
-void Recorder::Sync(TimeUs Time, std::string_view Session, TimeUs ServerTime, double RoundTripMs)
+namespace
 {
-	// Only equality matters, and the usual long identifiers would be taken for account numbers and removed.
+/** Only equality matters, and the usual long identifiers would be taken for account numbers and removed. */
+std::string SessionName(std::string_view Session)
+{
 	std::uint64_t Hash = 0xcbf29ce484222325;
 	for (const char C : Session)
 	{
@@ -932,8 +982,22 @@ void Recorder::Sync(TimeUs Time, std::string_view Session, TimeUs ServerTime, do
 	{
 		Name += "0123456789abcdef"[Hash & 15];
 	}
+	return Name;
+}
+}
+
+void Recorder::Sync(TimeUs Time, std::string_view Session, TimeUs ServerTime, double RoundTripMs)
+{
+	const std::string Name = SessionName(Session);
 	const Value Values[] = {Value::OfText(Name), Value::OfInt(ServerTime), Value::OfFloat(RoundTripMs)};
 	Impl->PutEvent(SyncType, Time, 0, Values, {}, -1, 0, false);
+}
+
+void Recorder::SameAs(TimeUs Time, EntityId Mine, std::string_view Session, EntityId Theirs)
+{
+	const std::string Name = SessionName(Session);
+	const Value Values[] = {Value::OfText(Name), Value::OfInt(std::int64_t(Theirs))};
+	Impl->PutEvent(SameType, Time, Mine, Values, {}, -1, 0, false);
 }
 
 void Recorder::Drain(TimeUs Now)
@@ -943,6 +1007,11 @@ void Recorder::Drain(TimeUs Now)
 	Impl->SealOld(Now);
 }
 
+void Recorder::PrepareThread()
+{
+	FindWriter(Impl->Serial, Impl->Pool);
+}
+
 bool Recorder::TryFlush(TimeUs Now)
 {
 	const std::unique_lock Lock(Impl->DrainMutex, std::try_to_lock);
@@ -950,6 +1019,7 @@ bool Recorder::TryFlush(TimeUs Now)
 	{
 		return false;
 	}
+	Impl->NextTry = 0;
 	Impl->Seal(Lane::Main);
 	Impl->Seal(Lane::Detail);
 	return true;
@@ -958,6 +1028,8 @@ bool Recorder::TryFlush(TimeUs Now)
 void Recorder::Close(TimeUs Now)
 {
 	const std::scoped_lock Lock(Impl->DrainMutex);
+	Impl->StorageFailures = 0; // one last try
+	Impl->NextTry = 0;
 	Impl->Collect(Now, true);
 	for (const Lane Which : {Lane::Detail, Lane::Main})
 	{

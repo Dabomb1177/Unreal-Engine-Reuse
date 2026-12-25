@@ -120,6 +120,40 @@ TEST(PersonalDataIsRemoved)
 	}
 }
 
+TEST(PersonalDataIsFoundInUnusualForms)
+{
+	const std::vector<std::string> Players = {"Ann", "[TTV]Zoe", "Mia*"};
+	const std::pair<const char*, const char*> Cases[] = {
+		{R"("C:\\Users\\Bob\\Game\\a.uasset")", R"("C:\\Users\\<user>\\Game\\a.uasset")"}, // as in JSON
+		{R"(C:\Users\Conan O'Brien\Game\x.log)", R"(C:\Users\<user>\Game\x.log)"},
+		{R"(cannot open 'C:\Users\Bob Smith')", R"(cannot open 'C:\Users\<user>')"},
+		{R"(cannot open "C:\Users\Bob Smith" now)", R"(cannot open "C:\Users\<user>" now)"},
+		{"C:/Users/bob is \"missing\"", "C:/Users/<user> is \"missing\""},
+		{"peer ::ffff:192.168.1.20 left", "peer <address> left"},
+		{"[::ffff:10.0.0.7]:7777", "[<address>]:7777"},
+		{"adapter 00:1A:2b:3C:4D:5e up", "adapter <address> up"},
+		{"adapter 00-1A-2B-3C-4D-5E up", "adapter <address> up"},
+		{"id 0002a7c1-b2d3-e4f5-0617-28394a5b6c7d.", "id <account>."},
+		{"token 0002a7c1b2d3e4f5061728394a5b6c7d0002a7c1", "token <account>"},
+		{"user STEAM_0:1:39990843 left", "user <account> left"},
+		{"user [U:1:79981687] left", "user [<account>] left"},
+		{"steam 0x110000104C46C77 left", "steam <account> left"},
+		{"hello[TTV]Zoe, Mia*and Ann", "hello<player>, <player>and <player>"},
+		{"BP_Ann_C_2 follows @Ann", "BP_<player>_C_2 follows @<player>"},
+	};
+	for (const auto& [Raw, Clean] : Cases)
+	{
+		EXPECT_EQ(Scrub(Raw, Players), std::string(Clean));
+		EXPECT_EQ(Scrub(Clean, Players), std::string(Clean)); // it is done again when a player joins
+	}
+	// Pointers, colours, dates, class names and the like say nothing about anyone.
+	for (const char* Text : {"at 0x00007FF6A1B2C3D4 in Game.dll", "colour #FF00AA80", "2024-12-31-23-59-58", "12:30:15:22", "a-b-c-d-e", "Users/Count", "::Add",
+		"FVector::ZeroVector", "11-22-33", "/Game/Maps/Home/Arena.umap", "Face::Bad::Decade"})
+	{
+		EXPECT_EQ(Scrub(Text, Players), std::string(Text));
+	}
+}
+
 TEST(NamesAreSafeInQueries)
 {
 	EXPECT_EQ(CleanName("Round Started!"), std::string("Round_Started_"));

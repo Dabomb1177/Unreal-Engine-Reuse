@@ -20,7 +20,7 @@ void Play(Recorder& Mine, std::uint64_t Seed, int Events, TimeUs Start, const st
 	const TypeId OtherDamage = Mine.Register({"damage", {{"amount", Kind::Int}, {"zone", Kind::Text}}});
 	const TypeId Position = Mine.Register({"position", {{"pos", Kind::Position}, {"speed", Kind::Float}}});
 	const TypeId Round = Mine.Register({"Round", {{"number", Kind::Int}}, Lane::Main});
-	const TypeId Downed = Mine.Register({"downed", {{"hit", Kind::Event}, {"note", Kind::Text}}, Lane::Main});
+	const TypeId Downed = Mine.Register({"downed", {{"hit", Kind::Event}, {"note", Kind::Text}, {"goal", Kind::Position}}, Lane::Main});
 	const TypeId Frame = Mine.Register({"frame", {{"ms", Kind::Float}}, Lane::Detail, false, 40});
 	const TypeId Act = Mine.Register({"act", {{"distance", Kind::Float}, {"health", Kind::Int}, {"seen", Kind::Bool}, {"target", Kind::Entity}}, Lane::Detail, true});
 	const TypeId Pick = Mine.Register({"pick", {{"a", Kind::Float}, {"b", Kind::Float}, {"c", Kind::Bool}}, Lane::Main, true});
@@ -47,6 +47,7 @@ void Play(Recorder& Mine, std::uint64_t Seed, int Events, TimeUs Start, const st
 		if (I % 200 == 0 && !Session.empty())
 		{
 			Mine.Sync(Time, Session, TimeUs(Real - 20000 - R.Unit() * 30000), 40 + R.Unit() * 20);
+			Mine.SameAs(Time, Who, Session, 1 + (Who + Seed) % 30);
 		}
 		switch (I % 700 == 0 ? 90 : R.Below(20))
 		{
@@ -78,7 +79,8 @@ void Play(Recorder& Mine, std::uint64_t Seed, int Events, TimeUs Start, const st
 		}
 		case 10:
 		{
-			const Value V[] = {Value::OfEvent(LastHit), Value::OfText(R.Chance(0.5) ? "bleeding\tout" : "")};
+			const Value V[] = {Value::OfEvent(LastHit), Value::OfText(R.Chance(0.5) ? "bleeding\tout" : ""),
+				Value::OfPosition(R.Unit() * 1000, 0, 0)};
 			Last = Mine.Record(Downed, Time, Who, V, LastHit);
 			break;
 		}
@@ -124,6 +126,89 @@ void Play(Recorder& Mine, std::uint64_t Seed, int Events, TimeUs Start, const st
 	}
 }
 
+/** A file with these chunks after its description, all of them with good checksums. */
+Bytes MakeFile(const Notes& Info, const std::vector<std::pair<ChunkHeader, Bytes>>& Chunks)
+{
+	Bytes File(FileMagic.begin(), FileMagic.end());
+	WriteInfo(File, Info);
+	for (const auto& [Header, Payload] : Chunks)
+	{
+		WriteChunk(File, Header, Payload);
+	}
+	return File;
+}
+
+/** Files that no recorder writes, but that someone may still be given. */
+std::vector<std::pair<std::string, Bytes>> HostileFiles()
+{
+	std::vector<std::pair<std::string, Bytes>> Result;
+	const std::string Long(5000, '9');
+	for (const std::string& Started : {Long, std::string("-5"), std::string("12x"), std::string("soon"), std::string("99999999999999999")})
+	{
+		Result.emplace_back("odd start", MakeFile({{"recording", Long}, {"role", "server\n"}, {"started_utc_ms", Started}}, {}));
+	}
+	for (const std::size_t Types : {MaxTypes - 1, MaxTypes + 1, std::size_t(20'000)})
+	{
+		Directory Contents;
+		Bytes Events;
+		ByteWriter Out(Events);
+		for (std::size_t T = 0; T < Types; ++T)
+		{
+			Contents.Types.push_back({TypeId(T + 1), 1, 1, 0, {Kind::Int, Kind::Text}});
+			Out.U8(std::uint8_t(SameEntity | std::min<std::size_t>(T, 15) << 4));
+			if (T >= 15)
+			{
+				Out.Varint(T);
+			}
+			Out.Varint(1000);
+			Out.Signed(T > 0);
+			Out.Signed(std::int64_t(T) * 3);
+			Out.Varint(0);
+			Out.Text("note");
+		}
+		Contents.FirstId = 1;
+		Contents.LastId = Types;
+		Bytes Payload;
+		WriteDirectory(Payload, Contents);
+		ChunkHeader Header;
+		Header.Type = ChunkKind::Events;
+		Header.DirectoryBytes = std::uint32_t(Payload.size());
+		Header.Events = std::uint32_t(Types);
+		Header.Last = TimeUs(Types) * 1000;
+		Payload.insert(Payload.end(), Events.begin(), Events.end());
+		Result.emplace_back(std::to_string(Types) + " types", MakeFile({{"recording", "1"}}, {{Header, Payload}}));
+		Header.Events = 0xFFFFFFFF;
+		Result.emplace_back("four billion events", MakeFile({{"recording", "1"}}, {{Header, Payload}}));
+	}
+	Bytes Counts;
+	for (int I = 0; I < 9; ++I)
+	{
+		Counts.push_back(0xFF);
+	}
+	Counts.push_back(1); // the largest number there is, as the count of whatever is read first
+	for (const ChunkKind Is : {ChunkKind::Definitions, ChunkKind::Events, ChunkKind::Index, ChunkKind::Info})
+	{
+		ChunkHeader Header;
+		Header.Type = Is;
+		Header.DirectoryBytes = Is == ChunkKind::Events ? std::uint32_t(Counts.size()) : 0;
+		Header.Events = 7;
+		Bytes Zero = Counts;
+		Zero.insert(Zero.begin(), 0);
+		Result.emplace_back("huge counts", MakeFile({{"recording", "1"}}, {{Header, Counts}, {Header, Zero}}));
+	}
+	return Result;
+}
+
+std::string Repeat(std::string_view Text, std::int64_t Times)
+{
+	std::string Result;
+	for (; Times > 0; --Times)
+	{
+		Result += Text;
+	}
+	return Result;
+}
+
 /** Questions of every kind, many of them wrong. */
 std::string AnyQuestion(Random& R)
 {
@@ -149,7 +234,7 @@ std::string AnyQuestion(Random& R)
 				Result += Pick({" and ", " or ", " and not "}) + (R.Chance(0.3) ? "(" + Term() + " or " + Term() + ")" : Term());
 			}
 		}
-		Result += R.Chance(0.25) ? " for " + Pick({"zombie", "7", "zombie 7", "\"Player_9\"", "player", "13", "#2/7", "'Bär \"Bruno\"'", "zombi", "99"}) : "";
+		Result += R.Chance(0.25) ? " for " + Pick({"zombie", "7", "zombie 7", "\"Player_9\"", "player", "13", "#2/7", "same 7", "same 1/9", "same 2/5", "zom 7", "ayer", "'Bär \"Bruno\"'", "zombi", "99"}) : "";
 		Result += R.Chance(0.2) ? " from " + Number(60) + "s" : "";
 		Result += R.Chance(0.2) ? " to 1:" + std::to_string(10 + R.Below(50)) : "";
 		Result += R.Chance(0.15) ? " last " + Number(40) + ".5s" : "";
@@ -177,14 +262,17 @@ std::string AnyQuestion(Random& R)
 		}
 		return Question;
 	}
-	case 8: return "why " + Pick({"7", "zombie 7", "12", "player 3", "13", "zombie", "99", "\"Player_9\""}) + (R.Chance(0.6) ? " at " + Number(90) : "");
+	case 8: return "why " + Pick({"7", "2/9", "#2/9", "same 2/9", "2/9b", "2/", "zombie 7", "12", "player 3", "13", "zombie", "99", "\"Player_9\""}) + (R.Chance(0.6) ? " at " + Number(90) : "");
 	case 9: case 10:
 		return "explain " + Pick({"last act", "first act", "last pick", "first pick where margin > 2", "last act where seen", "last act for 7", "last damage", "last act to 40s", "act", "#77"});
 	case 11: return "trace " + Pick({"last downed", "first damage", "last act", "first odd where has(cause)", "#" + Number(4000), "last damage where has(cause)"});
 	case 12: return "outliers" + Pick({"", " position", " act", " for zombie", " *"}) + Pick({"", " from 10s", " limit 2"});
 	case 13: return "changes" + Pick({"", " frame", " damage", " damage, frame", " where amount > 10"}) + Pick({"", " to 1:00", " limit 1"});
 	case 14: return "compare" + Pick({"", " damage", " frame last 60s", " * for zombie", " for 7", " damge"});
-	default: return Pick({"info", "types", "entities", "entities for zombie limit 4", "count *", "count damage by weapon", "events", "évents *", "events damage wher x", "count ü"});
+	default: return Pick({"info", "types", "entities", "entities for zombie limit 4", "entities limit 200", "entities for same 2/8", "count *", "count damage by weapon", "events", "évents *", "events damage wher x", "count ü",
+		"stats sum(any), avg(any), max(any) of odd", "events *", "events * limit 1000",
+		"events * where " + Repeat("(", 3000), "count act where " + Repeat("not ", R.Below(80)) + "seen", "count act where " + Repeat("not ", 4000) + "seen",
+		"events damage within 1s before " + Repeat("(damage within 1s before ", 1 + R.Below(40)) + "last round" + Repeat(")", 40), "count " + Repeat("damage, ", 900) + "round"});
 	}
 }
 }
@@ -282,6 +370,19 @@ TEST(CommandLineReaderGivesTheSameAnswers)
 		{
 			Add("damaged " + std::to_string(Try), Damaged, Client, 20);
 		}
+	}
+	for (int Try = 0; Try < (bSlowBuild ? 5 : 40); ++Try)
+	{
+		std::vector<Bytes> Forged = Try % 2 ? Unfinished : Client;
+		for (Bytes& File : Forged)
+		{
+			ForgeContents(File, R);
+		}
+		Add("forged " + std::to_string(Try), Forged, {}, 8);
+	}
+	for (const auto& [Name, File] : HostileFiles())
+	{
+		Add(Name, {File}, Plain, 5);
 	}
 	Cases.close();
 	const std::filesystem::path Script = std::filesystem::path(__FILE__).parent_path().parent_path() / "Tools" / "check_reader.py";
