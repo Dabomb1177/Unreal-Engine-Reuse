@@ -1,14 +1,22 @@
 #pragma once
 
-#include "Components/ActorComponent.h"
-#include "Core/WorldPersistCore.h"
 #include "CoreMinimal.h"
+#include "Components/ActorComponent.h"
+#include "Core/PersistWorld.h"
+#include "WorldPersistTypes.h"
 #include "WorldPersistComponent.generated.h"
 
-DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FWorldPersistValueChanged, int32, OldValue, int32, NewValue);
+class APlayerState;
+class UWorldPersistComponent;
 
-/** Template example: one value the server owns and every client sees. Replace it. */
-UCLASS(ClassGroup = (Reuse), meta = (BlueprintSpawnableComponent))
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FWorldPersistRestoredSignature, UWorldPersistComponent*, Component);
+
+/**
+ * One per actor. Makes it persistent: its SaveGame variables, those of its components, its transform, whether it was
+ * destroyed, and the actor itself when it was spawned during play. Everything happens on the server.
+ * Clients see the result through the actor's normal replication.
+ */
+UCLASS(ClassGroup = (Gameplay), meta = (BlueprintSpawnableComponent))
 class WORLDPERSIST_API UWorldPersistComponent : public UActorComponent
 {
 	GENERATED_BODY()
@@ -16,25 +24,66 @@ class WORLDPERSIST_API UWorldPersistComponent : public UActorComponent
 public:
 	UWorldPersistComponent();
 
-	/** Server only. Returns false, and changes nothing, when called on a client. */
-	UFUNCTION(BlueprintCallable, Category = "WorldPersist")
-	bool SetValue(int32 NewValue);
+	/** Whose state this is. A player state or player controller with World counts as Player In World. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "World Persist")
+	EWorldPersistScope Scope = EWorldPersistScope::World;
 
-	UFUNCTION(BlueprintPure, Category = "WorldPersist")
-	int32 GetValue() const { return Value; }
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "World Persist")
+	EWorldPersistTracking Tracking = EWorldPersistTracking::Automatic;
 
-	/** Fires on the server and on every client when the value changes. */
-	UPROPERTY(BlueprintAssignable, Category = "WorldPersist")
-	FWorldPersistValueChanged OnValueChanged;
+	/**
+	 * Only for actors that your game creates itself every time the map starts, for actors in level instances
+	 * that are loaded at runtime, and to tell apart several actors of one player. Must be unique in the game,
+	 * or per player. Such an actor gets its state back but is never spawned by the save.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "World Persist")
+	FName StableName;
 
-	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+	/** Never used with Player Profile, which has to fit every map. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "World Persist")
+	bool bSaveTransform = true;
+
+	/** Save where components are relative to their parent, such as the wing of a door. Not used for pawns. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "World Persist")
+	bool bSaveComponentTransforms = true;
+
+	/** For fields that may have changed between a player's return and the moment their state arrives. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "World Persist")
+	TMap<FName, EWorldPersistMergeRule> RejoinRules;
+
+	/** Server. This actor and everything loaded with it has its state. Rep notifies do not run on the server, so update visuals here. */
+	UPROPERTY(BlueprintAssignable, Category = "World Persist")
+	FWorldPersistRestoredSignature OnRestored;
+
+	/** With Explicit tracking, call this after every change. Cheap enough to call often. */
+	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category = "World Persist")
+	void MarkChanged();
+
+	/** True when a save changed this actor. Already correct in the actor's Begin Play, except for players. */
+	UFUNCTION(BlueprintPure, Category = "World Persist")
+	bool WasRestored() const { return bRestored; }
+
+	/** True once the actor is being saved. A player's actor has to wait until the player is known. */
+	UFUNCTION(BlueprintPure, Category = "World Persist")
+	bool IsTracked() const { return Object != 0; }
+
+protected:
+	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type Reason) override;
 
 private:
-	reuse::worldpersist::BoundedValue Rules{0, 100};
+	friend class UWorldPersistSubsystem;
+	friend class FWorldPersistReflection;
 
-	UPROPERTY(ReplicatedUsing = OnRep_Value)
-	int32 Value = 0;
-
-	UFUNCTION()
-	void OnRep_Value(int32 OldValue);
+	/** Kept after the actor left, because pointers to it may outlive it. */
+	reuse::worldpersist::ObjectId Id;
+	reuse::worldpersist::Handle Object = 0;
+	TWeakObjectPtr<APlayerState> Player;
+	/** Of a placed actor that left and may return, as it is, with a level that was only hidden or by seamless travel. */
+	reuse::worldpersist::PartList Defaults;
+	bool bRestored = false;
+	bool bReadOnly = false;
+	bool bHasPointers = false;
+	/** Came along from the last map, with values that the state of this one replaces. */
+	bool bCarried = false;
 };

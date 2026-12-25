@@ -1,37 +1,39 @@
 #include "WorldPersistComponent.h"
 
 #include "GameFramework/Actor.h"
-#include "Net/UnrealNetwork.h"
+#include "WorldPersistSubsystem.h"
 
 UWorldPersistComponent::UWorldPersistComponent()
 {
 	PrimaryComponentTick.bCanEverTick = false;
-	SetIsReplicatedByDefault(true);
 }
 
-bool UWorldPersistComponent::SetValue(int32 NewValue)
+void UWorldPersistComponent::BeginPlay()
 {
-	const AActor* Owner = GetOwner();
-	if (!Owner || !Owner->HasAuthority())
+	Super::BeginPlay();
+	if (UWorldPersistSubsystem* Persist = UWorldPersistSubsystem::Get(this))
 	{
-		return false;
+		Persist->Add(*this);
 	}
-	if (Rules.Set(NewValue))
+}
+
+void UWorldPersistComponent::EndPlay(const EEndPlayReason::Type Reason)
+{
+	if (UWorldPersistSubsystem* Persist = UWorldPersistSubsystem::Get(this))
 	{
-		const int32 OldValue = Value;
-		Value = Rules.Get();
-		OnRep_Value(OldValue); // Unreal calls this on clients only, so the server calls it itself.
+		// When only the component was removed, the actor is still there and must not be remembered as destroyed.
+		Persist->Remove(*this, Reason == EEndPlayReason::Destroyed && GetOwner()->IsActorBeingDestroyed());
 	}
-	return true;
+	Super::EndPlay(Reason);
 }
 
-void UWorldPersistComponent::OnRep_Value(int32 OldValue)
+void UWorldPersistComponent::MarkChanged()
 {
-	OnValueChanged.Broadcast(OldValue, Value);
-}
-
-void UWorldPersistComponent::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
-{
-	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
-	DOREPLIFETIME(UWorldPersistComponent, Value);
+	if (Object != 0)
+	{
+		if (UWorldPersistSubsystem* Persist = UWorldPersistSubsystem::Get(this))
+		{
+			Persist->MarkChanged(*this);
+		}
+	}
 }

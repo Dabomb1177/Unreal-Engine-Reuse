@@ -9,13 +9,14 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .build import parse_build_log, tail
 from .check import balanced, line_of, macro_uses, strip_comments
-from .common import FAILED, OK, ReuseError, limit_problems, problem, run_tool
+from .common import FAILED, OK, ReuseError, limit_problems, problem
 
 CLASS = re.compile(r"\b(class|struct)\s+(?:[A-Z0-9_]+_API\s+)?(\w+)\s*(?:final\s*)?(?::\s*public\s+([\w:<>]+)[^;{]*)?\{")
 DECLARATION = re.compile(r"\s*(?:virtual\s+)?(?:static\s+)?(?P<ret>[\w:<>,\s*&]+?[\s*&])(?P<name>\w+)\s*\(")
@@ -156,7 +157,9 @@ def syntax_plugin(repo, name: str):
                    f"-I{engine}", f"-I{stubs}", *[f"-I{d}" for d in module_dirs], "-include", str(prelude)]
 
         def compile_one(path):
-            return run_tool([*command, temp / path.relative_to(folder)]).stderr
+            # No processor slot: this takes about a second and should not queue behind long tests.
+            return subprocess.run([*command, str(temp / path.relative_to(folder))],
+                                  capture_output=True, text=True, errors="replace").stderr
 
         sources = [p for p in files if p.suffix == ".cpp"]
         with ThreadPoolExecutor(2) as pool:

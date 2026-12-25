@@ -1,7 +1,7 @@
 {
 	"name": "WorldPersist",
-	"summary": "Saves everything players change, survives crashes and game updates, and brings late joiners up to date.",
-	"multiplayer": "TODO: say what the server owns, what clients may ask for, and what they see",
-	"tags": [],
+	"summary": "Saves everything players change in the world and on their characters without a hitch, and brings it back after restarts, crashes in the middle of saving, map changes and game updates that rename or reshape data.",
+	"multiplayer": "The server saves and loads everything; on clients every request answers NotServer. Clients and late joiners see restored state through the actors' normal replication. Player state waits for each player by online id, separately from the world, and is merged when they return.",
+	"tags": ["save", "load", "persistence", "autosave", "save slots", "crash recovery", "migration", "streaming", "rejoin", "co-op"],
 	"requires": []
 }

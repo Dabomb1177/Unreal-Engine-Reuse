@@ -1,0 +1,17 @@
+# Reflection.
+UObject/UnrealType.h FProperty FObjectPropertyBase TFieldIterator FScriptArrayHelper
+UObject/EnumProperty.h FEnumProperty
+UObject/ObjectKey.h FObjectKey
+UObject/ObjectVersion.h FPackageFileVersion GPackageFileUEVersion
+UObject/SoftObjectPath.h FSoftClassPath
+Serialization/CustomVersion.h FCustomVersionContainer FCurrentCustomVersions
+Serialization/StructuredArchive.h FStructuredArchiveFromArchive
+# Files and threads.
+Containers/Ticker.h FTSTicker FTickerDelegate
+GenericPlatform/GenericPlatformFile.h IPlatformFile IFileHandle
+HAL/PlatformFileManager.h FPlatformFileManager
+Misc/PackageName.h FPackageName
+Tasks/Pipe.h
+# Worlds.
+GameFramework/WorldSettings.h AWorldSettings
+UObject/Package.h CreatePackage
