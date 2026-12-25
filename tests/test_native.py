@@ -121,6 +121,20 @@ def test_unlisted_modules_are_reported(cmd, demo):
     assert cmd("syntax")[0] == 0
 
 
+def test_names_that_hide_a_nested_type_are_reported(cmd, demo):
+    """Clang says nothing about these; only g++ does."""
+    edit(demo / HEADER, "private:\n", "private:\n\tstruct FMark { int32 At = 0; };\n\n")
+    edit(demo / SOURCE, "const AActor* Owner = GetOwner();", "const AActor* Owner = GetOwner(); int32 FMark = 0; (void)FMark;")
+    assert "shadows a member of" in messages(cmd("syntax")[1])
+
+
+def test_core_names_that_hide_a_nested_type_are_reported(cmd, demo):
+    edit(demo / "Source/Demo/Public/Core/DemoCore.h", "private:\n", "private:\n\tstruct Mark { int At = 0; };\n")
+    edit(demo / CORE, "const bool bChanged", "const int Mark = 0; (void)Mark; const bool bChanged")
+    code, out = cmd("core-test")
+    assert code == 1 and "shadows a member of" in messages(out)
+
+
 def test_mixed_integer_types_are_reported(cmd, demo):
     edit(demo / SOURCE, "OnRep_Value(OldValue); //", "FMath::Max(uint32(1), OldValue); //")
     assert "Max" in messages(cmd("syntax")[1])

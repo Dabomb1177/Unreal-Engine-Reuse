@@ -211,6 +211,12 @@ def syntax_plugin(repo, name: str):
             return subprocess.run([*command, "-fsyntax-only", str(path)],
                                   capture_output=True, text=True, errors="replace").stderr
 
+        def find_shadows(path):
+            return subprocess.run(
+                ["g++", "-std=c++20", "-fsyntax-only", "-fno-exceptions", "-fno-rtti", "-Wshadow",
+                 *sorted(set(exports)), f"-I{engine}", *[f"-I{d}" for d in module_dirs],
+                 "-include", str(prelude), str(path)], capture_output=True, text=True, errors="replace").stderr
+
         sources = [p for p in files if p.suffix == ".cpp"]
         with ThreadPoolExecutor(2) as pool:
             # Unreal also compiles a module's files as one, where names in separate files can collide.
@@ -221,6 +227,10 @@ def syntax_plugin(repo, name: str):
                                          if p.parts[len(temp.parts) + 1] == module))
                 units.append(unity)
             output = "".join(pool.map(compile_one, units))
+            # Unreal on Windows rejects a local that hides a member, inherited ones included. Only g++ tells.
+            shadows = "".join(pool.map(find_shadows, units[len(sources):]))
+        output += "".join(line + "\n" for line in shadows.splitlines()
+                          if line.endswith("[-Wshadow]") or " error: " in line)
         for item in parse_build_log(output):
             item["file"] = item["file"].replace(str(temp), repo.show(folder))
             problems.append(item)
@@ -237,8 +247,9 @@ def syntax_plugin(repo, name: str):
 
 
 def syntax(repo, plugins=()):
-    if not shutil.which("clang++"):
-        raise ReuseError("this needs clang++", "run it on Linux with clang")
+    for compiler in ("clang++", "g++"):
+        if not shutil.which(compiler):
+            raise ReuseError(f"this needs {compiler}", "run it on Linux with clang and gcc")
     names = list(dict.fromkeys(plugins)) or repo.plugin_names()
     with ThreadPoolExecutor(4) as pool:
         results = list(pool.map(lambda name: syntax_plugin(repo, name), names))

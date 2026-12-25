@@ -18,7 +18,9 @@ COMMON = ["-std=c++20", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wextra", "-Ws
 VARIANTS = {
     "optimized": ["clang++", *COMMON, "-Werror", "-O2"],
     "sanitized": ["g++", *COMMON, "-O1", "-g", "-fsanitize=address,undefined",
-                  "-fno-sanitize-recover=all"],
+                  "-fno-sanitize-recover=all",
+                  # Unreal makes these errors on Windows, and clang does not see all of them.
+                  "-Werror=shadow"],
 }
 
 
