@@ -135,6 +135,16 @@ def test_core_names_that_hide_a_nested_type_are_reported(cmd, demo):
     assert code == 1 and "shadows a member of" in messages(out)
 
 
+def test_containers_of_local_structs(cmd, demo):
+    line = "const AActor* Owner = GetOwner();"
+    good = line + " struct FMark { int32 At = 0; }; TArray<FMark> Marks; Marks.Add({1}); TMap<int32, FMark> Known; Known.Add(1, Marks[0]);"
+    edit(demo / SOURCE, line, good)
+    assert cmd("syntax")[0] == 0
+    edit(demo / SOURCE, good, good + ' Marks.Add(TEXT("x")); int32 First = Marks[0]; (void)First;')
+    found = messages(cmd("syntax")[1])
+    assert "no matching member function for call to 'Add'" in found and "FMark" in found
+
+
 def test_mixed_integer_types_are_reported(cmd, demo):
     edit(demo / SOURCE, "OnRep_Value(OldValue); //", "FMath::Max(uint32(1), OldValue); //")
     assert "Max" in messages(cmd("syntax")[1])
