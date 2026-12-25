@@ -2,11 +2,6 @@
 // already declared, so those classes are extended and renamed.
 #pragma once
 
-// Clang wants a definition for templates that are used with a lambda.
-template <class T, class Alloc> template <class P> int32 TArray<T, Alloc>::RemoveAll(const P&) { return 0; }
-template <class T, class Alloc> template <class P> bool TArray<T, Alloc>::ContainsByPredicate(P) const { return false; }
-template <class T, class Alloc> template <class P> void TArray<T, Alloc>::StableSort(const P&) { }
-
 struct FKShapeElem { }; struct FKSphereElem : FKShapeElem { FVector Center; float Radius; }; struct FKSphylElem : FKShapeElem { FVector Center; FRotator Rotation; float Radius, Length; };
 struct FKBoxElem : FKShapeElem { FVector Center; FRotator Rotation; float X, Y, Z; }; struct FKConvexElem : FKShapeElem { FBox ElemBox; };
 struct FKAggregateGeom { TArray<FKSphereElem> SphereElems; TArray<FKBoxElem> BoxElems; TArray<FKSphylElem> SphylElems; TArray<FKConvexElem> ConvexElems; };
