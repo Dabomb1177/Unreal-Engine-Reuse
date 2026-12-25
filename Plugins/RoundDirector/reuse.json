@@ -1,7 +1,7 @@
 {
 	"name": "RoundDirector",
-	"summary": "Runs round-based survival: spawn budgets, spawn locations, pacing and difficulty for one or many players.",
-	"multiplayer": "TODO: say what the server owns, what clients may ask for, and what they see",
-	"tags": [],
+	"summary": "Runs round-based survival for 1 to 8 players (16 at most): rounds, special and boss rounds, difficulty by round and player count, pacing, spawn point choice and drops, all tuned from one data asset.",
+	"multiplayer": "The server decides everything and spawns enemies and drops. Clients can ask for nothing. Phase, round, special round, enemies remaining and killed, countdown and result replicate as one value, so late joiners have them too. Enemies and drops reach clients through their own replication.",
+	"tags": ["rounds", "waves", "zombies", "survival", "spawning", "difficulty", "pacing", "drops", "co-op", "save"],
 	"requires": []
 }
