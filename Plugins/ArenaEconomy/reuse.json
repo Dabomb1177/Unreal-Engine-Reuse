@@ -1,7 +1,7 @@
 {
 	"name": "ArenaEconomy",
-	"summary": "Points, doors, wall buys, random boxes, perks and upgrades, with every purchase decided by the server.",
-	"multiplayer": "TODO: say what the server owns, what clients may ask for, and what they see",
-	"tags": [],
+	"summary": "Economy of a co-op survival arena: points, doors, wall buys, random box, perks, upgrades, traps and shared purchases as data, with a report that finds soft locks and bad prices.",
+	"multiplayer": "The server owns points, items, doors, variables, stock and boxes and decides every purchase. A client may ask to buy, withdraw its part of a shared purchase or take a box item, for its own player: rate, distance and a game hook are checked, and no request is carried out twice. Everyone sees points, items, open doors and boxes as replicated state, so late joiners have them. Only the player sees their own prices and refusal reasons.",
+	"tags": ["economy", "points", "shop", "doors", "perks", "weapons", "upgrades", "mystery box", "traps", "zombies", "survival", "co-op", "balance", "soft lock", "save"],
 	"requires": []
 }

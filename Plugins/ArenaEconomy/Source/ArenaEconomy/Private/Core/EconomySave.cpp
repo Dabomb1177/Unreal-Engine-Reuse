@@ -1,0 +1,561 @@
+#include "Core/Economy.h"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+
+namespace reuse::arenaeconomy
+{
+/**
+ * The state of a match with names instead of numbers, so it survives a change of the definition.
+ * Times are the seconds that are left. Used for saves and for changing the definition while playing.
+ */
+struct Economy::Saved
+{
+	struct Named { std::string Name; std::int64_t Value = 0; };
+	struct Timed { std::string Name; double Value = 0; double Left = 0; };
+	struct SavedItem { std::string Name; std::int32_t Count = 0; std::int32_t Level = 0; std::uint32_t Order = 0; };
+	struct SavedPlayer
+	{
+		std::string Key;
+		Points Balance = 0;
+		std::uint32_t LastRequest = 0;
+		std::string Held;
+		std::vector<SavedItem> Items;
+		std::vector<Named> Bought, Earned, Dry;
+		std::vector<Timed> Cooldowns, EarnCooldowns;
+	};
+	struct Part { std::string Offer; std::uint32_t Player = 0; Points Paid = 0; };
+	struct SavedOffer { std::string Name; std::int32_t Bought = 0; std::int32_t Stock = 0; double Cooldown = 0; };
+	struct SavedBox
+	{
+		std::string Name, Place, NextPlace, Item;
+		std::uint8_t Phase = 0;
+		std::uint32_t Owner = 0;
+		std::int32_t RollsHere = 0;
+		double TakeLeft = 0, TeamLeft = 0, EndLeft = 0;
+	};
+
+	std::int32_t Round = 1;
+	std::uint64_t Dice = 0;
+	std::vector<Timed> Variables;
+	std::vector<Named> Doors;
+	std::vector<SavedOffer> Offers;
+	std::vector<SavedPlayer> Players;
+	std::vector<Part> Parts;
+	std::vector<SavedBox> Boxes;
+};
+
+namespace
+{
+constexpr std::uint32_t Magic = 0x4E434541; // "AECN"
+constexpr std::uint32_t FormatVersion = 1;
+
+std::uint64_t Digest(const std::uint8_t* Bytes, std::size_t Size)
+{
+	std::uint64_t Hash = 14695981039346656037ull;
+	for (std::size_t N = 0; N < Size; ++N)
+	{
+		Hash = (Hash ^ Bytes[N]) * 1099511628211ull;
+	}
+	return Hash;
+}
+
+/** One description of the format serves both directions. */
+class Writer
+{
+public:
+	std::vector<std::uint8_t> Bytes;
+
+	template <class T> void Number(T Value, int Size = sizeof(T))
+	{
+		for (int N = 0; N < Size; ++N)
+		{
+			Bytes.push_back(std::uint8_t(std::uint64_t(Value) >> (8 * N)));
+		}
+	}
+	void operator()(const double& Value) { Number(std::bit_cast<std::uint64_t>(Value)); }
+	template <class T> requires std::is_integral_v<T> void operator()(const T& Value) { Number(Value); }
+	void operator()(const std::string& Text)
+	{
+		Number(std::uint16_t(Text.size()));
+		Bytes.insert(Bytes.end(), Text.begin(), Text.end());
+	}
+	template <class T, class TEach> void List(const std::vector<T>& Things, TEach&& Each)
+	{
+		Number(std::uint32_t(Things.size()));
+		for (const T& Thing : Things)
+		{
+			Each(Thing);
+		}
+	}
+};
+
+class Reader
+{
+public:
+	Reader(const std::uint8_t* InBytes, std::size_t InSize) : Bytes(InBytes), Size(InSize) {}
+
+	bool IsFinished() const { return bGood && At == Size; }
+
+	std::uint64_t Number(std::size_t Count)
+	{
+		std::uint64_t Value = 0;
+		bGood = bGood && Size - At >= Count;
+		for (std::size_t N = 0; N < Count && bGood; ++N)
+		{
+			Value |= std::uint64_t(Bytes[At++]) << (8 * N);
+		}
+		return Value;
+	}
+	void operator()(double& Value) { Value = std::bit_cast<double>(Number(8)); }
+	template <class T> requires std::is_integral_v<T> void operator()(T& Value) { Value = T(Number(sizeof(T))); }
+	void operator()(std::string& Text)
+	{
+		const std::size_t Length = std::size_t(Number(2));
+		bGood = bGood && Size - At >= Length;
+		if (bGood)
+		{
+			Text.assign(reinterpret_cast<const char*>(Bytes + At), Length);
+			At += Length;
+		}
+	}
+	template <class T, class TEach> void List(std::vector<T>& Things, TEach&& Each)
+	{
+		// Every entry takes at least one byte, so a forged count cannot reserve more than the file holds.
+		const std::size_t Count = std::size_t(Number(4));
+		bGood = bGood && Count <= Size - At;
+		for (std::size_t N = 0; N < Count && bGood; ++N)
+		{
+			Things.emplace_back();
+			Each(Things.back());
+		}
+	}
+
+private:
+	const std::uint8_t* Bytes;
+	std::size_t Size;
+	std::size_t At = 0;
+	bool bGood = true;
+};
+
+template <class TArchive, class TSaved> void Transfer(TArchive& A, TSaved& S)
+{
+	const auto Named = [&A](auto& N) { A(N.Name); A(N.Value); };
+	const auto Timed = [&A](auto& T) { A(T.Name); A(T.Value); A(T.Left); };
+	A(S.Round);
+	A(S.Dice);
+	A.List(S.Variables, Timed);
+	A.List(S.Doors, Named);
+	A.List(S.Offers, [&A](auto& O) { A(O.Name); A(O.Bought); A(O.Stock); A(O.Cooldown); });
+	A.List(S.Players, [&](auto& P)
+	{
+		A(P.Key);
+		A(P.Balance);
+		A(P.LastRequest);
+		A(P.Held);
+		A.List(P.Items, [&A](auto& I) { A(I.Name); A(I.Count); A(I.Level); A(I.Order); });
+		A.List(P.Bought, Named);
+		A.List(P.Earned, Named);
+		A.List(P.Dry, Named);
+		A.List(P.Cooldowns, Timed);
+		A.List(P.EarnCooldowns, Timed);
+	});
+	A.List(S.Parts, [&A](auto& P) { A(P.Offer); A(P.Player); A(P.Paid); });
+	A.List(S.Boxes, [&A](auto& B)
+	{
+		A(B.Name); A(B.Place); A(B.NextPlace); A(B.Item); A(B.Phase); A(B.Owner); A(B.RollsHere);
+		A(B.TakeLeft); A(B.TeamLeft); A(B.EndLeft);
+	});
+}
+
+/** Seconds from a file: never negative, never longer than anything a definition allows. */
+double Seconds(double Left) { return std::isfinite(Left) ? std::clamp(Left, 0.0, 86400.0) : 0; }
+
+std::int32_t Whole(std::int64_t Value, std::int64_t Highest) { return std::int32_t(std::clamp<std::int64_t>(Value, 0, Highest)); }
+}
+
+Economy::Saved Economy::Collect() const
+{
+	const Definition& Def = R.Source();
+	const auto Left = [this](double Until) { return std::max(Until - Clock, 0.0); };
+	Saved S;
+	S.Round = Live.Round;
+	S.Dice = Dice.State;
+	for (std::size_t N = 0; N < Def.Variables.size(); ++N)
+	{
+		S.Variables.push_back({Def.Variables[N].Id, Live.Variables[N], Live.VariableUntil[N] > 0 ? Left(Live.VariableUntil[N]) : -1});
+	}
+	for (std::size_t N = 0; N < Def.Doors.size(); ++N)
+	{
+		S.Doors.push_back({Def.Doors[N].Id, Live.Open[N]});
+	}
+	for (std::size_t N = 0; N < Def.Offers.size(); ++N)
+	{
+		S.Offers.push_back({Def.Offers[N].Id, Live.TeamBought[N], Live.Stock[N], Left(TeamReadyAt[N])});
+		for (const SharedPayment::Part& P : Shared[N].Parts)
+		{
+			S.Parts.push_back({Def.Offers[N].Id, std::uint32_t(P.Player), P.Paid});
+		}
+	}
+	for (std::size_t Who = 0; Who < Players.size(); ++Who)
+	{
+		const Player& P = Players[Who];
+		const Buyer& B = Live.Buyers[Who];
+		Saved::SavedPlayer Out;
+		Out.Key = P.Key;
+		Out.Balance = Money.Balance(std::int32_t(Who));
+		Out.LastRequest = P.LastRequest;
+		Out.Held = B.Held >= 0 ? Def.Items[std::size_t(B.Held)].Id : std::string();
+		for (std::size_t N = 0; N < Def.Items.size(); ++N)
+		{
+			if (B.Items[N].Count > 0)
+			{
+				Out.Items.push_back({Def.Items[N].Id, B.Items[N].Count, B.Items[N].Level, B.Items[N].Order});
+			}
+		}
+		for (std::size_t N = 0; N < Def.Offers.size(); ++N)
+		{
+			Out.Bought.push_back({Def.Offers[N].Id, B.Bought[N]});
+			Out.Cooldowns.push_back({Def.Offers[N].Id, 0, Left(P.OfferReadyAt[N])});
+		}
+		for (std::size_t N = 0; N < Def.Earnings.size(); ++N)
+		{
+			Out.Earned.push_back({Def.Earnings[N].Id, P.EarnedThisRound[N]});
+			Out.EarnCooldowns.push_back({Def.Earnings[N].Id, 0, Left(P.EarnReadyAt[N])});
+		}
+		for (std::size_t N = 0; N < Def.Boxes.size(); ++N)
+		{
+			Out.Dry.push_back({Def.Boxes[N].Id, P.Dry[N]});
+		}
+		S.Players.push_back(std::move(Out));
+	}
+	for (std::size_t N = 0; N < Def.Boxes.size(); ++N)
+	{
+		const BoxState& B = Boxes[N];
+		const std::vector<BoxPlaceDef>& Places = Def.Boxes[N].Places;
+		S.Boxes.push_back({Def.Boxes[N].Id, Places[std::size_t(B.Place)].Id, Places[std::size_t(B.NextPlace)].Id,
+			B.Item >= 0 ? Def.Items[std::size_t(B.Item)].Id : std::string(), std::uint8_t(B.Phase), std::uint32_t(std::max(B.Owner, 0)),
+			B.RollsHere, Left(B.TakeFrom), Left(B.TeamFrom), Left(B.EndsAt)});
+	}
+	return S;
+}
+
+/** Everything whose size depends on the definition, empty. */
+void Economy::PrepareTables()
+{
+	const std::vector<Buyer> Before = std::move(Live.Buyers);
+	Live = R.Start();
+	Boxes.assign(R.Boxes.size(), {});
+	Shared.assign(R.Offers.size(), {});
+	TeamReadyAt.assign(R.Offers.size(), 0);
+	const std::vector<std::int32_t> RulesBefore = std::move(EarnSource);
+	OfferSource.clear();
+	EarnSource.clear();
+	for (const OfferDef& O : R.Source().Offers)
+	{
+		OfferSource.push_back(Money.Source(O.Id));
+	}
+	for (const EarnDef& E : R.Source().Earnings)
+	{
+		EarnSource.push_back(Money.Source(E.Id));
+	}
+	Live.Buyers.assign(Players.size(), R.NewBuyer());
+	for (std::size_t Who = 0; Who < Players.size(); ++Who)
+	{
+		Live.Buyers[Who].bActive = Who < Before.size() && Before[Who].bActive;
+		Live.Players += Live.Buyers[Who].bActive;
+	}
+	const std::size_t Remembered = std::size_t(R.Source().Settings.RememberedTargets);
+	if (EarnSource != RulesBefore || Targets.Capacity() != Remembered)
+	{
+		Targets.Reset(Remembered, R.EarnAmounts.size());
+	}
+	Money.SetMostPoints(R.Source().Settings.MostPoints);
+}
+
+/** Values are clamped to what the definition allows: a file is not to be trusted. */
+void Economy::Install(const Saved& From, bool bSameMatch, std::vector<std::string>& Notes)
+{
+	const Definition& Def = R.Source();
+	const auto Locate = [&Notes](const char* Kind, std::int32_t Index, const std::string& Name)
+	{
+		if (Index < 0)
+		{
+			Notes.push_back(std::string(Kind) + " '" + Name + "' no longer exists");
+		}
+		return Index;
+	};
+	Events Ignored;
+	PrepareTables();
+	Dice.State = From.Dice;
+	Live.Round = std::max(From.Round, 1);
+	for (const Saved::Timed& V : From.Variables)
+	{
+		if (const std::int32_t N = Locate("variable", R.Find(Reading::Variable, V.Name), V.Name); N >= 0)
+		{
+			R.SetVariable(Live, N, V.Value, V.Left >= 0 ? Clock + std::max(Seconds(V.Left), 1e-3) : 0, Ignored);
+		}
+	}
+	for (const Saved::Named& D : From.Doors)
+	{
+		if (const std::int32_t N = Locate("door", R.Find(Reading::Open, D.Name), D.Name); N >= 0 && D.Value)
+		{
+			R.OpenDoor(Live, N, Ignored);
+		}
+	}
+	for (const Saved::SavedOffer& O : From.Offers)
+	{
+		if (const std::int32_t N = Locate("offer", R.Find(Reading::Bought, O.Name), O.Name); N >= 0)
+		{
+			Live.TeamBought[std::size_t(N)] = Whole(O.Bought, 1'000'000'000);
+			Live.Stock[std::size_t(N)] = std::min(O.Stock, Def.Offers[std::size_t(N)].Stock);
+			TeamReadyAt[std::size_t(N)] = Clock + Seconds(O.Cooldown);
+		}
+	}
+
+	std::vector<std::int32_t> SlotOf;
+	if (!bSameMatch)
+	{
+		for (std::int32_t N = 0; N < std::int32_t(Players.size()); ++N)
+		{
+			const std::string Key = Players[std::size_t(N)].Key;
+			const bool bActive = Live.Buyers[std::size_t(N)].bActive;
+			const std::uint32_t Last = Players[std::size_t(N)].LastRequest;
+			const std::array<Answered, RememberedRequests> Answers = Players[std::size_t(N)].Answers;
+			Reset(N);
+			Players[std::size_t(N)].Key = Key;
+			// Their connection goes on, so requests that are still on the way must be recognized.
+			Players[std::size_t(N)].LastRequest = Last;
+			Players[std::size_t(N)].Answers = Answers;
+			Live.Buyers[std::size_t(N)].bActive = bActive;
+			Money.Set(N, Def.Settings.StartingPoints, 0, {Reason::Restored, -1, 0, Clock});
+		}
+	}
+	for (std::size_t Index = 0; Index < From.Players.size(); ++Index)
+	{
+		const Saved::SavedPlayer& In = From.Players[Index];
+		std::int32_t Who = bSameMatch ? std::int32_t(Index) : -1;
+		for (std::size_t N = 0; N < Players.size() && !bSameMatch; ++N)
+		{
+			Who = Players[N].Key == In.Key ? std::int32_t(N) : Who;
+		}
+		if (Who < 0)
+		{
+			Who = In.Key.empty() ? -1 : NewSlot();
+			if (Who < 0)
+			{
+				Notes.push_back("no room for player '" + In.Key + "'");
+				SlotOf.push_back(-1);
+				continue;
+			}
+			std::replace(SlotOf.begin(), SlotOf.end(), Who, -1); // more saved players than fit: the first ones lose
+			Reset(Who);
+			Players[std::size_t(Who)].Key = In.Key;
+			Players[std::size_t(Who)].LastRequest = In.LastRequest;
+			Players[std::size_t(Who)].LeftAt = Clock;
+		}
+		SlotOf.push_back(Who);
+		Player& P = Players[std::size_t(Who)];
+		Buyer& B = Live.Buyers[std::size_t(Who)];
+		P.OfferReadyAt.assign(R.Offers.size(), 0);
+		P.EarnedThisRound.assign(R.EarnAmounts.size(), 0);
+		P.EarnReadyAt.assign(R.EarnAmounts.size(), 0);
+		P.Dry.assign(R.Boxes.size(), 0);
+		std::fill(B.Items.begin(), B.Items.end(), Holding()); // whatever new players get was theirs before
+		for (const Saved::SavedItem& I : In.Items)
+		{
+			if (const std::int32_t N = Locate("item", R.Find(Reading::Owned, I.Name), I.Name); N >= 0 && I.Count > 0)
+			{
+				B.Items[std::size_t(N)] = {Whole(I.Count, R.Items[std::size_t(N)].Most),
+					std::max(Whole(I.Level, Def.Items[std::size_t(N)].HighestLevel), 1), 0, I.Order};
+				Live.LastOrder = std::max(Live.LastOrder, I.Order);
+			}
+		}
+		const std::int32_t Held = R.Find(Reading::Owned, In.Held);
+		B.Held = Held >= 0 && B.Items[std::size_t(Held)].Count > 0 ? Held : -1;
+		R.Refit(Live, Who, Ignored);
+		for (const Saved::Named& O : In.Bought)
+		{
+			if (const std::int32_t N = R.Find(Reading::Bought, O.Name); N >= 0)
+			{
+				B.Bought[std::size_t(N)] = Whole(O.Value, 1'000'000'000);
+			}
+		}
+		for (const Saved::Timed& O : In.Cooldowns)
+		{
+			if (const std::int32_t N = R.Find(Reading::Bought, O.Name); N >= 0)
+			{
+				P.OfferReadyAt[std::size_t(N)] = Clock + Seconds(O.Left);
+			}
+		}
+		for (const Saved::Named& E : In.Earned)
+		{
+			if (const std::int32_t N = R.FindEarning(E.Name); N >= 0)
+			{
+				P.EarnedThisRound[std::size_t(N)] = Whole(E.Value, HighestPoints);
+			}
+		}
+		for (const Saved::Timed& E : In.EarnCooldowns)
+		{
+			if (const std::int32_t N = R.FindEarning(E.Name); N >= 0)
+			{
+				P.EarnReadyAt[std::size_t(N)] = Clock + Seconds(E.Left);
+			}
+		}
+		for (const Saved::Named& D : In.Dry)
+		{
+			if (const std::int32_t N = R.FindBox(D.Name); N >= 0)
+			{
+				P.Dry[std::size_t(N)] = Whole(D.Value, 1'000'000);
+			}
+		}
+		if (!bSameMatch)
+		{
+			Money.Set(Who, std::min(std::max<Points>(In.Balance, 0), Def.Settings.MostPoints), 0, {Reason::Restored, -1, 0, Clock});
+		}
+	}
+
+	std::vector<Points> Kept(Players.size());
+	for (const Saved::Part& Part : From.Parts)
+	{
+		const std::int32_t Who = Part.Player < SlotOf.size() ? SlotOf[Part.Player] : -1;
+		const std::int32_t N = R.Find(Reading::Bought, Part.Offer);
+		if (Who < 0 || Part.Paid <= 0 || Part.Paid > HighestPoints)
+		{
+			continue;
+		}
+		// A saved player is not connected, so their part goes back to them like when anyone leaves.
+		const bool bKeep = N >= 0 && Def.Offers[std::size_t(N)].bShared && IsActive(Who);
+		if (!bSameMatch)
+		{
+			Money.Credit(Who, Part.Paid, {Reason::Restored, -1, 0, Clock});
+		}
+		else if (!bKeep)
+		{
+			Money.Release(Who, Part.Paid, {Reason::Withdrawal, Money.Source(Part.Offer), 0, Clock});
+		}
+		if (bKeep && (bSameMatch || Money.Hold(Who, Part.Paid, {Reason::Contribution, OfferSource[std::size_t(N)], 0, Clock})))
+		{
+			Shared[std::size_t(N)].Parts.push_back({Who, Part.Paid});
+		}
+	}
+
+	for (const Saved::SavedBox& In : From.Boxes)
+	{
+		const std::int32_t N = Locate("box", R.FindBox(In.Name), In.Name);
+		if (N < 0)
+		{
+			continue;
+		}
+		BoxState& B = Boxes[std::size_t(N)];
+		const std::vector<BoxPlaceDef>& Places = Def.Boxes[std::size_t(N)].Places;
+		const auto PlaceOf = [&Places](const std::string& Name)
+		{
+			const auto Found = std::find_if(Places.begin(), Places.end(), [&Name](const BoxPlaceDef& P) { return P.Id == Name; });
+			return Found == Places.end() ? 0 : std::int32_t(Found - Places.begin());
+		};
+		B.Place = B.NextPlace = PlaceOf(In.Place);
+		B.RollsHere = Whole(In.RollsHere, 1'000'000'000);
+		const std::int32_t Owner = In.Owner < SlotOf.size() ? SlotOf[In.Owner] : -1;
+		const std::int32_t Item = R.Find(Reading::Owned, In.Item);
+		if (In.Phase == std::uint8_t(BoxPhase::Moving))
+		{
+			B.Phase = BoxPhase::Moving;
+			B.NextPlace = PlaceOf(In.NextPlace);
+			B.EndsAt = Clock + Seconds(In.EndLeft);
+		}
+		else if (In.Phase == std::uint8_t(BoxPhase::Rolled) && Owner >= 0 && Item >= 0)
+		{
+			B.Phase = BoxPhase::Rolled;
+			B.Item = Item;
+			B.Owner = Owner;
+			B.TakeFrom = Clock + Seconds(In.TakeLeft);
+			B.TeamFrom = std::max(B.TakeFrom, IsActive(Owner) ? Clock + Seconds(In.TeamLeft) : B.TakeFrom);
+			B.EndsAt = std::max(B.TeamFrom, Clock + Seconds(In.EndLeft));
+			++Live.Buyers[std::size_t(Owner)].Items[std::size_t(Item)].Reserved;
+		}
+	}
+	++Changes;
+}
+
+bool Economy::Configure(const Definition& New, std::vector<std::string>& Problems)
+{
+	Rules Compiled;
+	if (!Compiled.Compile(New, Problems))
+	{
+		return false;
+	}
+	const Saved Before = Collect();
+	const bool bFirst = R.Items.empty() && R.Offers.empty() && Players.empty();
+	Original = New;
+	R = std::move(Compiled);
+	std::vector<std::string> Notes;
+	if (bFirst)
+	{
+		PrepareTables();
+		++Changes;
+	}
+	else
+	{
+		Install(Before, true, Notes);
+		ReturnUnsellable();
+	}
+	return true;
+}
+
+bool Economy::Extend(const Definition& More, std::vector<std::string>& Problems)
+{
+	Definition All = Original;
+	const auto Append = [](auto& To, const auto& From) { To.insert(To.end(), From.begin(), From.end()); };
+	Append(All.Variables, More.Variables);
+	Append(All.Zones, More.Zones);
+	Append(All.Doors, More.Doors);
+	Append(All.Stats, More.Stats);
+	Append(All.Slots, More.Slots);
+	Append(All.Items, More.Items);
+	Append(All.Offers, More.Offers);
+	Append(All.Boxes, More.Boxes);
+	Append(All.Earnings, More.Earnings);
+	return Configure(All, Problems);
+}
+
+std::vector<std::uint8_t> Economy::Save() const
+{
+	Writer W;
+	W(Magic);
+	W(FormatVersion);
+	const Saved S = Collect();
+	Transfer(W, S);
+	W(Digest(W.Bytes.data(), W.Bytes.size()));
+	return std::move(W.Bytes);
+}
+
+bool Economy::Restore(const std::vector<std::uint8_t>& Bytes, double Now, std::vector<std::string>& Notes)
+{
+	if (Bytes.size() < 16)
+	{
+		Notes.push_back("the save is empty or cut off");
+		return false;
+	}
+	const std::size_t Body = Bytes.size() - 8;
+	Reader Tail(Bytes.data() + Body, 8);
+	Reader Data(Bytes.data(), Body);
+	if (Data.Number(4) != Magic || Data.Number(4) != FormatVersion || Tail.Number(8) != Digest(Bytes.data(), Body))
+	{
+		Notes.push_back("the save is damaged or of another version");
+		return false;
+	}
+	Saved S;
+	Transfer(Data, S);
+	if (!Data.IsFinished())
+	{
+		Notes.push_back("the save is damaged");
+		return false;
+	}
+	Advance(Now);
+	Install(S, false, Notes);
+	ReturnUnsellable();
+	return true;
+}
+}
