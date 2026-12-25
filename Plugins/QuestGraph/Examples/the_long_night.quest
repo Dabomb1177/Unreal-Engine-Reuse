@@ -1,0 +1,171 @@
+# The hidden main quest of a round based zombies map, for one to four players, and a small side quest.
+# `questcheck` passes this file: whatever players, zombies, chance and timers do, nobody can get stuck.
+players 1..4
+
+# ---- What the game reports. Quests can read these facts but not change them.
+world fact round "the round": 1..50 only rises
+world fact power "the power is on": bool only rises
+world fact doctor_alive "Doctor Weiss is alive": bool = true only falls
+world player fact zone "the zone": outside | altar | lab | roof
+world player fact down "is down": bool
+
+# ---- What the quest remembers.
+player fact holds "the item in hand": nothing | fuse | sample
+fact fuse "the fuse": in_cellar | carried | used
+fact sample "the sample": in_lab | carried | used
+secret fact code: red | green | blue
+fact dial: red | green | blue
+
+# ---- What players can do. The condition says when the game offers it.
+event take_fuse "pick up the fuse in the cellar" if fuse == in_cellar and player.holds == nothing
+event use_panel "use the electrical panel in the lab"
+event talk_to_doctor "talk to Doctor Weiss" if doctor_alive
+event read_diary "read the diary on the doctor's desk"
+event take_sample "take the blood sample from the lab fridge" if sample == in_lab and player.holds == nothing
+event put_down "put down what you carry"
+event pour_sample "pour the sample into the altar bowl"
+event kill_zombie "kill a zombie"
+event look_through_telescope "look through the telescope on the roof"
+event dial_red "turn the dial to red"
+event dial_green "turn the dial to green"
+event dial_blue "turn the dial to blue"
+event pull_lever "pull the lever next to the dial"
+event kneel "kneel at the altar"
+event take_roof_crystal "take the crystal on the roof"
+event take_lab_crystal "take the crystal in the lab"
+event take_well_crystal "take the crystal in the well"
+event ring_bell "ring the bell"
+event seal_gate "seal the gate with the crystals"
+event open_gate "open the gate with the crystals"
+event board_truck "get into the truck"
+event find_bear "find a toy bear"
+event build_shield "build the shield at the workbench"
+world event boss_killed "the Warden falls"
+world event round_started "a new round starts"
+
+# ---- Things that are carried return to their place when they are put down or the player leaves.
+rule on take_fuse do player.holds = fuse, fuse = carried
+rule on take_sample do player.holds = sample, sample = carried
+rule on put_down or player_left if player.holds == fuse do player.holds = nothing, fuse = in_cellar
+rule on put_down or player_left if player.holds == sample do player.holds = nothing, sample = in_lab
+rule on dial_red do dial = red
+rule on dial_green do dial = green
+rule on dial_blue do dial = blue
+
+quest the_long_night "The Long Night"
+  start when power
+  reward trophy to everyone
+
+  step find_fuse "Find the missing fuse"
+    when fuse != in_cellar
+    hint "The laboratory is dark although the power is on."
+    hint "Spare parts are kept in the cellar."
+
+  step repair_panel "Repair the panel in the laboratory"
+    after find_fuse
+    on use_panel if player.holds == fuse
+    do player.holds = nothing, fuse = used
+    reward points 500 to player
+
+  step ask_doctor "Ask Doctor Weiss about the altar"
+    after repair_panel
+    on talk_to_doctor
+    hint "Somebody in the laboratory knows more."
+
+  step read_notes "Find out what the doctor knew"
+    instead of ask_doctor when not doctor_alive
+    on read_diary
+    hint "The doctor wrote everything down."
+
+  step offer_sample "Bring the sample to the altar"
+    after ask_doctor
+    on pour_sample if player.holds == sample and player.zone == altar
+    do player.holds = nothing, sample = used
+    reward points 500 to player
+
+  step feed_altar "Feed the altar"
+    after offer_sample
+    on kill_zombie 30 times if player.zone == altar
+    hint "The altar wants what the horde has."
+
+  step see_code "Look for a sign in the sky"
+    hidden
+    after feed_altar
+    on look_through_telescope
+    do code = random
+    hint "The altar points at the roof."
+
+  step enter_code "Set the dial to the color of the star"
+    after see_code
+    on pull_lever if dial == code
+    fail on pull_lever if dial != code
+    failure retry
+    hint "The telescope shows the color."
+
+  step kneel_together "Kneel at the altar together"
+    after enter_code
+    on kneel by 3 or all players within 10s if player.zone == altar
+    hint "One voice is not enough."
+
+  step hold_altar "Hold the altar for 45 seconds"
+    after kneel_together
+    only if any(player.zone == altar and not player.down)
+    wait 45s
+    reward points 1000
+
+  step roof_crystal "Take the crystal on the roof"
+    after hold_altar
+    on take_roof_crystal
+
+  step lab_crystal "Take the crystal in the laboratory"
+    after hold_altar
+    on take_lab_crystal
+
+  step well_crystal "Take the crystal in the well"
+    after hold_altar
+    on take_well_crystal
+
+  step summon_warden "Ring the bell"
+    after roof_crystal, lab_crystal, well_crystal
+    on ring_bell
+
+  step fight_warden "Defeat the Warden"
+    after summon_warden
+    on boss_killed
+    limit 4m
+    fail when all(player.down)
+    failure retry from summon_warden
+    reward points 2000
+
+  step seal "Seal the gate"
+    after fight_warden
+    choice ending
+    on seal_gate
+    reward ending_dawn to everyone
+
+  step open "Open the gate"
+    after fight_warden
+    choice ending
+    on open_gate
+    reward ending_dusk to everyone
+
+  step escape "Everyone into the truck"
+    after seal or open
+    on board_truck by all players
+
+  step bears "Find the three toy bears"
+    optional
+    hidden
+    on find_bear 3 times
+    reward secret_song to everyone
+
+# Offered again in every fifth round and later, as often as the players like.
+quest shield "Build the shield"
+  start on round_started if round >= 5
+  repeatable
+
+  step build "Build the shield at the workbench"
+    on build_shield
+    limit 3m
+    failure ends quest
+    reward shield to player
