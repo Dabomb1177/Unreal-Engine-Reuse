@@ -90,9 +90,25 @@ const PoseHistory::Target* PoseHistory::Find(TargetHandle Handle) const
 			&& Targets[Handle.Slot].Generation == Handle.Generation ? &Targets[Handle.Slot] : nullptr;
 }
 
+bool PoseHistory::AreUsable(std::span<const Segment> Pose)
+{
+	return std::all_of(Pose.begin(), Pose.end(), [](const Segment& S) { return IsUsable(S.A) && IsUsable(S.B); });
+}
+
+void PoseHistory::AssignShapes(Target& T, std::span<const ShapeInfo> Shapes)
+{
+	T.Shapes.assign(Shapes.begin(), Shapes.end());
+	for (ShapeInfo& Shape : T.Shapes)
+	{
+		Shape.Radius = Bounded(Shape.Radius, 0.1, 1000);
+		Shape.DamageScale = Bounded(Shape.DamageScale, 0, 1000);
+	}
+	T.Lines.resize(Capacity * Shapes.size());
+}
+
 TargetHandle PoseHistory::Add(std::span<const ShapeInfo> Shapes)
 {
-	if (Shapes.empty() || Shapes.size() > MostShapes || (Free.empty() && Targets.size() >= Config.MostTargets))
+	if (!AreUsable(Shapes) || (Free.empty() && Targets.size() >= Config.MostTargets))
 	{
 		return {};
 	}
@@ -108,14 +124,8 @@ TargetHandle PoseHistory::Add(std::span<const ShapeInfo> Shapes)
 		Free.pop_back();
 	}
 	Target& T = Targets[Slot];
-	T.Shapes.assign(Shapes.begin(), Shapes.end());
-	for (ShapeInfo& Shape : T.Shapes)
-	{
-		Shape.Radius = Bounded(Shape.Radius, 0.1, 1000);
-		Shape.DamageScale = Bounded(Shape.DamageScale, 0, 1000);
-	}
+	AssignShapes(T, Shapes);
 	T.Frames.resize(Capacity);
-	T.Lines.resize(Capacity * Shapes.size());
 	T.First = T.Count = T.UntilRefit = 0;
 	T.EndTime = std::numeric_limits<double>::infinity();
 	T.CoverGrace = std::numeric_limits<double>::infinity();
@@ -136,6 +146,43 @@ void PoseHistory::Configure(TargetHandle Handle, std::uint8_t Team, double Cover
 	}
 }
 
+bool PoseHistory::SetShapes(TargetHandle Handle, std::span<const ShapeInfo> Shapes, std::span<const Segment> Pose)
+{
+	if (!IsAlive(Handle) || !AreUsable(Shapes) || Pose.size() != Shapes.size() || !AreUsable(Pose))
+	{
+		return false;
+	}
+	Target& T = Targets[Handle.Slot];
+	AssignShapes(T, Shapes);
+	for (std::uint32_t I = 0; I < T.Count; ++I)
+	{
+		T.Frames[RingIndex(T, I)].Reach = StorePose(T, RingIndex(T, I), Pose);
+	}
+	if (T.Count)
+	{
+		Refit(Handle.Slot);
+		UpdateBound(Handle.Slot);
+	}
+	return true;
+}
+
+float PoseHistory::StorePose(Target& T, std::uint32_t Index, std::span<const Segment> Pose)
+{
+	double FarthestSquared = 0;
+	double Thickest = 0;
+	for (std::size_t I = 0; I < Pose.size(); ++I)
+	{
+		PackedSegment& Line = T.Lines[Index * Pose.size() + I];
+		Pack(Pose[I].A, Line.A);
+		Pack(Pose[I].B, Line.B);
+		const Vec3 A = Unpack(Line.A, Line.A, 0);
+		const Vec3 B = Unpack(Line.B, Line.B, 0);
+		FarthestSquared = std::max({FarthestSquared, Dot(A, A), Dot(B, B)});
+		Thickest = std::max(Thickest, T.Shapes[I].Radius);
+	}
+	return float(std::sqrt(FarthestSquared) + Thickest + 0.1); // rounding
+}
+
 bool PoseHistory::Record(TargetHandle Handle, double Time, const Transform& Root, std::span<const Segment> Shapes,
 	bool bTeleported)
 {
@@ -149,7 +196,7 @@ bool PoseHistory::Record(TargetHandle Handle, double Time, const Transform& Root
 	if (T.EndTime < std::numeric_limits<double>::infinity() || Shapes.size() != T.Shapes.size() || !IsUsable(Time)
 		|| !IsUsable(P) || std::max({std::fabs(P.X), std::fabs(P.Y), std::fabs(P.Z)}) > FarthestRoot
 		|| !IsUsable(Q.X) || !IsUsable(Q.Y) || !IsUsable(Q.Z) || !IsUsable(Q.W)
-		|| !std::all_of(Shapes.begin(), Shapes.end(), [](const Segment& S) { return IsUsable(S.A) && IsUsable(S.B); })
+		|| !AreUsable(Shapes)
 		|| (T.Count && Time < FrameAt(T, T.Count - 1).Time))
 	{
 		return false;
@@ -167,16 +214,19 @@ bool PoseHistory::Record(TargetHandle Handle, double Time, const Transform& Root
 		Sample.Rotation[Out] = std::int16_t(std::lround(Value * 32767));
 	}
 
-	// The newest sample is replaced until it is far enough from the one before it. The latest state is
-	// therefore always known, and a high tick rate cannot shorten the memory.
+	// The newest sample is replaced until one is due. The latest state is therefore always known, and a
+	// high tick rate cannot shorten the memory. Ticks come a little early or late: without the slack every
+	// other sample would be lost at a tick rate equal to the sample rate.
+	const double Interval = 1 / Config.SamplesPerSecond;
+	const double Slack = Interval / 4;
 	bool bReplace = false;
 	if (T.Count)
 	{
 		const Frame& Newest = FrameAt(T, T.Count - 1);
 		const Vec3 Last = RootOf(T, {T.Count - 1, T.Count - 1, 0}).Position;
-		const double Slack = 100;
+		constexpr double AnyStep = 100;
 		Sample.bJumped = bTeleported
-			|| DistanceBetween(Last, P) > Slack + Config.TeleportSpeed * (Time - Newest.Time);
+			|| DistanceBetween(Last, P) > AnyStep + Config.TeleportSpeed * (Time - Newest.Time);
 		if (Time == Newest.Time)
 		{
 			bReplace = true;
@@ -184,11 +234,13 @@ bool PoseHistory::Record(TargetHandle Handle, double Time, const Transform& Root
 		}
 		else if (T.Count > 1 && !Sample.bJumped && !Newest.bJumped)
 		{
-			bReplace = Newest.Time - FrameAt(T, T.Count - 2).Time < 0.999 / Config.SamplesPerSecond;
+			bReplace = Newest.Time < T.Due - Slack;
 		}
 	}
 	if (!bReplace)
 	{
+		const double Kept = T.Count ? FrameAt(T, T.Count - 1).Time : Time;
+		T.Due = std::clamp(T.Due, Kept - Slack, Kept + Slack) + Interval;
 		if (T.Count == Capacity)
 		{
 			T.First = (T.First + 1) % Capacity;
@@ -201,19 +253,7 @@ bool PoseHistory::Record(TargetHandle Handle, double Time, const Transform& Root
 	}
 
 	const std::uint32_t Index = RingIndex(T, T.Count - 1);
-	double FarthestSquared = 0;
-	double Thickest = 0;
-	for (std::size_t I = 0; I < Shapes.size(); ++I)
-	{
-		PackedSegment& Line = T.Lines[Index * T.Shapes.size() + I];
-		Pack(Shapes[I].A, Line.A);
-		Pack(Shapes[I].B, Line.B);
-		const Vec3 A = Unpack(Line.A, Line.A, 0);
-		const Vec3 B = Unpack(Line.B, Line.B, 0);
-		FarthestSquared = std::max({FarthestSquared, Dot(A, A), Dot(B, B)});
-		Thickest = std::max(Thickest, T.Shapes[I].Radius);
-	}
-	Sample.Reach = float(std::sqrt(FarthestSquared) + Thickest + 0.1); // rounding
+	Sample.Reach = StorePose(T, Index, Shapes);
 	T.Frames[Index] = Sample;
 
 	// Grow the bound with every sample and fit it again once the ring has been replaced.
@@ -228,8 +268,14 @@ bool PoseHistory::Record(TargetHandle Handle, double Time, const Transform& Root
 		T.High = {std::max(T.High.X, P.X), std::max(T.High.Y, P.Y), std::max(T.High.Z, P.Z)};
 		T.Reach = std::max(T.Reach, double(Sample.Reach));
 	}
-	Bounds[Handle.Slot] = {(T.Low + T.High) * 0.5, LengthOf(T.High - T.Low) * 0.5 + T.Reach + 0.1};
+	UpdateBound(Handle.Slot);
 	return true;
+}
+
+void PoseHistory::UpdateBound(std::uint32_t Slot)
+{
+	const Target& T = Targets[Slot];
+	Bounds[Slot] = {(T.Low + T.High) * 0.5, LengthOf(T.High - T.Low) * 0.5 + T.Reach + 0.1};
 }
 
 void PoseHistory::Refit(std::uint32_t Slot)
@@ -326,7 +372,7 @@ std::uint32_t PoseHistory::TraceRay(double Time, const Vec3& Origin, const Vec3&
 	double Radius, const Leniency& Lenient, std::vector<Hit>& Out) const
 {
 	std::uint32_t Tested = 0;
-	const double Widest = Radius + Lenient.Distance;
+	const double Widest = Radius + Lenient.Distance + LengthOf(Lenient.Offset);
 	const auto IsNear = [&](const Vec3& Centre, double Reach)
 	{
 		const Vec3 To = Centre - Origin;
@@ -354,8 +400,9 @@ std::uint32_t PoseHistory::TraceRay(double Time, const Vec3& Origin, const Vec3&
 		Segment Lines[MostShapes];
 		LinesOf(T, When, Lines);
 		const bool bLenient = Lenient.Target == TargetHandle{Slot, T.Generation};
+		const Vec3 From = bLenient ? Origin - Lenient.Offset : Origin;
 		Hit Found;
-		if (PickShape(T.Shapes, Lines, Root.ToLocal(Origin), Unrotate(Root.Rotation, Direction), Length, Radius,
+		if (PickShape(T.Shapes, Lines, Root.ToLocal(From), Unrotate(Root.Rotation, Direction), Length, Radius,
 				bLenient ? Lenient.Distance : 0, bLenient ? Lenient.Shape : NoShape, Found.Shape, Found.Distance))
 		{
 			const ShapeInfo& Shape = T.Shapes[Found.Shape];
@@ -364,7 +411,7 @@ std::uint32_t PoseHistory::TraceRay(double Time, const Vec3& Origin, const Vec3&
 			Found.DamageScale = Shape.DamageScale;
 			Found.bEnded = T.EndTime < std::numeric_limits<double>::infinity();
 			Found.Time = Time;
-			Found.Point = Origin + Direction * Found.Distance;
+			Found.Point = From + Direction * Found.Distance;
 			const Segment World{Root.ToWorld(Lines[Found.Shape].A), Root.ToWorld(Lines[Found.Shape].B)};
 			Found.Normal = Normalized(Found.Point - ClosestOnSegment(World, Found.Point), Direction * -1);
 			Out.push_back(Found);
@@ -376,15 +423,15 @@ std::uint32_t PoseHistory::TraceRay(double Time, const Vec3& Origin, const Vec3&
 std::uint32_t PoseHistory::Sweep(double T0, double T1, const MovingCapsule& Mover, const Leniency& Lenient,
 	std::vector<Hit>& Out) const
 {
-	const Vec3 Middle = (Mover.Start.A + Mover.Start.B + Mover.End.A + Mover.End.B) * 0.25;
-	const double Reach = Mover.Radius + std::max(
-		{DistanceBetween(Middle, Mover.Start.A), DistanceBetween(Middle, Mover.Start.B),
-			DistanceBetween(Middle, Mover.End.A), DistanceBetween(Middle, Mover.End.B)});
+	// The middle of the mover follows this line, and the rest of it stays within Reach of that.
+	const Segment Middle{(Mover.Start.A + Mover.Start.B) * 0.5, (Mover.End.A + Mover.End.B) * 0.5};
+	const double Reach = Mover.Radius + Lenient.Distance + LengthOf(Lenient.Offset)
+		+ 0.5 * std::max(DistanceBetween(Mover.Start.A, Mover.Start.B), DistanceBetween(Mover.End.A, Mover.End.B));
 	std::uint32_t Tested = 0;
 	for (std::uint32_t Slot = 0; Slot < Bounds.size(); ++Slot)
 	{
 		const Bound& Around = Bounds[Slot];
-		if (Around.Radius < 0 || DistanceBetween(Around.Centre, Middle) > Around.Radius + Reach + Lenient.Distance)
+		if (Around.Radius < 0 || DistanceBetween(Around.Centre, ClosestOnSegment(Middle, Around.Centre)) > Around.Radius + Reach)
 		{
 			continue;
 		}
@@ -408,15 +455,19 @@ std::uint32_t PoseHistory::Sweep(double T0, double T1, const MovingCapsule& Move
 			}
 		}
 		++Tested;
-		const Transform RootA = RootOf(T, Before);
-		const Transform RootB = RootOf(T, After);
+		const bool bLenient = Lenient.Target == TargetHandle{Slot, T.Generation};
+		const Vec3 Offset = bLenient ? Lenient.Offset : Vec3{};
+		Transform RootA = RootOf(T, Before);
+		Transform RootB = RootOf(T, After);
+		RootA.Position = RootA.Position + Offset;
+		RootB.Position = RootB.Position + Offset;
 		Segment LinesA[MostShapes];
 		Segment LinesB[MostShapes];
 		LinesOf(T, Before, LinesA);
 		LinesOf(T, After, LinesB);
 		const auto World = [](const Transform& Root, const Segment& Line) { return Segment{Root.ToWorld(Line.A), Root.ToWorld(Line.B)}; };
 
-		const double Extra = Lenient.Target == TargetHandle{Slot, T.Generation} ? Lenient.Distance : 0;
+		const double Extra = bLenient ? Lenient.Distance : 0;
 		std::uint8_t Best = NoShape;
 		double First = 2;
 		for (std::size_t I = 0; I < T.Shapes.size(); ++I)
@@ -448,7 +499,7 @@ std::uint32_t PoseHistory::Sweep(double T0, double T1, const MovingCapsule& Move
 			}
 			const Vec3 OnBody = ClosestOnSegment(Body, OnMover);
 			Found.Normal = Normalized(OnMover - OnBody, {0, 0, 1});
-			Found.Point = OnBody + Found.Normal * std::min(T.Shapes[Best].Radius, DistanceBetween(OnMover, OnBody));
+			Found.Point = OnBody + Found.Normal * std::min(T.Shapes[Best].Radius, DistanceBetween(OnMover, OnBody)) - Offset;
 			Out.push_back(Found);
 		}
 	}
@@ -498,6 +549,39 @@ double PoseHistory::MomentSeenAt(TargetHandle Handle, const Vec3& Seen, double L
 		Consider(std::clamp(Start + (Stop - Start) * std::clamp(Along, 0.0, 1.0), Low, High));
 	}
 	return Best;
+}
+
+Vec3 PoseHistory::Overshoot(TargetHandle Handle, const Vec3& Seen, double Time, double Window, double Most) const
+{
+	const Target* T = Find(Handle);
+	Moment When;
+	if (!T || !IsUsable(Seen) || !Locate(*T, Time, When))
+	{
+		return {};
+	}
+	const Vec3 There = RootOf(*T, When).Position;
+	Vec3 Best = There;
+	double Away = DistanceBetween(There, Seen);
+	// For every sample that can have been the last news: from there straight on until Time.
+	for (std::uint32_t I = When.Before; I > 0; --I)
+	{
+		const Frame& News = FrameAt(*T, I);
+		if (News.bJumped || News.Time < Time - Window)
+		{
+			break;
+		}
+		const Vec3 At = RootOf(*T, {I, I, 0}).Position;
+		const Vec3 Step = At - RootOf(*T, {I - 1, I - 1, 0}).Position;
+		const Vec3 Drawn = At + Step * ((Time - News.Time) / (News.Time - FrameAt(*T, I - 1).Time));
+		const Vec3 Blended = ClosestOnSegment({There, Drawn}, Seen);
+		if (DistanceBetween(Blended, Seen) < Away)
+		{
+			Away = DistanceBetween(Blended, Seen);
+			Best = Blended;
+		}
+	}
+	const Vec3 Offset = Best - There;
+	return Offset * std::min(1.0, Most / std::max(LengthOf(Offset), 1e-9));
 }
 
 bool PoseHistory::RootAt(TargetHandle Handle, double Time, Transform& Out) const

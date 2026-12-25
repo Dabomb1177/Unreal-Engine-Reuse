@@ -18,7 +18,6 @@ using HitRewindConvert::ToUnreal;
 namespace
 {
 constexpr double SecondsBetweenStamps = 0.25;
-constexpr float DebugSeconds = 3.f;
 constexpr int32 MostWeapons = 255;
 }
 
@@ -53,16 +52,33 @@ void UHitRewindShooterComponent::BeginPlay()
 	}
 	if (UHitRewindSubsystem* Rewind = UHitRewindSubsystem::Get(this))
 	{
-		Rewind->Shooters.AddUnique(this);
+		Join(*Rewind);
 	}
+}
+
+void UHitRewindShooterComponent::Join(UHitRewindSubsystem& Rewind)
+{
+	if (UHitRewindSubsystem* Old = Home.Get())
+	{
+		Old->Shooters.Remove(this);
+	}
+	Home = &Rewind;
+	Rewind.Shooters.AddUnique(this);
+	// Another world may count its time from somewhere else.
+	Shooter.Restart();
+	Predictor.Restart();
+	Clock = {};
+	bStampPending = false;
+	NextStamp = 0;
 }
 
 void UHitRewindShooterComponent::EndPlay(const EEndPlayReason::Type Reason)
 {
-	if (UHitRewindSubsystem* Rewind = UHitRewindSubsystem::Get(this))
+	if (UHitRewindSubsystem* Rewind = Home.Get())
 	{
 		Rewind->Shooters.Remove(this);
 	}
+	Home = nullptr;
 	Super::EndPlay(Reason);
 }
 
@@ -121,13 +137,20 @@ bool UHitRewindShooterComponent::IsControlledHere() const
 	return Controller && Controller->IsLocalController();
 }
 
+bool UHitRewindShooterComponent::IsReady(int32 Weapon) const
+{
+	const UHitRewindSubsystem* Rewind = UHitRewindSubsystem::Get(this);
+	return Rewind && HasBegunPlay() && Weapons.IsValidIndex(Weapon) && Weapon < MostWeapons
+		&& Predictor.IsReady(Rewind->Now()) && MayFire() && GetAmmo(Weapon) != 0 && IsControlledHere();
+}
+
 bool UHitRewindShooterComponent::FireFromView(int32 Weapon)
 {
-	UHitRewindSubsystem* Rewind = UHitRewindSubsystem::Get(this);
-	if (!Rewind || !Weapons.IsValidIndex(Weapon))
+	if (!IsReady(Weapon)) // before looking for the aim point, which is not free
 	{
 		return false;
 	}
+	UHitRewindSubsystem* Rewind = UHitRewindSubsystem::Get(this);
 	FVector Eyes;
 	FRotator View;
 	FindBody()->GetActorEyesViewPoint(Eyes, View);
@@ -151,12 +174,11 @@ bool UHitRewindShooterComponent::FireFromView(int32 Weapon)
 
 bool UHitRewindShooterComponent::Fire(int32 Weapon, FVector Origin, FVector Direction)
 {
-	UHitRewindSubsystem* Rewind = UHitRewindSubsystem::Get(this);
-	if (!Rewind || !HasBegunPlay() || !Weapons.IsValidIndex(Weapon) || Weapon >= MostWeapons || !MayFire()
-		|| GetAmmo(Weapon) == 0 || !Direction.Normalize() || !IsControlledHere())
+	if (!IsReady(Weapon) || !Direction.Normalize())
 	{
 		return false;
 	}
+	UHitRewindSubsystem* Rewind = UHitRewindSubsystem::Get(this);
 	uint32 Number = 0;
 	reuse::hitrewind::Weapon Rate;
 	Rate.Interval = Weapons[Weapon].FireInterval;
@@ -178,7 +200,10 @@ bool UHitRewindShooterComponent::Fire(int32 Weapon, FVector Origin, FVector Dire
 	else
 	{
 		Unjudged.Add({Request.Number, Weapon});
-		Request.ViewTime = Clock.NewestSeen(Rewind->Now()) - GetDefault<UHitRewindSettings>()->InterpolationDelaySeconds;
+		if (Clock.IsReady())
+		{
+			Request.ViewTime = Clock.NewestSeen(Rewind->Now()) - GetDefault<UHitRewindSettings>()->InterpolationDelaySeconds;
+		}
 	}
 
 	FHitRewindShot Shot = Describe(Request.Number, Weapon, Origin, Direction, Predictor.SpreadIndex(Number));
@@ -205,6 +230,11 @@ void UHitRewindShooterComponent::ServerFire_Implementation(const FHitRewindReque
 
 void UHitRewindShooterComponent::ClientResult_Implementation(const FHitRewindResult& Result)
 {
+	if (Result.Verdict != EHitRewindVerdict::Accepted)
+	{
+		// It cost nothing, and State does not count a shot with a weapon the server does not know.
+		Unjudged.RemoveAll([&Result](const FUnjudged& Shot) { return Shot.Number == Result.Number; });
+	}
 	OnShotResult.Broadcast(Result);
 }
 
@@ -302,9 +332,17 @@ void UHitRewindShooterComponent::Update(double Now)
 		if (bStampPending)
 		{
 			bStampPending = false;
-			Clock.AddStamp(PendingStamp, PendingRoundTrip, Now);
+			Clock.AddStamp(PendingStamp, Now);
 		}
 		return;
+	}
+	AController* Controller = FindController();
+	if (Measured.Get() != Controller)
+	{
+		// A weapon changed hands, or a pawn its player. The new connection has its own delay.
+		Measured = Controller;
+		Shooter.Restart();
+		NextStamp = 0;
 	}
 	FVector Eyes;
 	FRotator View;
@@ -313,18 +351,16 @@ void UHitRewindShooterComponent::Update(double Now)
 	if (Now >= NextStamp && IsRemotePlayer())
 	{
 		NextStamp = Now + SecondsBetweenStamps;
-		const float RoundTrip = float(Shooter.Latency.RoundTrip(Now));
-		ClientStamp(Shooter.Latency.Stamp(Now), Now, RoundTrip);
+		ClientStamp(Shooter.Latency.Stamp(Now), Now);
 	}
 }
 
-void UHitRewindShooterComponent::ClientStamp_Implementation(uint8 Id, double ServerTime, float RoundTrip)
+void UHitRewindShooterComponent::ClientStamp_Implementation(uint8 Id, double ServerTime)
 {
 	ServerEcho(Id);
 	// Messages are read before the world's time moves on for this frame. What arrives together with
 	// them is drawn in this frame, so the stamp is taken in at the end of it.
 	PendingStamp = ServerTime;
-	PendingRoundTrip = RoundTrip;
 	bStampPending = true;
 }
 
@@ -367,6 +403,7 @@ void UHitRewindShooterComponent::ClientDebug_Implementation(const TArray<FHitRew
 	FVector_NetQuantize10 Origin, FVector_NetQuantize10 End)
 {
 #if ENABLE_DRAW_DEBUG
+	constexpr float DebugSeconds = 3.f;
 	const UWorld* World = GetWorld();
 	DrawDebugLine(World, Origin, End, FColor::Red, false, DebugSeconds);
 	for (const FHitRewindDebugShape& Shape : Tested)

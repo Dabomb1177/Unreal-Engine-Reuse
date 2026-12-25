@@ -353,6 +353,38 @@ TEST(ProjectilesCatchUpThenFly)
 	EXPECT(!S.Result.Flight.bFlying);
 }
 
+TEST(FastProjectilesDoNotTunnel)
+{
+	// 900 m/s is a rifle. They have to hit a hand as well as a chest, wherever a step happens to start.
+	for (const double Speed : {5000.0, 90000.0, 300000.0, 1000000.0})
+	{
+		Weapon Dart;
+		Dart.Kind = WeaponKind::Projectile;
+		Dart.Speed = Speed;
+		Dart.Range = 1e6;
+		Dice Random(11);
+		int Hits = 0;
+		for (int Case = 0; Case < 200; ++Case)
+		{
+			Range R(0);
+			const double Away = Random.Range(500, 3000);
+			const ShapeInfo Hand{5, 1, Limb};
+			const Segment Line{};
+			const TargetHandle Handle = R.History.Add({&Hand, 1});
+			R.History.Record(Handle, R.Now - 1, {{Away, Random.Range(-3, 3), 160 + Random.Range(-3, 3)}, {}}, {&Line, 1});
+			EXPECT_EQ(R.Fire(R.Aim({1000, 0, 160}, 0), Dart), Verdict::Accepted);
+			std::vector<ShotHit> Struck;
+			for (int I = 0; I < 40 && R.Result.Flight.bFlying; ++I)
+			{
+				R.Now += 1.0 / 30;
+				R.Judge.Advance(R.Result.Flight, R.Now, R.History, R.World, Struck);
+			}
+			Hits += int(Struck.size());
+		}
+		EXPECT_EQ(Hits, 200);
+	}
+}
+
 TEST(FireRateHoldsUnderAttack)
 {
 	Weapon Gun;
@@ -484,17 +516,82 @@ TEST(NobodyCanClaimAnArbitraryPast)
 	EXPECT_NEAR(Slow.Now - Slow.Result.Time, Defaults.MostRewind, 1e-9);
 }
 
+TEST(ShotsBeforeTheClockIsKnown)
+{
+	// The first stamp takes a moment to arrive. Until then the client cannot say what it sees, and the
+	// round trip is the best estimate, not the oldest moment allowed.
+	Range R(0.1);
+	ShotRequest Request = R.Aim({1000, 0, 120});
+	Request.ViewTime = 0;
+	EXPECT_EQ(R.Fire(Request), Verdict::Accepted);
+	EXPECT_NEAR(R.Now - R.Result.Time, 0.1, 1e-9);
+}
+
+TEST(AnotherWorldOrPlayerStartsAfresh)
+{
+	// The shooter lives on while the world and its clock are replaced: from far ahead, then from behind.
+	for (const double Later : {0.5, 5000.0})
+	{
+		Range R(0.3);
+		Weapon Slow;
+		Slow.Interval = 2;
+		R.By.SetAmmo(0, 5);
+		EXPECT_EQ(R.Fire(R.Aim({1000, 0, 120}, 0.3), Slow), Verdict::Accepted);
+		R.By.Restart();
+		R.Now = Later;
+		EXPECT_EQ(R.Fire(R.Aim({1000, 0, 120}, 0), Slow), Verdict::Accepted);
+		EXPECT_NEAR(R.Result.Time, Later, 1e-9);     // nothing is known about the new connection
+		EXPECT_EQ(R.By.GetAmmo(0), 3);               // what belongs to the weapon stays
+		EXPECT_EQ(R.By.LastSequence(), R.Sequence);
+		// Nor may it shoot from where it stood in the other world.
+		R.By.Restart();
+		R.By.RecordOrigin(Later, {5000, 0, 160});
+		EXPECT_EQ(R.Judge.Judge(R.By, Slow, R.Aim({1000, 0, 120}, 0), Later, R.History, R.World, R.Result), Verdict::OriginTooFar);
+	}
+}
+
+TEST(OvershootIsForRemoteShootersOnly)
+{
+	// The target turned 0.1 s before the moment on screen. A remote client may still draw it running on.
+	for (const bool bLocal : {false, true})
+	{
+		Range R(0);
+		R.By.bLocal = bLocal;
+		const double Turn = R.Now - 0.1;
+		const TargetHandle Handle = R.Walk([&](double T) { return Vec3{800, T < Turn ? 500 * (T - Turn) : 0, 0}; });
+		const Vec3 Drawn{800, 40, 0};
+		ShotRequest Request = R.Aim(Drawn + Vec3{0, 0, 120}, 0);
+		Request.Seen = {Handle, 0, 1, Drawn};
+		R.Fire(Request);
+		EXPECT_EQ(R.Result.Hits.size(), std::size_t(!bLocal));
+	}
+}
+
+TEST(LivingOffTheReserveIsReported)
+{
+	// A patient cheater fires slowly enough that the reserve for late packets covers every claim.
+	Range R(0.05);
+	for (int I = 0; I < 60; ++I)
+	{
+		R.Now += 3;
+		R.Fire(R.Aim({1000, 0, 120}, 0.45));
+	}
+	EXPECT(R.By.Report.Flags() & ShooterReport::ShiftsTime);
+}
+
 TEST(TimeOnTheScreenOnlyMovesForward)
 {
 	// Alternating between two moments would let a cheater shoot at whichever suits.
 	Range R(0.2);
+	Weapon Fast;
+	Fast.Interval = 0.03;
 	double Last = 0;
 	for (int I = 0; I < 50; ++I)
 	{
-		R.Fire(R.Aim({100, 0, 0}, I % 2 ? 0.24 : 0.16));
+		EXPECT_EQ(R.Fire(R.Aim({100, 0, 0}, I % 2 ? 0.24 : 0.18), Fast), Verdict::Accepted);
 		EXPECT(R.Result.Time >= Last);
 		Last = R.Result.Time;
-		R.Now += 0.12;
+		R.Now += 0.03;
 	}
 }
 

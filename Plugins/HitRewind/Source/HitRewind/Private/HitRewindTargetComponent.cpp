@@ -3,6 +3,7 @@
 #include "Components/CapsuleComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "GameFramework/Actor.h"
+#include "GameFramework/Character.h"
 #include "GameFramework/Pawn.h"
 #include "HitRewindConvert.h"
 #include "HitRewindSettings.h"
@@ -78,18 +79,31 @@ void UHitRewindTargetComponent::BeginPlay()
 	ResolveShapes();
 	if (UHitRewindSubsystem* Rewind = UHitRewindSubsystem::Get(this))
 	{
-		Rewind->Targets.AddUnique(this);
+		Join(*Rewind);
 	}
+}
+
+void UHitRewindTargetComponent::Join(UHitRewindSubsystem& Rewind)
+{
+	Stop();
+	Handle = {};
+	if (UHitRewindSubsystem* Old = Home.Get())
+	{
+		Old->Targets.Remove(this);
+	}
+	Home = &Rewind;
+	Rewind.Targets.AddUnique(this);
 	Start();
 }
 
 void UHitRewindTargetComponent::EndPlay(const EEndPlayReason::Type Reason)
 {
 	Stop();
-	if (UHitRewindSubsystem* Rewind = UHitRewindSubsystem::Get(this))
+	if (UHitRewindSubsystem* Rewind = Home.Get())
 	{
 		Rewind->Targets.Remove(this);
 	}
+	Home = nullptr;
 	Super::EndPlay(Reason);
 }
 
@@ -115,17 +129,27 @@ void UHitRewindTargetComponent::OnRep_Hittable()
 
 void UHitRewindTargetComponent::RefreshShapes()
 {
-	if (HasBegunPlay())
+	if (!HasBegunPlay())
 	{
+		return;
+	}
+	const USkeletalMeshComponent* const Before = Mesh.Get();
+	const bool bWasAnimated = bAnimated;
+	SetAnimatedOnServer(false);
+	ResolveShapes();
+	SetAnimatedOnServer(bWasAnimated);
+	UHitRewindSubsystem* Rewind = Home.Get();
+	if (Rewind && (Mesh.Get() != Before || !Rewind->ReshapeTarget(*this)))
+	{
+		// Its past was relative to something else.
 		Stop();
-		ResolveShapes();
 		Start();
 	}
 }
 
 void UHitRewindTargetComponent::Start()
 {
-	UHitRewindSubsystem* Rewind = UHitRewindSubsystem::Get(this);
+	UHitRewindSubsystem* Rewind = Home.Get();
 	if (Rewind && bHittable && !ActiveShapes.IsEmpty())
 	{
 		Rewind->AddTarget(*this);
@@ -135,7 +159,7 @@ void UHitRewindTargetComponent::Start()
 void UHitRewindTargetComponent::Stop()
 {
 	SetAnimatedOnServer(false);
-	if (UHitRewindSubsystem* Rewind = UHitRewindSubsystem::Get(this))
+	if (UHitRewindSubsystem* Rewind = Home.Get())
 	{
 		Rewind->History.End(Handle, Rewind->Now());
 	}
@@ -143,7 +167,8 @@ void UHitRewindTargetComponent::Stop()
 
 void UHitRewindTargetComponent::ResolveShapes()
 {
-	Mesh = GetOwner()->FindComponentByClass<USkeletalMeshComponent>();
+	const ACharacter* Character = Cast<ACharacter>(GetOwner()); // which may carry more meshes, such as arms
+	Mesh = Character ? Character->GetMesh() : GetOwner()->FindComponentByClass<USkeletalMeshComponent>();
 	ActiveShapes = Shapes;
 	if (ActiveShapes.IsEmpty())
 	{
@@ -151,6 +176,7 @@ void UHitRewindTargetComponent::ResolveShapes()
 	}
 	if (ActiveShapes.IsEmpty())
 	{
+		Mesh = nullptr; // these follow the actor
 		AddBodyShapes();
 	}
 	if (ActiveShapes.Num() > MostTargetShapes)
@@ -237,14 +263,15 @@ void UHitRewindTargetComponent::AddBodyShapes()
 		const float Radius = float(Capsule->GetScaledCapsuleRadius() / Scale);
 		const float Half = float(Capsule->GetScaledCapsuleHalfHeight() / Scale);
 		const float HeadRadius = FMath::Min(Radius, Half * 0.15f);
+		const FVector Centre = Root.GetRotation().UnrotateVector(Capsule->GetComponentLocation() - Root.GetLocation()) / Scale;
 		Body.Radius = Radius * 0.75f; // characters are slimmer than the capsule they collide with
-		Body.Start = FVector(0, 0, FMath::Min(Body.Radius - Half, 0.f));
-		Body.End = FVector(0, 0, FMath::Max(Half - HeadRadius * 2 - Body.Radius, 0.f));
+		Body.Start = Centre + FVector(0, 0, FMath::Min(Body.Radius - Half, 0.f));
+		Body.End = Centre + FVector(0, 0, FMath::Max(Half - HeadRadius * 2 - Body.Radius, 0.f));
 		FHitRewindShape Head;
 		Head.Zone = TEXT("Head");
 		Head.DamageScale = HeadDamageScale;
 		Head.Radius = HeadRadius;
-		Head.Start = Head.End = FVector(0, 0, Half - HeadRadius);
+		Head.Start = Head.End = Centre + FVector(0, 0, Half - HeadRadius);
 		ActiveShapes.Add(Head);
 	}
 	else
@@ -315,6 +342,10 @@ void UHitRewindTargetComponent::Record(reuse::hitrewind::PoseHistory& History, d
 
 void UHitRewindTargetComponent::SetAnimatedOnServer(bool bNewAnimated)
 {
+	if (!Mesh)
+	{
+		bAnimated = false; // the mesh may have been destroyed and replaced
+	}
 	if (!Mesh || bAnimated == bNewAnimated)
 	{
 		return;
@@ -323,10 +354,14 @@ void UHitRewindTargetComponent::SetAnimatedOnServer(bool bNewAnimated)
 	if (bAnimated)
 	{
 		OriginalAnimTick = uint8(Mesh->VisibilityBasedAnimTickOption);
+		bOriginalRateOptimizations = Mesh->bEnableUpdateRateOptimizations;
 		Mesh->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+		// They evaluate what is not drawn only every few frames, and on a server that is everything.
+		Mesh->bEnableUpdateRateOptimizations = false;
 	}
 	else
 	{
 		Mesh->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption(OriginalAnimTick);
+		Mesh->bEnableUpdateRateOptimizations = bOriginalRateOptimizations;
 	}
 }

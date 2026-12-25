@@ -75,6 +75,17 @@ struct FShootingRange
 	AHitRewindTestActor* Enemy = nullptr;
 	int32 Number = 0;
 };
+
+/** Something that stops traces. */
+UBoxComponent* AddBox(AActor& Owner, const FVector& HalfSize)
+{
+	UBoxComponent* Box = NewObject<UBoxComponent>(&Owner);
+	Box->InitBoxExtent(HalfSize);
+	Box->SetCollisionProfileName(TEXT("BlockAll"));
+	Owner.SetRootComponent(Box);
+	Box->RegisterComponent();
+	return Box;
+}
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FHitRewindHitsThePastTest, "Reuse.HitRewind.HitsWhereTheTargetWas",
@@ -114,11 +125,7 @@ bool FHitRewindWallTest::RunTest(const FString& Parameters)
 {
 	FShootingRange Range;
 	AActor* Wall = Range.World->SpawnActor<AActor>();
-	UBoxComponent* Box = NewObject<UBoxComponent>(Wall);
-	Box->InitBoxExtent(FVector(10, 200, 200));
-	Box->SetCollisionProfileName(TEXT("BlockAll"));
-	Wall->SetRootComponent(Box);
-	Box->RegisterComponent();
+	AddBox(*Wall, FVector(10, 200, 200));
 	Wall->SetActorLocation(FVector(250, 0, 0));
 	Range.Begin();
 
@@ -129,6 +136,24 @@ bool FHitRewindWallTest::RunTest(const FString& Parameters)
 	Range.Step(4);
 	Range.FireFromClient(FVector(500, 0, 0), 0);
 	TestEqual(TEXT("without it the target is hit"), Range.Enemy->TimesDamaged, 1);
+
+	// Targets are tested by their shapes, so what they collide with is looked through, up to a point.
+	Wall->SetActorLocation(FVector(450, 0, 0));
+	for (int32 I = 0; I < 20; ++I)
+	{
+		AHitRewindTestActor* Body = Range.World->SpawnActor<AHitRewindTestActor>();
+		FHitRewindShape Aside;
+		Aside.Start = Aside.End = FVector(0, 0, 1000);
+		Body->Target->Shapes.Add(Aside);
+		AddBox(*Body, FVector(5, 50, 50));
+		Body->SetActorLocation(FVector(50 + 15 * I, 0, 0));
+		Body->Begin();
+		Body->Target->RefreshShapes();
+	}
+	Range.Step(4);
+	Range.FireFromClient(FVector(500, 0, 0), 0);
+	TestTrue(TEXT("the shot past the crowd is accepted"), Range.LastVerdict() == EHitRewindVerdict::Accepted);
+	TestEqual(TEXT("a crowd does not open the wall behind it"), Range.Enemy->TimesDamaged, 1);
 	return true;
 }
 
@@ -216,6 +241,27 @@ bool FHitRewindDeadTargetTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FHitRewindReshapeTest, "Reuse.HitRewind.ChangedShapesKeepThePast",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FHitRewindReshapeTest::RunTest(const FString& Parameters)
+{
+	FShootingRange Range;
+	Range.Begin();
+	Range.Step(6, FVector(0, 100, 0));
+	const FVector Seen = Range.Enemy->GetActorLocation();
+	Range.Step(2, FVector(0, 100, 0));
+	Range.Enemy->Target->Shapes[0].Radius = 20.f; // it has lost something
+	Range.Enemy->Target->RefreshShapes();
+
+	Range.FireFromClient(Seen, 2 * Frame);
+	TestEqual(TEXT("a shot from before the change still counts"), Range.Enemy->TimesDamaged, 1);
+	Range.Step(4);
+	Range.FireFromClient(Range.Enemy->GetActorLocation() + FVector(0, 0, 25), 0);
+	TestEqual(TEXT("with the new shapes"), Range.Enemy->TimesDamaged, 1);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FHitRewindLocalFireTest, "Reuse.HitRewind.LocalShotsReportOnce",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
 
@@ -271,14 +317,15 @@ bool FHitRewindAutomaticShapesTest::RunTest(const FString& Parameters)
 	UCapsuleComponent* Capsule = NewObject<UCapsuleComponent>(Range.Enemy);
 	Capsule->InitCapsuleSize(40.f, 90.f);
 	Capsule->SetupAttachment(Range.Enemy->GetRootComponent());
+	Capsule->SetRelativeLocation(FVector(0, 0, 50));
 	Capsule->RegisterComponent();
 	Range.Begin();
 
 	TestEqual(TEXT("a head and a body"), Range.Enemy->Target->GetActiveShapes().Num(), 2);
-	Range.FireFromClient(FVector(500, 0, 80), 0);
+	Range.FireFromClient(FVector(500, 0, 130), 0);
 	TestEqual(TEXT("a shot at the head counts double"), Range.Enemy->DamageTaken, 50.f);
 	Range.Step(4);
-	Range.FireFromClient(FVector(500, 0, 0), 0);
+	Range.FireFromClient(FVector(500, 0, 50), 0);
 	TestEqual(TEXT("one at the body does not"), Range.Enemy->DamageTaken, 75.f);
 	return true;
 }

@@ -1,7 +1,7 @@
 {
 	"name": "LivingWorld",
-	"summary": "Factions that hold territory, trade, remember grudges and act on their own while players are elsewhere.",
-	"multiplayer": "TODO: say what the server owns, what clients may ask for, and what they see",
-	"tags": [],
+	"summary": "A world that goes on without the players: factions trade, spread, raid, ally, betray and collapse, news travels late and wrong, and what happens becomes a history with causes, stories and quests.",
+	"multiplayer": "The server simulates everything and game code on the server reports what players did. Clients cannot ask for anything. Each player receives only what that player knows: the present state of the region they are in and its neighbours, other places as last seen or heard of, the rumours told where they are, and nearby quests. It is one replicated value per player, sent to its owner only, so late joiners have it too.",
+	"tags": ["world simulation", "factions", "economy", "diplomacy", "war", "rumours", "history", "quests", "story", "procedural", "reputation", "offline progress", "save", "co-op"],
 	"requires": []
 }

@@ -49,7 +49,7 @@ public:
 	/** Record every tick even without remote players. Servers with remote players always do. */
 	bool bAlwaysRecord = false;
 
-	/** Real time of this world. The history uses it on every machine. */
+	/** Time of this world. It stops in a pause and slows down in slow motion, like everything that moves. */
 	double Now() const;
 	bool IsServer() const;
 
@@ -65,9 +65,13 @@ private:
 
 	bool IsRecording() const;
 	void AddTarget(UHitRewindTargetComponent& Target);
+	/** Its shapes have changed. False when that is not possible while keeping its past. */
+	bool ReshapeTarget(UHitRewindTargetComponent& Target);
 	/** Reads where every target is now. Bones only for those near the shot. */
 	void SampleFor(const FHitRewindWeapon& Weapon, const FVector& Origin, const FVector& Direction);
-	void SampleAll(double Time);
+	void SampleAll(double Time, float DeltaTime);
+	/** Once in a while. Actors kept during seamless travel arrive here without another BeginPlay. */
+	void AdoptTravellers();
 	/** Once in a while: which targets need animating. */
 	void ReviewTargets();
 

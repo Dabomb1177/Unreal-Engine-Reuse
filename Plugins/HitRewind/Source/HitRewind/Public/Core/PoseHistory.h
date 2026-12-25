@@ -43,6 +43,7 @@ struct Leniency
 	TargetHandle Target;
 	std::uint8_t Shape = NoShape;
 	double Distance = 0;
+	Vec3 Offset; // test the target this far from where it was, see PoseHistory::Overshoot
 };
 
 struct Hit
@@ -80,6 +81,10 @@ public:
 	 *  behind cover for CoverGrace seconds; infinite, never, by default. */
 	void Configure(TargetHandle Handle, std::uint8_t Team, double CoverGrace);
 
+	/** Gives a living target other shapes, in Pose for its whole past. Its path is kept, so shots that
+	 *  were fired before still find it. */
+	bool SetShapes(TargetHandle Handle, std::span<const ShapeInfo> Shapes, std::span<const Segment> Pose);
+
 	/** Shape ends are relative to the root, already scaled. Times may not go backwards. */
 	bool Record(TargetHandle Handle, double Time, const Transform& Root, std::span<const Segment> Shapes,
 		bool bTeleported = false);
@@ -100,6 +105,11 @@ public:
 
 	/** The moment from Low to High at which the target's root was nearest to where a client saw it. */
 	double MomentSeenAt(TargetHandle Handle, const Vec3& Seen, double Low, double High, double Preferred) const;
+
+	/** A client that moves targets on with their last known velocity draws one that has turned since in a
+	 *  place it never was, and blends back. Returns the offset from the root at Time to the drawn place
+	 *  nearest to Seen that news up to Window old can explain: none for a target that ran straight on. */
+	Vec3 Overshoot(TargetHandle Handle, const Vec3& Seen, double Time, double Window, double Most) const;
 
 	bool RootAt(TargetHandle Handle, double Time, Transform& Out) const;
 	bool ShapesAt(TargetHandle Handle, double Time, std::vector<Capsule>& Out) const;
@@ -131,6 +141,7 @@ private:
 		std::uint32_t Count = 0;
 		std::uint32_t UntilRefit = 0;
 		std::uint32_t Generation = 1;
+		double Due = 0; // when the next sample is wanted
 		double EndTime = std::numeric_limits<double>::infinity();
 		double CoverGrace = std::numeric_limits<double>::infinity();
 		Vec3 Low, High;
@@ -159,7 +170,13 @@ private:
 	bool Locate(const Target& T, double Time, Moment& Out) const;
 	Transform RootOf(const Target& T, const Moment& When) const;
 	void LinesOf(const Target& T, const Moment& When, Segment* Out) const;
+	static bool AreUsable(std::span<const ShapeInfo> Shapes) { return !Shapes.empty() && Shapes.size() <= MostShapes; }
+	static bool AreUsable(std::span<const Segment> Pose);
+	void AssignShapes(Target& T, std::span<const ShapeInfo> Shapes);
+	/** Returns how far the pose reaches from the root. */
+	float StorePose(Target& T, std::uint32_t Index, std::span<const Segment> Pose);
 	void Refit(std::uint32_t Slot);
+	void UpdateBound(std::uint32_t Slot);
 
 	HistoryConfig Config;
 	std::uint32_t Capacity;

@@ -132,6 +132,14 @@ void Shooter::RecordOrigin(double Now, const Vec3& Origin)
 	}
 }
 
+void Shooter::Restart()
+{
+	Latency = {};
+	Places = {};
+	NextShot = LastShot = LastView = -1e9;
+	LateReserve = 0;
+}
+
 void Shooter::SetAmmo(std::uint8_t WeaponIndex, std::int32_t Rounds)
 {
 	if (WeaponIndex >= Ammo.size())
@@ -172,7 +180,7 @@ Verdict Shooter::CheckOrigin(const Vec3& Origin, double Now, const Rules& R, con
 	for (std::size_t I = 0; I < Places.size(); ++I)
 	{
 		const Place& P = Places[(NextPlace + Places.size() - 1 - I) % Places.size()];
-		if (P.Time < 0 || (Later && P.Time < Now - R.OriginWindow))
+		if (std::isinf(P.Time) || (Later && P.Time < Now - R.OriginWindow))
 		{
 			break;
 		}
@@ -199,7 +207,7 @@ double Shooter::JudgedTime(const ShotRequest& Request, double Now, const Rules& 
 	const double Expected = bLocal ? 0 : Latency.RoundTrip(Now) + R.InterpolationDelay;
 	LateReserve = std::min(LateReserve + std::max(Now - LastShot, 0.0) * R.LateRefill, R.MostRewind);
 
-	const double Claimed = Now - Request.ViewTime;
+	const double Claimed = Request.ViewTime != 0 ? Now - Request.ViewTime : Expected;
 	double Age = std::max(Claimed, Expected - R.JitterTolerance);
 	const double Late = Age - (Expected + R.JitterTolerance + (bLocal ? 0 : Latency.Jitter(Now)));
 	if (Late > 0)
@@ -209,7 +217,7 @@ double Shooter::JudgedTime(const ShotRequest& Request, double Now, const Rules& 
 		Age -= Late - Granted;
 	}
 	Age = std::clamp(Age, 0.0, R.MostRewind);
-	Report.ShiftedTimes += std::fabs(Claimed - Age) > 0.01 ? 1 : 0;
+	Report.ShiftedTimes += Late > 0.01 || std::fabs(Claimed - Age) > 0.01 ? 1 : 0;
 
 	double Time = Now - Age;
 	if (Request.Sequence == Highest)
@@ -280,6 +288,8 @@ ShotJudge::ShotJudge(const Rules& InRules) : R(InRules)
 	R.LateRefill = Bounded(R.LateRefill, 0, 1);
 	R.SeenWindow = Bounded(R.SeenWindow, 0, 1);
 	R.ClaimTolerance = Bounded(R.ClaimTolerance, 0, 100);
+	R.OvershootWindow = Bounded(R.OvershootWindow, 0, 1);
+	R.MostOvershoot = Bounded(R.MostOvershoot, 0, 500);
 	R.OriginTolerance = Bounded(R.OriginTolerance, 1, 1e6);
 	R.OriginWindow = Bounded(R.OriginWindow, 0, 2);
 	R.FireRateTolerance = Bounded(R.FireRateTolerance, 0, 2);
@@ -341,14 +351,19 @@ Verdict ShotJudge::Judge(Shooter& By, const Weapon& InWeapon, const ShotRequest&
 	Request.Direction = Request.Direction * (1 / Size);
 	Out.Time = By.JudgedTime(Request, Now, R, History);
 	By.LastShot = Now;
+	Leniency Seen{Request.Seen.Target, Request.Seen.Shape, R.ClaimTolerance, {}};
+	if (!By.bLocal)
+	{
+		Seen.Offset = History.Overshoot(Seen.Target, Request.Seen.Root, Out.Time, R.OvershootWindow, R.MostOvershoot);
+	}
 
 	if (W.Kind == WeaponKind::Bullet)
 	{
-		Bullets(By, W, Request, History, World, Out);
+		Bullets(By, W, Request, Seen, History, World, Out);
 	}
 	else if (W.Kind == WeaponKind::Melee)
 	{
-		Swing(By, W, Request, History, World, Out);
+		Swing(By, W, Request, Seen, History, World, Out);
 	}
 	else
 	{
@@ -376,16 +391,16 @@ Verdict ShotJudge::Judge(Shooter& By, const Weapon& InWeapon, const ShotRequest&
 	return Out.Decision;
 }
 
-void ShotJudge::Bullets(const Shooter& By, const Weapon& W, const ShotRequest& Request, const PoseHistory& History,
-	const WorldGeometry& World, ShotResult& Out)
+void ShotJudge::Bullets(const Shooter& By, const Weapon& W, const ShotRequest& Request, const Leniency& Seen,
+	const PoseHistory& History, const WorldGeometry& World, ShotResult& Out)
 {
 	for (std::uint32_t Pellet = 0; Pellet < std::uint32_t(W.Pellets); ++Pellet)
 	{
 		const Vec3 Direction = SpreadDirection(Request.Direction, W.SpreadDegrees, By.SpreadKey, By.Accepted, Pellet);
-		Leniency Lenient;
-		if (Request.Seen.Pellets >> Pellet & 1)
+		Leniency Lenient = Seen;
+		if (!(Request.Seen.Pellets >> Pellet & 1))
 		{
-			Lenient = {Request.Seen.Target, Request.Seen.Shape, R.ClaimTolerance};
+			Lenient.Distance = 0; // the shooter saw this pellet miss
 		}
 		Found.clear();
 		History.TraceRay(Out.Time, Request.Origin, Direction, W.Range, W.Radius, Lenient, Found);
@@ -407,10 +422,9 @@ void ShotJudge::Bullets(const Shooter& By, const Weapon& W, const ShotRequest& R
 	}
 }
 
-void ShotJudge::Swing(const Shooter& By, const Weapon& W, const ShotRequest& Request, const PoseHistory& History,
-	const WorldGeometry& World, ShotResult& Out)
+void ShotJudge::Swing(const Shooter& By, const Weapon& W, const ShotRequest& Request, const Leniency& Seen,
+	const PoseHistory& History, const WorldGeometry& World, ShotResult& Out)
 {
-	const Leniency Lenient{Request.Seen.Target, NoShape, R.ClaimTolerance};
 	SwingBlade(W, Request.Origin, Request.Direction, Steps);
 	std::int32_t Num = 0;
 	double Left = 1;
@@ -418,7 +432,7 @@ void ShotJudge::Swing(const Shooter& By, const Weapon& W, const ShotRequest& Req
 	{
 		Found.clear();
 		History.Sweep(Out.Time - (1 - Step.From) * W.SwingSeconds, Out.Time - (1 - Step.To) * W.SwingSeconds, Step.Blade,
-			Lenient, Found);
+			Seen, Found);
 		RemoveSpared(Found, History, By.Spared);
 		std::sort(Found.begin(), Found.end(), [](const Hit& A, const Hit& B)
 			{ return A.Distance != B.Distance ? A.Distance < B.Distance : A.Target.Slot < B.Target.Slot; });
@@ -517,7 +531,7 @@ HitOutcome ShotJudge::OutcomeOf(const Hit& Struck, const Vec3& Origin, double No
 
 bool ShotPredictor::TryFire(double Now, const Weapon& W, std::uint32_t& OutSequence)
 {
-	if (!(Now >= Ready - 1e-6))
+	if (!IsReady(Now))
 	{
 		return false;
 	}

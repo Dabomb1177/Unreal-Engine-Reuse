@@ -6,6 +6,7 @@
 #include "HitRewindTypes.h"
 #include "HitRewindTargetComponent.generated.h"
 
+class UHitRewindSubsystem;
 class USkeletalMeshComponent;
 
 /**
@@ -41,8 +42,8 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HitRewind")
 	float CoverGraceSeconds = -1.f;
 
-	/** Let the server animate this target near shooters, so that arms and heads are where clients see
-	 *  them. Off saves server time: shapes then keep the last pose the server had. */
+	/** Let the server animate this target near players and where they look, so that arms and heads are where
+	 *  clients see them. Off saves server time: shapes then keep the last pose the server had. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HitRewind")
 	bool bAnimateOnServer = true;
 
@@ -59,7 +60,7 @@ public:
 	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category = "HitRewind")
 	void MarkTeleported() { bTeleported = true; }
 
-	/** Call on every machine after changing the mesh or Shapes. */
+	/** Call on every machine after changing the mesh or Shapes. Shots that are under way still count. */
 	UFUNCTION(BlueprintCallable, Category = "HitRewind")
 	void RefreshShapes();
 
@@ -76,6 +77,8 @@ protected:
 private:
 	friend class UHitRewindSubsystem;
 
+	/** Also called for a component that has travelled to another world with its actor. */
+	void Join(UHitRewindSubsystem& Rewind);
 	void Start();
 	void Stop();
 	void ResolveShapes();
@@ -101,11 +104,15 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<USkeletalMeshComponent> Mesh;
 
+	/** Where this component is registered. Handle means nothing anywhere else. */
+	TWeakObjectPtr<UHitRewindSubsystem> Home;
+
 	TArray<int32> BoneIndices;
 	std::vector<reuse::hitrewind::Segment> Lines;
 	reuse::hitrewind::TargetHandle Handle;
 	double NextBones = 0;
 	uint8 OriginalAnimTick = 0;
+	bool bOriginalRateOptimizations = false;
 	bool bAnimated = false;
 	bool bTeleported = false;
 };

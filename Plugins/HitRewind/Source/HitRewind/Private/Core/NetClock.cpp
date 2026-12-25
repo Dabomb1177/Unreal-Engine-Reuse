@@ -41,14 +41,20 @@ double LowestRecent::Mean() const
 	return Count ? Sum / Count : 0;
 }
 
-bool ClientClock::AddStamp(double ServerTime, double InRoundTrip, double Now)
+bool ClientClock::AddStamp(double ServerTime, double Now)
 {
-	if (!IsUsable(ServerTime) || !IsUsable(Now) || !(InRoundTrip >= 0 && InRoundTrip < 10))
+	if (!IsUsable(ServerTime) || !IsUsable(Now))
 	{
 		return false;
 	}
+	// A stamp that was overtaken is a little older. One that is much older comes from another world.
+	constexpr double Overtaken = 1;
+	if (bReady && ServerTime < NewestStamp - Overtaken)
+	{
+		*this = {};
+	}
 	Lags.Add(Now - ServerTime, Now);
-	HalfRoundTrip = InRoundTrip / 2;
+	NewestStamp = std::max(NewestStamp, ServerTime);
 	if (!bReady)
 	{
 		bReady = true;
@@ -99,12 +105,12 @@ double LatencyMeter::Jitter(double Now) const
 bool LatencyMeter::Echo(std::uint8_t Id, double Now)
 {
 	Sent& Entry = Pending[Id % Pending.size()];
-	if (Entry.Id != Id || Entry.Time < 0 || !(Now >= Entry.Time))
+	if (Entry.Id != Id || !(Now >= Entry.Time))
 	{
 		return false;
 	}
 	Trips.Add(Now - Entry.Time, Now);
-	Entry.Time = -1;
+	Entry = {};
 	return true;
 }
 }

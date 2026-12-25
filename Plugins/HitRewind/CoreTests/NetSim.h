@@ -8,6 +8,16 @@
 
 namespace kit
 {
+/** How the client turns what it receives into what it draws. Neither uses the plugin's clock. */
+enum class Drawing
+{
+	/** As Character Movement does with its default smoothing: every update puts the capsule where the server
+	 *  had it, from there it moves on with the last velocity, and the mesh catches up within 0.1 s. */
+	CharacterMovement,
+	/** A snapshot buffer, played back a fixed time behind the average arrival. */
+	Buffer,
+};
+
 struct Condition
 {
 	double RoundTrip = 0.06;
@@ -15,9 +25,14 @@ struct Condition
 	double Loss = 0.02;
 	double SpikeChance = 0.002;
 	double DriftPpm = 200;
-	double Interpolation = 0.06; // of the client; 0 = draws the newest state moved on by its velocity
+	Drawing Client = Drawing::CharacterMovement;
+	double Interpolation = 0;    // seconds, for Buffer
+	double ServerRate = 30;      // ticks per second, give or take 5 %
+	double UpdateRate = 12;      // how often each target is sent; they take turns when bandwidth is short
+	double TopSpeed = 450;       // of the targets, which turn every 0.25 to 1.2 s
+	double Near = 700, Far = 2500, Side = 1200; // where they are: ahead, and to either side
 	bool bClaims = true;         // the client says what it saw being hit
-	double LimbPhase = 0;        // the client's animation is this far out of step
+	double LimbPhase = std::numbers::pi; // animations are up to this far out of step: nothing synchronises them
 };
 
 /** What the shooter's own screen showed against what the server decided, for every shot. */
@@ -37,8 +52,9 @@ struct Agreement
 };
 
 /**
- * One server, one shooter and moving targets, joined by a bad network. The client uses the plugin's
- * clock, predictor and hit tests, the server its latency meter, history and judge.
+ * One server, one shooter and moving targets, joined by a bad network. The client claims with the plugin's
+ * clock and predicts with its hit tests; where it draws targets is modelled on Unreal and does not know
+ * about the plugin. A result here is only as good as that model.
  *
  * As in Unreal, both sides read messages before they advance their time for the frame.
  */
@@ -46,15 +62,16 @@ class NetSim
 {
 public:
 	NetSim(std::uint64_t Seed, const Condition& InNet, const Weapon& InWeapon, const Rules& InRules, int Targets = 5)
-		: Random(Seed), Net(InNet), Gun(InWeapon), Judge(InRules), Server(Key), LocalOffset(Random.Range(-1e4, 1e4))
+		: Random(Seed), Net(InNet), Gun(InWeapon), Judge(InRules), Server(Key), LocalOffset(Random.Range(0, 1e4))
 	{
 		Predictor.SpreadKey = Key;
 		for (int I = 0; I < Targets; ++I)
 		{
 			Runner R;
-			R.Feet = {Random.Range(700, 2500), Random.Range(-1200, 1200), 0};
+			R.Feet = {Random.Range(Net.Near, Net.Far), Random.Range(-Net.Side, Net.Side), 0};
 			R.Handle = AddPerson(History);
 			R.Shown = AddPerson(Screen);
+			R.Phase = Random.Range(-Net.LimbPhase, Net.LimbPhase);
 			Runners.push_back(R);
 		}
 	}
@@ -67,7 +84,7 @@ public:
 			if (NextTick <= NextFrame)
 			{
 				ServerTick(NextTick);
-				NextTick += 1.0 / 60;
+				NextTick += Random.Range(0.95, 1.05) / Net.ServerRate;
 			}
 			else
 			{
@@ -92,18 +109,32 @@ public:
 
 private:
 	static constexpr std::uint64_t Key = 99;
+	struct State
+	{
+		double Time = 0;
+		Vec3 Feet, Velocity;
+	};
 	struct Runner
 	{
-		Vec3 Feet, Velocity;
+		Vec3 Feet, Velocity, Wanted;
 		double TurnAt = 0;
+		double NextUpdate = 0;
 		TargetHandle Handle, Shown;
-		Vec3 Drawn; // for a client without interpolation
-		bool bDrawn = false;
+
+		// On the client.
+		double Phase = 0;
+		Vec3 Drawn, DrawnVelocity;
+		Vec3 Capsule, MeshOffset;
+		bool bUpdated = false;
+		std::deque<State> Buffer;
 	};
-	struct Snapshot
+	/** What the server sends in one tick: some targets and sometimes a stamp. */
+	struct Packet
 	{
-		double Time;
-		std::vector<Vec3> Feet, Velocity;
+		double Time = 0;
+		std::vector<std::pair<std::size_t, State>> Updates;
+		bool bStamp = false;
+		std::uint8_t Id = 0;
 	};
 	struct ShotRecord
 	{
@@ -143,37 +174,64 @@ private:
 	void ServerTick(double Now)
 	{
 		Read(ToServer, Now, ServerTime);
+		const double Step = Now - ServerTime;
 		ServerTime = Now;
-		Snapshot State{Now, {}, {}};
+		Packet Out;
+		Out.Time = Now;
 		for (std::size_t I = 0; I < Runners.size(); ++I)
 		{
 			Runner& R = Runners[I];
 			if (Now >= R.TurnAt)
 			{
 				R.TurnAt = Now + Random.Range(0.25, 1.2);
-				R.Velocity = Vec3{Random.Range(-300, 300), Random.Range(-600, 600), 0};
-				if (std::fabs(R.Feet.Y) > 1200) { R.Velocity.Y = R.Feet.Y > 0 ? -400 : 400; }
-				if (R.Feet.X < 600 || R.Feet.X > 2600) { R.Velocity.X = R.Feet.X < 600 ? 250 : -250; }
+				R.Wanted = Vec3{Random.Range(-0.5, 0.5), Random.Range(-1, 1), 0} * Net.TopSpeed;
+				if (std::fabs(R.Feet.Y) > Net.Side) { R.Wanted.Y = (R.Feet.Y > 0 ? -0.8 : 0.8) * Net.TopSpeed; }
+				if (R.Feet.X < Net.Near || R.Feet.X > Net.Far) { R.Wanted.X = (R.Feet.X < Net.Near ? 0.5 : -0.5) * Net.TopSpeed; }
 			}
-			R.Feet = R.Feet + R.Velocity * (1.0 / 60);
+			const Vec3 Change = R.Wanted - R.Velocity;
+			constexpr double Acceleration = 2048; // the default of Character Movement
+			R.Velocity = R.Velocity + Change * std::min(1.0, Acceleration * Step / std::max(LengthOf(Change), 1e-9));
+			R.Feet = R.Feet + R.Velocity * Step;
 			RecordPerson(History, R.Handle, Now, R.Feet, Now * 8 + double(I));
-			State.Feet.push_back(R.Feet);
-			State.Velocity.push_back(R.Velocity);
+			if (Now >= R.NextUpdate)
+			{
+				R.NextUpdate = Now + Random.Range(0.5, 1.5) / Net.UpdateRate - 0.5 / Net.ServerRate;
+				Out.Updates.push_back({I, {Now, R.Feet, R.Velocity}});
+			}
 		}
 		Server.RecordOrigin(Now, Eye);
 		for (Projectile& P : Flying) { Fly(P, Now); }
-		if (Ticks % 2 == 0) { SendLoose(ToClient, Now, [this, State](double) { Snapshots.push_back(State); }); }
-		if (Ticks % 15 == 0)
+		if (Now >= NextStamp)
 		{
-			const double Trip = Server.Latency.RoundTrip(Now);
-			const std::uint8_t Id = Server.Latency.Stamp(Now);
-			SendLoose(ToClient, Now, [=, this](double)
-			{
-				Stamps.push_back({Now, Trip});
-				SendLoose(ToServer, ClientNow, [=, this](double At) { Server.Latency.Echo(Id, At); });
-			});
+			NextStamp = Now + 0.25;
+			Out.bStamp = true;
+			Out.Id = Server.Latency.Stamp(Now);
 		}
-		++Ticks;
+		SendLoose(ToClient, Now, [this, Out](double) { Receive(Out); });
+	}
+
+	void Receive(const Packet& In)
+	{
+		if (In.Time < LastPacket) { return; } // Unreal drops a packet that was overtaken
+		LastPacket = In.Time;
+		for (const auto& [I, New] : In.Updates)
+		{
+			Runner& R = Runners[I];
+			const bool bFirst = R.Buffer.empty();
+			const Vec3 Off = R.Capsule - New.Feet;
+			R.MeshOffset = bFirst || LengthOf(R.MeshOffset + Off) > 384 ? Vec3{} : R.MeshOffset + Off;
+			R.Capsule = New.Feet;
+			R.bUpdated = true;
+			R.Buffer.push_back(New);
+			if (R.Buffer.size() > 40) { R.Buffer.pop_front(); }
+		}
+		const double Local = LocalAt(ClientNow);
+		MeanLag = MeanLag == 0 ? Local - In.Time : MeanLag + (Local - In.Time - MeanLag) * 0.02;
+		if (In.bStamp)
+		{
+			Stamps.push_back(In.Time);
+			SendLoose(ToServer, ClientNow, [this, Id = In.Id](double At) { Server.Latency.Echo(Id, At); });
+		}
 	}
 
 	void Fly(Projectile& P, double Now)
@@ -196,35 +254,39 @@ private:
 		}
 	}
 
-	void Draw(double Now, double View)
+	double LocalAt(double Now) const { return Now * (1 + Net.DriftPpm * 1e-6) + LocalOffset; }
+
+	/** Moves every target to where this client draws it in this frame. */
+	void Draw(double Now)
 	{
 		const double Step = Now - LastDrawn;
 		LastDrawn = Now;
 		for (std::size_t I = 0; I < Runners.size(); ++I)
 		{
 			Runner& R = Runners[I];
-			if (Net.Interpolation > 0)
+			R.DrawnVelocity = R.Buffer.back().Velocity;
+			if (Net.Client == Drawing::Buffer)
 			{
-				// The usual snapshot buffer: between the two states around the drawn moment.
-				const Snapshot* A = &Snapshots.front();
-				const Snapshot* B = A;
-				for (const Snapshot& S : Snapshots)
+				const double View = LocalAt(Now) - MeanLag - Net.Interpolation;
+				const State* A = &R.Buffer.front();
+				const State* B = A;
+				for (const State& S : R.Buffer)
 				{
-					if (S.Time <= View) { A = B = &S; }
-					else { B = &S; break; }
+					B = &S;
+					if (S.Time > View) { break; }
+					A = &S;
 				}
-				R.Drawn = B->Time > A->Time ? Mix(A->Feet[I], B->Feet[I], std::clamp((View - A->Time) / (B->Time - A->Time), 0.0, 1.0)) : A->Feet[I];
+				R.Drawn = B->Time > A->Time ? Mix(A->Feet, B->Feet, std::clamp((View - A->Time) / (B->Time - A->Time), 0.0, 1.0)) : A->Feet;
 			}
 			else
 			{
-				// Like a simulated character: keeps moving with the last velocity and blends to news.
-				R.Drawn = R.bDrawn ? R.Drawn + Snapshots.back().Velocity[I] * Step : Snapshots.back().Feet[I];
-				const double Ahead = std::max(View - Snapshots.back().Time, 0.0);
-				const Vec3 Goal = Snapshots.back().Feet[I] + Snapshots.back().Velocity[I] * Ahead;
-				R.Drawn = Mix(R.Drawn, Goal, 1 - std::exp(-Step / 0.05));
-				R.bDrawn = true;
+				// No movement of its own in a frame with news: p.NetEnableSkipProxyPredictionOnNetUpdate.
+				R.Capsule = R.bUpdated ? R.Capsule : R.Capsule + R.DrawnVelocity * Step;
+				R.MeshOffset = R.MeshOffset * std::max(1 - Step / 0.1, 0.0);
+				R.Drawn = R.Capsule + R.MeshOffset;
 			}
-			RecordPerson(Screen, R.Shown, View, R.Drawn, View * 8 + double(I) + Net.LimbPhase);
+			R.bUpdated = false;
+			RecordPerson(Screen, R.Shown, LocalAt(Now), R.Drawn, Now * 8 + double(I) + R.Phase);
 		}
 	}
 
@@ -232,22 +294,19 @@ private:
 	{
 		ClientNow = Now;
 		Read(ToClient, Now, 0);
-		const double Local = Now * (1 + Net.DriftPpm * 1e-6) + LocalOffset;
-		for (const auto& [Stamp, Trip] : Stamps) { Clock.AddStamp(Stamp, Trip, Local); }
+		const double Local = LocalAt(Now);
+		for (const double Stamp : Stamps) { Clock.AddStamp(Stamp, Local); }
 		Stamps.clear();
-		if (Snapshots.empty() || !Clock.IsReady()) { return; }
-		std::sort(Snapshots.begin(), Snapshots.end(), [](const Snapshot& A, const Snapshot& B) { return A.Time < B.Time; });
-		while (Snapshots.size() > 40) { Snapshots.pop_front(); }
-		const double View = Clock.NewestSeen(Local) - Net.Interpolation;
-		Draw(Now, View);
+		if (!std::all_of(Runners.begin(), Runners.end(), [](const Runner& R) { return !R.Buffer.empty(); })) { return; }
+		Draw(Now);
 		for (std::size_t I = 0; I < SeenFlying.size(); ++I)
 		{
 			std::vector<ShotHit> Hits;
-			Judge.Advance(SeenFlying[I], View, Screen, World, Hits);
+			Judge.Advance(SeenFlying[I], Local, Screen, World, Hits);
 			See(SeenShots[I], Hits);
 		}
 		std::uint32_t Number = 0;
-		if (bMayFire && Now > 3 && Predictor.TryFire(Local, Gun, Number)) { Fire(Now, View, Number); }
+		if (bMayFire && Now > 3 && Predictor.TryFire(Local, Gun, Number)) { Fire(Now, Local, Number); }
 	}
 
 	/** Which server handle a handle on the screen stands for. */
@@ -266,23 +325,23 @@ private:
 		}
 	}
 
-	void Fire(double Now, double View, std::uint32_t Number)
+	void Fire(double Now, double Local, std::uint32_t Number)
 	{
 		const Runner& Mark = Runners[std::size_t(Random.Range(0, double(Runners.size())))];
 		const double Height = Random.Chance(0.4) ? 168 : Random.Chance(0.7) ? 120 : 50;
 		Vec3 Aim = Mark.Drawn + Vec3{Random.Normal() * 10, Random.Normal() * 10, Height + Random.Normal() * 10};
 		if (Gun.Kind == WeaponKind::Projectile)
 		{
-			Aim = Aim + Mark.Velocity * (DistanceBetween(Aim, Eye) / Gun.Speed);
+			Aim = Aim + Mark.DrawnVelocity * (DistanceBetween(Aim, Eye) / Gun.Speed);
 		}
 		ShotRequest Request;
 		Request.Sequence = Number;
 		Request.Origin = Eye;
 		Request.Direction = Normalized(Aim - Eye);
-		Request.ViewTime = View;
+		Request.ViewTime = Clock.NewestSeen(Local) - Judge.GetRules().InterpolationDelay;
 
 		ShotResult Seen;
-		const Claim Claimed = Predictor.Predict(Judge, Gun, Request, View, Screen, World, Seen);
+		const Claim Claimed = Predictor.Predict(Judge, Gun, Request, Local, Screen, World, Seen);
 		Shots[Number];
 		See(Number, Seen.Hits);
 		if (Gun.Kind == WeaponKind::Projectile)
@@ -335,17 +394,15 @@ private:
 	std::vector<Runner> Runners;
 	std::vector<Projectile> Flying;
 	std::vector<std::uint32_t> FlyingShots;
-	double ServerTime = 0;
-	int Ticks = 0;
+	double ServerTime = 0, NextStamp = 0;
 
 	ClientClock Clock;
 	ShotPredictor Predictor;
 	PoseHistory Screen;
-	std::deque<Snapshot> Snapshots;
-	std::vector<std::pair<double, double>> Stamps;
+	std::vector<double> Stamps;
 	std::vector<Projectile> SeenFlying;
 	std::vector<std::uint32_t> SeenShots;
-	double LocalOffset, ClientNow = 0, LastDrawn = 0, LastShotArrival = 0;
+	double LocalOffset, ClientNow = 0, LastDrawn = 0, LastShotArrival = 0, LastPacket = -1, MeanLag = 0;
 
 	Mail ToServer, ToClient;
 	std::map<std::uint32_t, ShotRecord> Shots;

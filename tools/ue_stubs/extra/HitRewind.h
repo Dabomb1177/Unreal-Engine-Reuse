@@ -8,8 +8,12 @@ struct FKAggregateGeom { TArray<FKSphereElem> SphereElems; TArray<FKBoxElem> Box
 class UBodySetupCore : public UObject { public: FName BoneName; }; class UBodySetup : public UBodySetupCore { public: FKAggregateGeom AggGeom; }; class USkeletalBodySetup : public UBodySetup { };
 class UPhysicsAsset : public UObject { public: TArray<TObjectPtr<USkeletalBodySetup>> SkeletalBodySetups; };
 
-class UStubSkeletalMeshComponent : public USkeletalMeshComponent { public: UPhysicsAsset* GetPhysicsAsset() const; FTransform GetBoneTransform(int32) const; static UClass* StaticClass(); };
+class UStubSkeletalMeshComponent : public USkeletalMeshComponent { public: UPhysicsAsset* GetPhysicsAsset() const; FTransform GetBoneTransform(int32) const; uint8 bEnableUpdateRateOptimizations : 1; static UClass* StaticClass(); };
 #define USkeletalMeshComponent UStubSkeletalMeshComponent
+class AStubCharacter : public ACharacter { public: UStubSkeletalMeshComponent* GetMesh() const; static UClass* StaticClass(); };
+#define ACharacter AStubCharacter
+
+template <class T> struct TObjectIterator { explicit operator bool() const; void operator++(); T* operator*() const; T* operator->() const; };
 
 class AStubAttachedActor : public AActor { public: AActor* GetAttachParentActor() const; };
 struct FStubHitResult : FHitResult { FStubHitResult(); FStubHitResult(AActor*, UPrimitiveComponent*, const FVector&, const FVector&); AStubAttachedActor* GetActor() const; };

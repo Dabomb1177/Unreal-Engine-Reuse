@@ -2,12 +2,13 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 
 namespace reuse::hitrewind
 {
 /**
- * The lowest of the last 32 values. A value counts for less as it ages, so a lasting change wins
- * within seconds, while jitter and spikes, which only ever add delay, are never picked.
+ * The lowest of the last 20 values. A value counts for less as it ages, so a lasting change wins
+ * within seconds, while jitter and spikes, which only ever add delay, are not picked.
  */
 class LowestRecent
 {
@@ -22,7 +23,7 @@ private:
 	{
 		double Value = 0, Time = 0;
 	};
-	std::array<Entry, 32> Entries;
+	std::array<Entry, 20> Entries;
 	std::uint32_t Count = 0;
 	std::uint32_t Next = 0;
 };
@@ -32,28 +33,25 @@ private:
  *
  * The server sends its time together with its actor updates. "Local time minus server time" is then
  * the clock difference plus the travel time, exactly the lag of what is on screen, so neither the
- * clock difference nor unequal up and down latency has to be known. The result never runs backwards
- * and is corrected smoothly.
+ * clock difference nor unequal up and down latency has to be known. The result is corrected smoothly and
+ * never runs backwards, unless the server's clock does.
  */
 class ClientClock
 {
 public:
-	/** RoundTrip is the server's measurement for this client, 0 when it has none yet. */
-	bool AddStamp(double ServerTime, double RoundTrip, double Now);
+	bool AddStamp(double ServerTime, double Now);
 	bool IsReady() const { return bReady; }
 
-	/** Server time of the newest state that can have arrived. Subtract your interpolation delay. */
+	/** Server time of the newest state that can have arrived, 0 before the first stamp. Subtract your
+	 *  interpolation delay. */
 	double NewestSeen(double Now);
-	/** The server's clock at this moment. Off by half the difference between up and down latency. */
-	double ServerNow(double Now) { return NewestSeen(Now) + HalfRoundTrip; }
-	double RoundTrip() const { return HalfRoundTrip * 2; }
 
 private:
 	LowestRecent Lags;
 	double Lag = 0;
-	double HalfRoundTrip = 0;
 	double LastNow = 0;
 	double LastSeen = 0;
+	double NewestStamp = 0;
 	bool bReady = false;
 };
 
@@ -76,7 +74,7 @@ public:
 private:
 	struct Sent
 	{
-		double Time = -1;
+		double Time = std::numeric_limits<double>::infinity(); // nothing sent
 		std::uint8_t Id = 0;
 	};
 	std::array<Sent, 32> Pending;

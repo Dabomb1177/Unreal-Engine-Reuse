@@ -32,7 +32,7 @@ ClockError RunClock(std::uint64_t Seed, const Link& L, double DriftPpm, double S
 	{
 		return Base + Random.Exponential(L.Jitter + 1e-9) + (Random.Chance(L.SpikeChance) ? Random.Range(0.1, 0.6) : 0);
 	};
-	struct Message { double At; double Stamp; double Trip; std::uint8_t Id; };
+	struct Message { double At; double Stamp; std::uint8_t Id; };
 	std::vector<Message> ToClient, ToServer;
 	ClockError Error;
 	double Previous = -1e18;
@@ -44,14 +44,14 @@ ClockError RunClock(std::uint64_t Seed, const Link& L, double DriftPpm, double S
 		{
 			NextStamp += 0.25;
 			const std::uint8_t Id = Server.Stamp(T);
-			if (!Random.Chance(L.Loss)) { ToClient.push_back({T + Delay(L.Down), T, Server.RoundTrip(T), Id}); }
+			if (!Random.Chance(L.Loss)) { ToClient.push_back({T + Delay(L.Down), T, Id}); }
 		}
 		std::erase_if(ToServer, [&](const Message& M) { if (M.At <= T) { Server.Echo(M.Id, T); } return M.At <= T; });
 		std::erase_if(ToClient, [&](const Message& M)
 		{
 			if (M.At > T) { return false; }
-			EXPECT(Client.AddStamp(M.Stamp, M.Trip, Local(T)));
-			if (!Random.Chance(L.Loss)) { ToServer.push_back({T + Delay(L.Up), 0, 0, M.Id}); }
+			EXPECT(Client.AddStamp(M.Stamp, Local(T)));
+			if (!Random.Chance(L.Loss)) { ToServer.push_back({T + Delay(L.Up), 0, M.Id}); }
 			return true;
 		});
 		if (!Client.IsReady()) { continue; }
@@ -105,28 +105,38 @@ TEST(ClockIgnoresSpikes)
 TEST(ClockFollowsALastingChange)
 {
 	ClientClock Clock;
-	for (double T = 0; T < 30; T += 0.25)
+	for (double T = 0; T < 18; T += 0.25)
 	{
 		const double Down = T < 10 ? 0.02 : 0.14;
-		Clock.AddStamp(T, 0.1, T + Down);
+		Clock.AddStamp(T, T + Down);
 		for (double F = 0; F < 0.25; F += 0.01) { Clock.NewestSeen(T + Down + F); }
 	}
-	EXPECT_NEAR(Clock.NewestSeen(31), 31 - 0.14, 0.005);
-	EXPECT_NEAR(Clock.ServerNow(31), 31 - 0.14 + 0.05, 0.005);
-	// The server restarted its clock.
-	for (double T = 0; T < 12; T += 0.25) { Clock.AddStamp(T, 0.1, 40 + T + 0.02); Clock.NewestSeen(40 + T + 0.02); }
-	EXPECT_NEAR(Clock.NewestSeen(52), 12 - 0.02, 0.005);
+	EXPECT_NEAR(Clock.NewestSeen(18.2), 18.2 - 0.14, 0.005);
+}
+
+TEST(ClockFollowsAnotherWorld)
+{
+	// After travelling the server counts from somewhere else, earlier or later.
+	for (const double Start : {0.0, 5000.0})
+	{
+		ClientClock Clock;
+		for (double T = 0; T < 10; T += 0.25) { Clock.AddStamp(1000 + T, T + 0.02); Clock.NewestSeen(T + 0.02); }
+		for (double T = 0; T <= 0.5; T += 0.25) { Clock.AddStamp(Start + T, 40 + T + 0.02); Clock.NewestSeen(40 + T + 0.02); }
+		EXPECT_NEAR(Clock.NewestSeen(40.52), Start + 0.5, 0.005);
+	}
 }
 
 TEST(ClocksRefuseNonsense)
 {
 	ClientClock Clock;
 	const double Nan = std::nan("");
-	EXPECT(!Clock.AddStamp(Nan, 0, 1) && !Clock.AddStamp(1, Nan, 1) && !Clock.AddStamp(1, -1, 1) && !Clock.AddStamp(1, 0, Nan));
+	EXPECT(!Clock.AddStamp(Nan, 1) && !Clock.AddStamp(1, Nan));
 	EXPECT(!Clock.IsReady());
 	EXPECT_EQ(Clock.NewestSeen(5), 0.0);
-	EXPECT(Clock.AddStamp(1, 0.1, 5));
+	EXPECT(Clock.AddStamp(1, 5));
 	EXPECT(std::isfinite(Clock.NewestSeen(Nan)));
+	EXPECT_EQ(Clock.NewestSeen(7), 3.0);
+	EXPECT_EQ(Clock.NewestSeen(6), 3.0); // never back, whatever it is asked
 
 	LatencyMeter Meter;
 	EXPECT_EQ(Meter.RoundTrip(0), 0.0);

@@ -1,3 +1,5 @@
 # Physics assets, for automatic hit shapes.
 PhysicsEngine/PhysicsAsset.h UPhysicsAsset
 PhysicsEngine/SkeletalBodySetup.h USkeletalBodySetup FKSphylElem FKSphereElem FKBoxElem FKConvexElem
+# Finding components that seamless travel has brought along.
+UObject/UObjectIterator.h TObjectIterator

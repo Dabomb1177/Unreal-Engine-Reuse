@@ -7,13 +7,14 @@
 #include "HitRewindShooterComponent.generated.h"
 
 class AController;
+class UHitRewindSubsystem;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FHitRewindShotFired, const FHitRewindShot&, Shot);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FHitRewindShotResult, const FHitRewindResult&, Result);
 
 /**
- * Lets a player or a bot shoot. Add it to the pawn (or to its controller, or to a weapon actor the pawn
- * owns) and call Fire on the machine that controls it.
+ * Lets a player or a bot shoot. Add it to the pawn and call Fire on the machine that controls it. A weapon
+ * actor works too if its Owner is the pawn, and so does a player state; see the README for the drawbacks.
  */
 UCLASS(ClassGroup = (Reuse), meta = (BlueprintSpawnableComponent))
 class HITREWIND_API UHitRewindShooterComponent : public UActorComponent
@@ -87,7 +88,7 @@ public:
 	void MulticastShot(uint8 Weapon, FVector_NetQuantize10 Origin, FVector_NetQuantizeNormal Direction, float CatchUpSeconds);
 
 	UFUNCTION(Client, Unreliable)
-	void ClientStamp(uint8 Id, double ServerTime, float RoundTrip);
+	void ClientStamp(uint8 Id, double ServerTime);
 
 	UFUNCTION(Server, Unreliable)
 	void ServerEcho(uint8 Id);
@@ -112,6 +113,11 @@ private:
 	/** This machine calls Fire for this component. */
 	bool IsControlledHere() const;
 
+	/** Everything that would stop a shot now, except where it starts and goes. */
+	bool IsReady(int32 Weapon) const;
+
+	/** Also called for a component that has travelled to another world with its actor. */
+	void Join(UHitRewindSubsystem& Rewind);
 	void Update(double Now);
 	/** Weapons can be added while playing. */
 	void AddMissingAmmo();
@@ -127,8 +133,13 @@ private:
 	UPROPERTY(Replicated)
 	bool bFiringAllowed = true;
 
+	/** Where this component is registered. */
+	TWeakObjectPtr<UHitRewindSubsystem> Home;
+
 	/** Server. */
 	reuse::hitrewind::Shooter Shooter;
+	/** Whose connection has been measured. */
+	TWeakObjectPtr<AController> Measured;
 	double NextStamp = 0;
 
 	/** The machine that controls the pawn. */
@@ -141,6 +152,5 @@ private:
 	};
 	TArray<FUnjudged> Unjudged;
 	double PendingStamp = 0;
-	float PendingRoundTrip = 0;
 	bool bStampPending = false;
 };

@@ -12,14 +12,14 @@ class HITREWIND_API UHitRewindSettings : public UDeveloperSettings
 	GENERATED_BODY()
 
 public:
-	/** The server never looks further back than this. Round trip plus interpolation should fit. */
+	/** The server never looks further back than this. Round trip plus interpolation delay should fit. */
 	UPROPERTY(Config, EditAnywhere, Category = "Time", meta = (ClampMin = "0", ClampMax = "1", Units = "s"))
 	float MaxRewindSeconds = 0.5f;
 
-	/** How far behind the newest update clients draw other actors. 0 for Character Movement and for plain
-	 *  Replicate Movement; the buffer length if you interpolate between snapshots yourself. */
+	/** How far behind the newest update clients draw other actors. The default is what the smoothing of
+	 *  Character Movement costs. Use the buffer length if you interpolate between snapshots yourself. */
 	UPROPERTY(Config, EditAnywhere, Category = "Time", meta = (ClampMin = "0", ClampMax = "0.5", Units = "s"))
-	float InterpolationDelaySeconds = 0.f;
+	float InterpolationDelaySeconds = 0.02f;
 
 	/** How often bones are read for each target. Its position is recorded every tick. */
 	UPROPERTY(Config, EditAnywhere, Category = "Time", meta = (ClampMin = "5", ClampMax = "120", Units = "Hz"))
@@ -46,7 +46,8 @@ public:
 	UPROPERTY(Config, EditAnywhere, Category = "Validation")
 	TEnumAsByte<ECollisionChannel> WorldChannel = ECC_Visibility;
 
-	/** A server draws nothing and so skips bones. Targets this close to a shooter are animated anyway. */
+	/** A server draws nothing and so skips bones. Targets this close to a player, and those farther away that
+	 *  a player looks at, are animated anyway. */
 	UPROPERTY(Config, EditAnywhere, Category = "Server", meta = (ClampMin = "0", Units = "cm"))
 	float AnimateWithinCm = 4000.f;
 

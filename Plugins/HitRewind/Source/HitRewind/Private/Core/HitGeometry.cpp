@@ -112,12 +112,13 @@ double SegmentDistance(const Segment& First, const Segment& Second)
 bool SweepCapsules(const MovingCapsule& First, const MovingCapsule& Second, double& OutTime)
 {
 	// Conservative advancement: no pair of points can approach faster than the fastest pair of ends,
-	// so moving on by gap / speed can never pass a contact. The smallest step bounds the work when
-	// two capsules slide along each other.
-	constexpr double SmallestStep = 1.0 / 256;
+	// so moving on by gap / speed can never pass a contact. The smallest step bounds the work when two
+	// capsules slide along each other. When both ends are fast it is half a centimetre, or a bullet would
+	// step over a body.
 	const Vec3 A0 = First.End.A - First.Start.A, A1 = First.End.B - First.Start.B;
 	const Vec3 B0 = Second.End.A - Second.Start.A, B1 = Second.End.B - Second.Start.B;
-	const double Speed = std::max({LengthOf(A0 - B0), LengthOf(A0 - B1), LengthOf(A1 - B0), LengthOf(A1 - B1)});
+	const auto [Slowest, Speed] = std::minmax({LengthOf(A0 - B0), LengthOf(A0 - B1), LengthOf(A1 - B0), LengthOf(A1 - B1)});
+	const double SmallestStep = std::min(1.0 / 256, 0.5 / std::max(Slowest, 1.0));
 	const double Reach = First.Radius + Second.Radius;
 
 	for (double T = 0;;)

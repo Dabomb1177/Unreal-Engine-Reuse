@@ -40,6 +40,10 @@ struct Rules
 	double SeenWindow = 0.05;
 	/** A target the shooter saw being hit may be missed by this much: bones differ a little. */
 	double ClaimTolerance = 6;
+	/** Believe that such a target was drawn up to MostOvershoot off its path, if moving it on from news
+	 *  up to OvershootWindow old puts it there. */
+	double OvershootWindow = 0.3;
+	double MostOvershoot = 50;
 	/** How far the shot may start from where the server had the shooter in the last OriginWindow. */
 	double OriginTolerance = 80;
 	double OriginWindow = 0.25;
@@ -65,7 +69,9 @@ struct ShotRequest
 	std::uint8_t WeaponIndex = 0;
 	Vec3 Origin;
 	Vec3 Direction;
-	double ViewTime = 0; // ClientClock::NewestSeen minus the interpolation delay
+	/** ClientClock::NewestSeen minus the interpolation delay. Exactly 0 while the clock is not ready: the
+	 *  measured round trip then decides alone. */
+	double ViewTime = 0;
 	Claim Seen;
 };
 
@@ -136,7 +142,7 @@ struct ShooterReport
 	enum Flag : std::uint32_t
 	{
 		ManyRefused = 1,     // more than 1 in 5 shots
-		ShiftsTime = 2,      // more than 1 in 4 claimed moments impossible for the connection
+		ShiftsTime = 2,      // more than 1 in 4 claimed moments impossible or unusual for the connection
 		NeverMisses = 4,     // more than 97 in 100 shots hit
 		OnlyWeakSpots = 8,   // more than 80 in 100 hits have a damage scale above 1
 	};
@@ -174,6 +180,9 @@ public:
 	void SetAmmo(std::uint8_t WeaponIndex, std::int32_t Rounds);
 	std::int32_t GetAmmo(std::uint8_t WeaponIndex) const { return WeaponIndex < Ammo.size() ? Ammo[WeaponIndex] : -1; }
 
+	/** Its player or the clock has changed: forget what was measured. Ammunition and numbers stay. */
+	void Restart();
+
 	std::uint32_t LastSequence() const { return Highest; }
 	std::uint32_t AcceptedShots() const { return Accepted; }
 
@@ -189,7 +198,7 @@ private:
 	friend class ShotPredictor;
 	struct Place
 	{
-		double Time = -1;
+		double Time = -std::numeric_limits<double>::infinity();
 		Vec3 Position;
 	};
 
@@ -239,10 +248,10 @@ public:
 	const Rules& GetRules() const { return R; }
 
 private:
-	void Bullets(const Shooter& By, const Weapon& W, const ShotRequest& Request, const PoseHistory& History,
-		const WorldGeometry& World, ShotResult& Out);
-	void Swing(const Shooter& By, const Weapon& W, const ShotRequest& Request, const PoseHistory& History, const WorldGeometry& World,
-		ShotResult& Out);
+	void Bullets(const Shooter& By, const Weapon& W, const ShotRequest& Request, const Leniency& Seen,
+		const PoseHistory& History, const WorldGeometry& World, ShotResult& Out);
+	void Swing(const Shooter& By, const Weapon& W, const ShotRequest& Request, const Leniency& Seen,
+		const PoseHistory& History, const WorldGeometry& World, ShotResult& Out);
 	HitOutcome OutcomeOf(const Hit& Struck, const Vec3& Origin, double Now, const PoseHistory& History,
 		const WorldGeometry& World);
 
@@ -260,6 +269,9 @@ public:
 	std::uint64_t SpreadKey = 0;
 	Friends Spared;
 
+	/** Another world: its clock starts from somewhere else. */
+	void Restart() { Ready = -1e9; }
+	bool IsReady(double Now) const { return Now >= Ready - 1e-6; }
 	/** Refuses while the weapon cannot fire yet. Otherwise returns the number for the request. */
 	bool TryFire(double Now, const Weapon& W, std::uint32_t& OutSequence);
 	/** The number of accepted shots the server will have when it judges this one. */

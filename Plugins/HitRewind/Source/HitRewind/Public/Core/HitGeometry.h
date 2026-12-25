@@ -23,6 +23,6 @@ struct MovingCapsule
 	Segment At(double T) const { return {Mix(Start.A, End.A, T), Mix(Start.B, End.B, T)}; }
 };
 
-/** First moment at which two moving capsules touch, to within 1/256 of the step. */
+/** First moment at which two moving capsules touch, to within 1/256 of the step and half a centimetre. */
 bool SweepCapsules(const MovingCapsule& First, const MovingCapsule& Second, double& OutTime);
 }

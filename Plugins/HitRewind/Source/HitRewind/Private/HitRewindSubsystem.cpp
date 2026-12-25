@@ -19,6 +19,7 @@
 #include "HitRewindTargetComponent.h"
 #include "Kismet/GameplayStatics.h"
 #include "Stats/Stats.h"
+#include "UObject/UObjectIterator.h"
 
 using HitRewindConvert::ToCore;
 using HitRewindConvert::ToUnreal;
@@ -53,6 +54,7 @@ public:
 		const FVector From = ToUnreal(Origin);
 		const FVector To = From + ToUnreal(Direction) * Length;
 		FCollisionQueryParams Params(FName(TEXT("HitRewind")), false, Shooter);
+		double Clear = Length;
 		for (int32 I = 0; I < MostIgnored; ++I)
 		{
 			FHitResult Struck;
@@ -63,14 +65,15 @@ public:
 			{
 				return Length;
 			}
+			Clear = FMath::Min(double(Struck.Distance), Length);
 			const AActor* Actor = Struck.GetActor();
 			if (!IsBody(Actor) && !IsBody(Actor ? Struck.GetActor()->GetAttachParentActor() : nullptr))
 			{
-				return FMath::Min(double(Struck.Distance), Length);
+				return Clear;
 			}
 			Params.AddIgnoredActor(Actor);
 		}
-		return Length;
+		return Clear; // nothing gets through this many bodies, and there may be a wall behind them
 	}
 
 private:
@@ -84,6 +87,17 @@ private:
 	const AActor* Shooter;
 	ECollisionChannel Channel;
 };
+
+/** The shapes of a target as the history wants them. */
+std::vector<reuse::hitrewind::ShapeInfo> ToCoreShapes(const TArray<FHitRewindShape>& From, double Scale)
+{
+	std::vector<reuse::hitrewind::ShapeInfo> Shapes;
+	for (const FHitRewindShape& Shape : From)
+	{
+		Shapes.push_back({Shape.Radius * Scale, Shape.DamageScale, 0});
+	}
+	return Shapes;
+}
 
 reuse::hitrewind::Weapon ToCoreWeapon(const FHitRewindWeapon& From)
 {
@@ -146,7 +160,7 @@ TStatId UHitRewindSubsystem::GetStatId() const
 
 double UHitRewindSubsystem::Now() const
 {
-	return GetWorld()->GetRealTimeSeconds();
+	return GetWorld()->GetTimeSeconds();
 }
 
 bool UHitRewindSubsystem::IsServer() const
@@ -162,13 +176,7 @@ bool UHitRewindSubsystem::IsRecording() const
 
 void UHitRewindSubsystem::AddTarget(UHitRewindTargetComponent& Target)
 {
-	std::vector<reuse::hitrewind::ShapeInfo> Shapes;
-	const double Scale = Target.GetScale();
-	for (const FHitRewindShape& Shape : Target.ActiveShapes)
-	{
-		Shapes.push_back({Shape.Radius * Scale, Shape.DamageScale, 0});
-	}
-	Target.Handle = History.Add(Shapes);
+	Target.Handle = History.Add(ToCoreShapes(Target.ActiveShapes, Target.GetScale()));
 	if (!Target.Handle.IsSet())
 	{
 		UE_LOG(LogTemp, Error, TEXT("HitRewind: too many targets; %s cannot be hit."), *Target.GetOwner()->GetName());
@@ -182,6 +190,16 @@ void UHitRewindSubsystem::AddTarget(UHitRewindTargetComponent& Target)
 	TargetOfSlot[Slot] = &Target;
 	Target.NextBones = Now() + PoseInterval * (Slot % 4) / 4; // spread the work over the ticks
 	Target.Record(History, Now(), true);
+	if (IsRecording())
+	{
+		// Until the next review, wherever it is. Otherwise it would stand far away in its reference pose.
+		Target.SetAnimatedOnServer(Target.bAnimateOnServer);
+	}
+}
+
+bool UHitRewindSubsystem::ReshapeTarget(UHitRewindTargetComponent& Target)
+{
+	return History.SetShapes(Target.Handle, ToCoreShapes(Target.ActiveShapes, Target.GetScale()), Target.Lines);
 }
 
 void UHitRewindSubsystem::Tick(float DeltaTime)
@@ -190,12 +208,16 @@ void UHitRewindSubsystem::Tick(float DeltaTime)
 	const double Time = Now();
 	if (IsRecording() || !Flights.IsEmpty())
 	{
-		SampleAll(Time);
+		SampleAll(Time, DeltaTime);
 	}
-	if (IsRecording() && Time >= NextReview)
+	if (Time >= NextReview)
 	{
 		NextReview = Time + 0.5;
-		ReviewTargets();
+		AdoptTravellers();
+		if (IsRecording())
+		{
+			ReviewTargets();
+		}
 	}
 	for (int32 I = 0; I < Shooters.Num(); ++I)
 	{
@@ -208,13 +230,32 @@ void UHitRewindSubsystem::Tick(float DeltaTime)
 	History.Expire(Time);
 }
 
-void UHitRewindSubsystem::SampleAll(double Time)
+void UHitRewindSubsystem::AdoptTravellers()
+{
+	const auto Adopt = [this](auto* Component)
+	{
+		if (Component->GetWorld() == GetWorld() && Component->HasBegunPlay() && Component->Home.Get() != this)
+		{
+			Component->Join(*this);
+		}
+	};
+	for (TObjectIterator<UHitRewindShooterComponent> It; It; ++It)
+	{
+		Adopt(*It);
+	}
+	for (TObjectIterator<UHitRewindTargetComponent> It; It; ++It)
+	{
+		Adopt(*It);
+	}
+}
+
+void UHitRewindSubsystem::SampleAll(double Time, float DeltaTime)
 {
 	for (const TWeakObjectPtr<UHitRewindTargetComponent>& Weak : Targets)
 	{
 		if (UHitRewindTargetComponent* Target = Weak.Get())
 		{
-			const bool bBones = Time >= Target->NextBones;
+			const bool bBones = Time + DeltaTime / 2 >= Target->NextBones; // the nearest tick, early or late
 			if (bBones)
 			{
 				Target->NextBones = FMath::Max(Target->NextBones + PoseInterval, Time);
@@ -251,15 +292,19 @@ void UHitRewindSubsystem::SampleFor(const FHitRewindWeapon& Weapon, const FVecto
 
 void UHitRewindSubsystem::ReviewTargets()
 {
-	const double Within = FMath::Square(double(GetDefault<UHitRewindSettings>()->AnimateWithinCm));
-	TArray<FVector> Places;
+	const double Within = GetDefault<UHitRewindSettings>()->AnimateWithinCm;
+	constexpr double CosineOfAim = 0.996; // 5 degrees to every side
+	TArray<TPair<FVector, FVector>> Viewers; // eyes and direction
 	for (const TWeakObjectPtr<UHitRewindShooterComponent>& Weak : Shooters)
 	{
 		// Only players: a horde that bites with this component must not animate itself.
 		const UHitRewindShooterComponent* Shooter = Weak.Get();
 		if (Shooter && Cast<APlayerController>(Shooter->FindController()))
 		{
-			Places.Add(Shooter->FindBody()->GetActorLocation());
+			FVector Eyes;
+			FRotator View;
+			Shooter->FindBody()->GetActorEyesViewPoint(Eyes, View);
+			Viewers.Emplace(Eyes, View.Vector());
 		}
 	}
 	for (const TWeakObjectPtr<UHitRewindTargetComponent>& Weak : Targets)
@@ -267,8 +312,12 @@ void UHitRewindSubsystem::ReviewTargets()
 		if (UHitRewindTargetComponent* Target = Weak.Get())
 		{
 			const FVector Here = Target->GetRoot().GetLocation();
-			const bool bNear = Places.ContainsByPredicate([&](const FVector& Place) { return FVector::DistSquared(Place, Here) < Within; });
-			Target->SetAnimatedOnServer(bNear && Target->bAnimateOnServer && Target->bHittable);
+			const bool bMatters = Viewers.ContainsByPredicate([&](const TPair<FVector, FVector>& Viewer)
+			{
+				const FVector To = Here - Viewer.Key;
+				return To.Size() < Within || (To | Viewer.Value) > To.Size() * CosineOfAim;
+			});
+			Target->SetAnimatedOnServer(bMatters && Target->bAnimateOnServer && Target->bHittable);
 		}
 	}
 }
@@ -394,8 +443,13 @@ void UHitRewindSubsystem::JudgeShot(UHitRewindShooterComponent& By, const FHitRe
 		By.Shooter.RecordOrigin(Time, Shot.Origin);
 	}
 
+	reuse::hitrewind::Weapon Core = ToCoreWeapon(Weapon);
+	if (!IsRecording())
+	{
+		Core.SwingSeconds = 0; // single player: only the present is known
+	}
 	const FWorldTraces World(*GetWorld(), Body);
-	Judge.Judge(By.Shooter, ToCoreWeapon(Weapon), Shot, Time, History, World, Scratch);
+	Judge.Judge(By.Shooter, Core, Shot, Time, History, World, Scratch);
 	By.PublishState();
 
 	Result.Verdict = EHitRewindVerdict(Scratch.Decision);

@@ -287,7 +287,7 @@ struct FHitRewindRequest
 	UPROPERTY()
 	FVector_NetQuantizeNormal Direction = FVector::ForwardVector;
 
-	/** Server time of what was on screen. */
+	/** Server time of what was on screen. 0 = not known yet. */
 	UPROPERTY()
 	double ViewTime = 0;
 
