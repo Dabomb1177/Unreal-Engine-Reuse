@@ -5,6 +5,7 @@
 #include "coretest.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <deque>
 #include <map>
@@ -381,7 +382,9 @@ private:
 			Steps[S] = StepStatus::Open;
 			return true;
 		}
-		const int Needed = Mine.bCrowdAtMostAll ? std::min(Mine.Crowd, int(Players.size())) : Mine.Crowd;
+		const int Able = int(std::count_if(Players.begin(), Players.end(), [&](int Player)
+			{ return Crowds[S].count(Player) || Mine.Except == None || !Holds(Mine.Except, Player); }));
+		const int Needed = Mine.bCrowdAtMostAll ? std::min(Mine.Crowd, Able) : Mine.Crowd;
 		if ((Mine.Done == Trigger::When && Holds(Mine.When, -1)) || (Needed > 0 && int(Crowds[S].size()) >= Needed))
 		{
 			Finish(S, StepStatus::Done, -1);
@@ -593,6 +596,7 @@ struct Exhaustive
 		int Cost = Never;
 		bool bExpanded = false, bForced = false, bAlive = false;
 		std::vector<std::pair<int, bool>> To;
+		std::vector<std::array<int, 3>> By; // for each of these, what was done: its kind, which one, and by whom or to what
 		std::vector<int> ByTime; // what happens if nobody does anything
 	};
 	std::vector<Node> Nodes;
@@ -621,6 +625,24 @@ struct Exhaustive
 			!IsFinished(Nodes[std::size_t(It->second)].S.Quests[std::size_t(Root)]);
 	}
 
+	/** The same with other times left. */
+	static std::vector<std::int64_t> KeyWithoutTime(State S)
+	{
+		for (std::int64_t& Deadline : S.Deadlines)
+		{
+			Deadline = Deadline == TimerOff ? TimerOff : S.NowMs;
+		}
+		return Key(S);
+	}
+
+	/** Whether there is a time, with everything else as in this dead end, at which it is one and nothing ever ends the quest. */
+	bool LastsForeverAtSomeTime(const State& S) const
+	{
+		const std::vector<std::int64_t> Wanted = KeyWithoutTime(S);
+		return std::any_of(Nodes.begin(), Nodes.end(), [&](const Node& Mine)
+			{ return !Mine.bAlive && !Mine.bForced && KeyWithoutTime(Mine.S) == Wanted && !FailsByItself(Mine.S); });
+	}
+
 	/** Whether the quest fails in the end if nobody does anything. */
 	bool FailsByItself(const State& S) const
 	{
@@ -639,37 +661,57 @@ struct Exhaustive
 		return Visit(Visit, Ids.at(Key(S)));
 	}
 
-	/** Pairs of events of which one order leaves the quest dead or failed and the other does not. Without chance and timers. */
-	std::set<std::pair<int, int>> RuinousRaces(const std::shared_ptr<const Program>& P) const
+	/**
+	 * Gives the same number to states that nobody could ever tell apart by watching how the quest stands, whatever is
+	 * done next. Two states differ if the quest stands differently, or if doing the same in both leads to states that differ.
+	 */
+	std::vector<int> Futures() const
 	{
-		std::set<std::pair<int, int>> Found;
-		Machine M(P);
-		std::vector<bool> bRead(P->Facts.size());
-		for (const reuse::questgraph::Node& N : P->Nodes)
+		std::vector<int> Group(Nodes.size());
+		for (std::size_t Count = 0;;)
 		{
-			for (const int F : {N.A, N.Kind == Op::Pair ? N.B : N.A})
+			std::map<std::pair<int, std::set<std::pair<std::array<int, 3>, int>>>, int> Known;
+			std::vector<int> Next(Nodes.size());
+			for (std::size_t Id = 0; Id < Nodes.size(); ++Id)
 			{
-				if (N.Kind == Op::Pair || N.Kind == Op::Value)
+				std::set<std::pair<std::array<int, 3>, int>> Ways;
+				for (std::size_t I = 0; I < Nodes[Id].To.size(); ++I)
 				{
-					bRead[std::size_t(F)] = true;
+					Ways.insert({Nodes[Id].By[I], Group[std::size_t(Nodes[Id].To[I].first)]});
 				}
+				const int Now = int(Nodes[Id].S.Quests[std::size_t(Root)]);
+				Next[Id] = Known.try_emplace({Now, std::move(Ways)}, int(Known.size())).first->second;
 			}
+			Group = std::move(Next);
+			if (Known.size() == Count)
+			{
+				return Group;
+			}
+			Count = Known.size();
 		}
-		// What an event does to facts that nothing reads is no reason to call it part of a race.
-		const auto ReadKey = [&](State S)
-		{
-			for (std::size_t F = 0; F < P->Facts.size(); ++F)
-			{
-				const Fact& Mine = P->Facts[F];
-				for (int Slot = 0; Slot < MaxPlayers && !bRead[F]; ++Slot)
-				{
-					(Mine.bPlayer ? S.Private[std::size_t(Slot * P->NumPrivate + Mine.Index)] : S.Shared[std::size_t(Mine.Index)]) = 0;
-				}
-			}
-			return Key(S);
-		};
+	}
+
+	using Pairs = std::set<std::pair<int, int>>;
+
+	struct Races
+	{
+		Pairs Must; // each of the two events makes a difference to how the quest can go on, so this has to be found
+		Pairs May;  // each of the two events changes something, though perhaps nothing that ever makes a difference
+	};
+
+	/**
+	 * Pairs of events of two players for which one order ruins the quest and the other does not. An order ruins the quest
+	 * if the quest has then failed or can no longer be finished, unless the first event has just finished it: what a
+	 * quest that starts again after that comes to has nothing to do with the order. An event that would do nothing by
+	 * itself takes no part in a race: its player was too early, not too slow. Without chance and timers.
+	 */
+	Races RuinousRaces(const std::shared_ptr<const Program>& P) const
+	{
+		Races Found;
+		Machine M(P);
+		const std::vector<int> Future = Futures();
 		const int NumEvents = int(P->Events.size());
-		const auto Ruined = [&](const State& S) { return (S.Quests[std::size_t(Root)] == QuestStatus::Failed && !P->Quests[std::size_t(Root)].bRepeatable) || IsDead(S); };
+		const auto StatusOf = [&](const State& S) { return S.Quests[std::size_t(Root)]; };
 		for (const Node& Mine : Nodes)
 		{
 			const auto Run = [&](std::vector<std::pair<int, int>> Acts)
@@ -683,6 +725,20 @@ struct Exhaustive
 				std::fill(After.Runs.begin(), After.Runs.end(), 0);
 				return After;
 			};
+			const auto Ruins = [&](const std::pair<int, int>& First, const std::pair<int, int>& Second)
+			{
+				if (StatusOf(Mine.S) != QuestStatus::Completed && StatusOf(Run({First})) == QuestStatus::Completed)
+				{
+					return false;
+				}
+				const State End = Run({First, Second});
+				return (StatusOf(End) == QuestStatus::Failed && !P->Quests[std::size_t(Root)].bRepeatable) || IsDead(End);
+			};
+			const auto Changes = [&](const std::pair<int, int>& Act) { return Key(Run({Act})) != Key(Mine.S); };
+			const auto Matters = [&](const std::pair<int, int>& Act)
+			{
+				return Future[std::size_t(Ids.at(Key(Run({Act}))))] != Future[std::size_t(Ids.at(Key(Mine.S)))];
+			};
 			for (int A = 0; A < NumEvents * MaxPlayers && Mine.bExpanded &&
 				(!IsFinished(Mine.S.Quests[std::size_t(Root)]) || P->Quests[std::size_t(Root)].bRepeatable); ++A)
 			{
@@ -694,10 +750,15 @@ struct Exhaustive
 						const Event& E = P->Events[std::size_t(Act.first)];
 						return !E.bWorld && !E.bBuiltIn && (Mine.S.Present >> Act.second & 1) != 0;
 					};
-					if (First.second != Second.second && CanAct(First) && CanAct(Second) && ReadKey(Run({First})) != ReadKey(Mine.S) &&
-						ReadKey(Run({Second})) != ReadKey(Mine.S) && Ruined(Run({First, Second})) != Ruined(Run({Second, First})))
+					if (First.second != Second.second && CanAct(First) && CanAct(Second) &&
+						Ruins(First, Second) != Ruins(Second, First) && Changes(First) && Changes(Second))
 					{
-						Found.insert({std::min(First.first, Second.first), std::max(First.first, Second.first)});
+						const std::pair<int, int> Both(std::min(First.first, Second.first), std::max(First.first, Second.first));
+						Found.May.insert(Both);
+						if (Matters(First) && Matters(Second))
+						{
+							Found.Must.insert(Both);
+						}
 					}
 				}
 			}
@@ -749,6 +810,7 @@ struct Exhaustive
 		M.SetLog(&Seen);
 		bool bTime = false, bLoopsAtStart = false;
 		std::vector<int> HeldAtStart;
+		std::array<int, 3> Doing{};
 		const auto Arrive = [&](int From, int Cost, bool bReliable, State S)
 		{
 			std::fill(S.Runs.begin(), S.Runs.end(), 0);
@@ -764,6 +826,7 @@ struct Exhaustive
 			if (From >= 0)
 			{
 				Nodes[std::size_t(From)].To.push_back({It->second, bReliable});
+				Nodes[std::size_t(From)].By.push_back(Doing);
 				if (bTime)
 				{
 					Nodes[std::size_t(From)].ByTime.push_back(It->second);
@@ -845,6 +908,7 @@ struct Exhaustive
 			if (Nodes[std::size_t(Id)].bForced)
 			{
 				bTime = true;
+				Doing = {0, 0, 0};
 				Try(Id, Cost + 1, true, S, [&] { M.Advance(S.NowMs, 1); });
 				bTime = false;
 				continue;
@@ -854,6 +918,7 @@ struct Exhaustive
 				State Later = S;
 				++Later.NowMs;
 				bTime = true;
+				Doing = {1, 0, 0};
 				Arrive(Id, Cost, true, Later);
 				bTime = false;
 			}
@@ -865,6 +930,7 @@ struct Exhaustive
 					const Event& Mine = P.Events[std::size_t(E)];
 					if (!Mine.bBuiltIn && (Mine.bWorld ? Slot == 0 : bHere))
 					{
+						Doing = {2, E, Slot};
 						Try(Id, Cost + 1, !Mine.bChance, S, [&] { M.Raise(E, Slot); });
 					}
 				}
@@ -874,16 +940,19 @@ struct Exhaustive
 					for (int V = Mine.Low; V <= Mine.High && Mine.bWorld && (Mine.bPlayer ? bHere : Slot == 0); ++V)
 					{
 						const bool bFree = Mine.Direction == 0 && !Mine.bChance;
+						Doing = {3 + V - Mine.Low, F, Slot};
 						Try(Id, Cost + (bFree ? 0 : 1), !Mine.bChance, S, [&] { M.SetFact(F, Mine.bPlayer ? Slot : None, V); });
 					}
 				}
 				if (bHere && std::popcount(S.Present) > P.MinPlayers)
 				{
+					Doing = {-1, 0, Slot};
 					Try(Id, Cost + 1, false, S, [&] { M.RemovePlayer(Slot); });
 				}
 			}
 			if (std::popcount(S.Present) < P.MaxParty)
 			{
+				Doing = {-2, 0, 0};
 				Try(Id, Cost + 1, false, S, [&] { M.AddPlayer(""); });
 			}
 		}
@@ -1030,15 +1099,22 @@ inline bool Play(const std::shared_ptr<const Program>& P, const Problem& Mine, M
 
 // ---------------------------------------------------------------------- random quests
 
-/** Writes small quests that use every part of the format, right by construction. */
+enum class Size
+{
+	Small, // so that every state can be walked through
+	Wide,  // few steps too, but up to three players and the rarer ways to combine things
+	Big
+};
+
+/** Writes quests that use every part of the format, right by construction. */
 class Writer
 {
 public:
-	Writer(std::uint64_t Seed, bool bInBigSize) : D(Seed), bBig(bInBigSize) {}
+	Writer(std::uint64_t Seed, Size InSize) : D(Seed), bBig(InSize == Size::Big), bWide(InSize == Size::Wide) {}
 
 	std::string Write()
 	{
-		const int Most = bBig ? 1 + D.Roll(4) : 1 + D.Roll(2);
+		const int Most = bBig ? 1 + D.Roll(4) : 1 + D.Roll(bWide ? 3 : 2);
 		const int Least = D.Chance(70) ? 1 : 1 + D.Roll(Most);
 		Text = "players " + std::to_string(Least) + (Most > Least ? ".." + std::to_string(Most) : "") + "\n";
 		const int NumFacts = 1 + D.Roll(bBig ? 5 : 2), NumWorld = D.Roll(bBig ? 4 : 3), NumEvents = 2 + D.Roll(bBig ? 5 : 2);
@@ -1063,7 +1139,8 @@ public:
 			const bool bLeft = D.Chance(50);
 			const bool bWorld = !bLeft && !WorldEvents.empty() && D.Chance(30);
 			Text += "rule on " + (bLeft ? std::string(D.Chance(70) ? "player_left" : "player_joined") : D.Pick(bWorld ? WorldEvents : PlayerEvents));
-			Text += (D.Chance(60) ? " if " + Condition(!bWorld, 1) : "") + " do " + Effect(!bWorld) + "\n";
+			Text += (D.Chance(60) ? " if " + Condition(!bWorld, 1) : "") + " do " + Effect(!bWorld);
+			Text += (Wide(40) ? ", " + Effect(!bWorld) : "") + "\n";
 		}
 		const int NumQuests = D.Chance(bBig ? 50 : 20) ? 2 : 1;
 		for (int Q = 0; Q < NumQuests; ++Q)
@@ -1140,8 +1217,20 @@ private:
 		return Part;
 	}
 
+	bool Wide(int Percent) { return bWide && D.Chance(Percent); }
+
 	std::string Condition(bool bActor, int Depth)
 	{
+		if (Wide(8))
+		{
+			static const std::vector<std::string> Words{"done(", "active(", "failed("};
+			return (D.Chance(30) ? "not " : "") + D.Pick(Words) + "q0)";
+		}
+		if (Wide(4))
+		{
+			static const std::vector<std::string> Others{"players < 2", "players == 2", "players == 3", "players != 1"};
+			return D.Pick(Others);
+		}
 		if (Depth > 0 && D.Chance(35))
 		{
 			return "(" + Condition(bActor, Depth - 1) + (D.Chance(50) ? " and " : " or ") + Condition(bActor, Depth - 1) + ")";
@@ -1159,6 +1248,14 @@ private:
 
 	std::string Effect(bool bActor)
 	{
+		for (int Try = 0; Try < 5 && bActor && Wide(25); ++Try)
+		{
+			const Known& F = D.Pick(Facts);
+			if (F.bPlayer && !F.bWorld)
+			{
+				return "everyone." + F.Name + " = " + Value(F.Kind) + ", player." + F.Name + " = " + Value(F.Kind); // it changes hands
+			}
+		}
 		for (int Try = 0; Try < 20; ++Try)
 		{
 			const Known& F = D.Pick(Facts);
@@ -1178,10 +1275,17 @@ private:
 	{
 		Text += "quest " + Name + "\n";
 		const bool bByEvent = D.Chance(25);
-		Text += bByEvent ? "  start on " + D.Pick(PlayerEvents) + "\n" : D.Chance(15) ? "  start when " + Condition(false, 0) + "\n" : "";
+		const bool bByOther = bByEvent && Wide(40);
+		static const std::vector<std::string> BuiltIn{"player_joined", "player_left"};
+		Text += bByOther ? "  start on " + D.Pick(WorldEvents.empty() || D.Chance(40) ? BuiltIn : WorldEvents) + "\n" :
+			bByEvent ? "  start on " + D.Pick(PlayerEvents) + "\n" : D.Chance(15) ? "  start when " + Condition(false, 0) + "\n" : "";
 		Text += bByEvent && D.Chance(40) ? "  repeatable\n" : "";
 		Text += D.Chance(15) ? "  fail when " + Condition(false, 1) + "\n" : "";
 		Text += D.Chance(15) ? "  reward prize\n" : "";
+		if (Wide(25))
+		{
+			AddFact("own_" + Name, false);
+		}
 		const int NumSteps = bBig ? 3 + D.Roll(7) : 2 + D.Roll(3);
 		std::vector<std::string> Mine;
 		std::vector<int> bReplaced;
@@ -1204,7 +1308,7 @@ private:
 			}
 			bReplaced.push_back(bInstead);
 			Text += !bInstead && D.Chance(20) ? "    choice c0\n" : "";
-			Text += D.Chance(15) ? "    only if " + Condition(false, 0) + "\n" : "";
+			Text += D.Chance(15) ? "    only if " + Condition(false, bWide) + "\n" : "";
 			Text += D.Chance(8) ? "    skip when " + Condition(false, 0) + "\n" : "";
 			const int Way = D.Roll(10);
 			bool bActor = false, bWaits = false;
@@ -1220,7 +1324,9 @@ private:
 				else if (!bWorld && D.Chance(25))
 				{
 					static const std::vector<std::string> Crowds{" by all players", " by 2 players", " by 2 or all players"};
-					Text += D.Pick(Crowds) + (D.Chance(50) ? " within " + Duration() : "");
+					const std::string Crowd = D.Pick(Crowds);
+					Text += Crowd + ((bBig || bWide) && Crowd != Crowds[1] && D.Chance(40) ? " except " + Condition(true, 0) : "");
+					Text += D.Chance(50) ? " within " + Duration() : "";
 					bActor = false;
 				}
 				Text += D.Chance(35) ? " if " + Condition(!bWorld, 1) + "\n" : "\n";
@@ -1247,13 +1353,14 @@ private:
 			}
 			if (D.Chance(12))
 			{
-				Text += "    fail on " + D.Pick(PlayerEvents) + (D.Chance(40) ? " if " + Condition(true, 0) : "") + "\n";
+				const bool bOther = Wide(30);
+				Text += "    fail on " + (bOther ? D.Pick(WorldEvents.empty() ? BuiltIn : WorldEvents) : D.Pick(PlayerEvents)) + (!bOther && D.Chance(40) ? " if " + Condition(true, 0) : "") + "\n";
 				bFails = true;
 			}
 			if (bFails)
 			{
 				static const std::vector<std::string> Ways{"retry", "skip", "ends quest"};
-				Text += "    failure " + (D.Chance(30) ? "retry from " + Step : D.Pick(Ways)) + (D.Chance(30) ? " do " + Effect(false) : "") + "\n";
+				Text += "    failure " + (D.Chance(30) ? "retry from " + (Wide(70) && I > 0 ? D.Pick(Mine) : Step) : D.Pick(Ways)) + (D.Chance(30) ? " do " + Effect(false) : "") + "\n";
 			}
 			Text += D.Chance(60) ? "    do " + Effect(bActor) + (D.Chance(30) ? ", " + Effect(bActor) : "") + "\n" : "";
 			Text += D.Chance(20) ? "    reward " + std::string(D.Chance(50) ? "prize" : "points 50") + (bActor && D.Chance(50) ? " to player" : "") + "\n" : "";
@@ -1263,7 +1370,7 @@ private:
 	}
 
 	Dice D;
-	bool bBig;
+	bool bBig, bWide;
 	std::string Text;
 	std::vector<Known> Facts;
 	std::vector<std::string> PlayerEvents, WorldEvents, StepNames;

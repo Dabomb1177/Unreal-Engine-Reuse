@@ -22,6 +22,7 @@ struct Fact
 	bool bWorld = false;  // changed by the game, never by a quest
 	bool bSecret = false; // never sent to clients
 	bool bChance = false; // it may change, but players cannot count on it
+	bool bFromCode = false; // the file says that no trigger on the map sets it
 	int Direction = 0;    // 1 only rises, -1 only falls
 	std::int32_t Low = 0, High = 1, Default = 0;
 	std::vector<std::string> Values; // names of a Choice
@@ -79,6 +80,7 @@ struct Event
 	bool bWorld = false;
 	bool bChance = false;
 	bool bBuiltIn = false; // player_joined and player_left
+	bool bFromCode = false; // the file says that no trigger on the map raises it
 	int If = None;         // it can only happen while this holds
 	std::vector<Listener> Listeners;
 	int Line = 0;
@@ -119,6 +121,7 @@ struct Step
 	int Times = 1;
 	int Crowd = 0;               // different players needed, 0 meaning one is enough
 	bool bCrowdAtMostAll = false; // everyone is enough when fewer players than Crowd are present
+	int Except = None;            // players for whom this holds are not waited for then
 	std::int64_t WindowMs = 0;   // the crowd has this long from the first player on
 	std::int64_t WaitMs = 0, LimitMs = 0;
 
@@ -204,6 +207,9 @@ struct ParseResult
 };
 
 ParseResult Parse(std::string_view Text);
+
+/** "; did you mean ...?" with the name that is most like the wrong one, or nothing if none is. */
+std::string Suggest(std::string_view Wrong, const std::vector<std::string>& Names);
 
 /** Calls Visit(const Node&) for every node of a condition. */
 template <class F> void VisitCondition(const Program& P, int Root, F&& Visit)

@@ -21,6 +21,9 @@ inline constexpr std::int32_t MaxValues = 4096;  // of one fact that is followed
 inline constexpr std::int32_t NoBound = 1 << 29; // larger than any difference between two timers
 inline constexpr std::size_t MaxPieces = 200;    // into which the times left in one state may fall
 inline constexpr int NoCost = 1 << 30;
+inline constexpr std::uint32_t EdgesPerAction = 50; // that can be followed in the time one action takes
+inline constexpr int MostStates = 100'000'000;
+inline constexpr std::int64_t ActionsPerState = 40; // on average; quests need about 15
 
 template <class T> std::size_t Ix(T Index) { return std::size_t(Index); }
 
@@ -365,8 +368,10 @@ struct Phase
 class Explorer
 {
 public:
-	Explorer(std::shared_ptr<const Program> InOriginal, int InRoot, int InMaxStates)
-		: Original(std::move(InOriginal)), Root(InRoot), MaxStates(InMaxStates)
+	Explorer(std::shared_ptr<const Program> InOriginal, int InRoot, int InMaxStates, int InMaxMegabytes)
+		: Original(std::move(InOriginal)), Root(InRoot), MaxStates(std::clamp(InMaxStates, 1, MostStates)),
+		  MaxActions(MaxStates * ActionsPerState), RaceBudget(MaxActions),
+		  MaxMegabytes(std::max(1, InMaxMegabytes))
 	{
 		std::shared_ptr<Program> Copy = std::make_shared<Program>(*Original);
 		FoldCounts(*Copy);
@@ -386,6 +391,21 @@ public:
 		Blank = Machine::Fresh(*P);
 		M.SetLog(&Seen);
 		M.KeepOutputs(false);
+		std::map<std::string, std::vector<int>> ByName;
+		for (std::size_t R = 0; R < P->Rewards.size(); ++R)
+		{
+			if (P->Rewards[R].Amount == 0 && P->Rewards[R].Quest == Root)
+			{
+				ByName[P->Rewards[R].Name].push_back(int(R));
+			}
+		}
+		for (auto& [Name, Lines] : ByName)
+		{
+			if (Lines.size() > 1)
+			{
+				SameReward.push_back(std::move(Lines));
+			}
+		}
 		Scripts.Add({});
 		Zones.Add(Zone());
 		Turns.Add({None});
@@ -466,7 +486,17 @@ public:
 					Limits.insert("more than " + std::to_string(MaxStates) + " states");
 					return;
 				}
+				if (Packed.size() * sizeof(Packed[0]) + PhaseBytes > Ix(MaxMegabytes) << 20)
+				{
+					Limits.insert("more than " + std::to_string(MaxMegabytes) + " MB");
+					return;
+				}
 				Expand(Id);
+				if (NumActions >= MaxActions)
+				{
+					Limits.insert("more than " + std::to_string(MaxActions) + " actions");
+					return;
+				}
 			}
 			std::vector<std::uint32_t>().swap(Buckets[Cost]);
 		}
@@ -479,7 +509,7 @@ public:
 		return Result;
 	}
 
-	/** Marks the states from which the quest can be completed. Unexplored states count as if it could. */
+	/** Marks the states from which the quest can be completed. States not explored to the end count as if it could. */
 	void FindAlive()
 	{
 		std::vector<std::uint32_t> First(Nodes.size() + 2, 0), From(Edges.size()), Way(Edges.size());
@@ -661,7 +691,8 @@ public:
 	 */
 	template <class W, class F> void FindRaces(std::uint32_t Id, W&& Wanted, F&& Found)
 	{
-		if (!ZoneOf(Id).Unforce() || !Nodes[Id].bExpanded || (IsFinished(Nodes[Id].Status) && !P->Quests[Ix(Root)].bRepeatable))
+		if (RaceBudget <= 0 || !ZoneOf(Id).Unforce() || !Nodes[Id].bExpanded ||
+			(IsFinished(Nodes[Id].Status) && !P->Quests[Ix(Root)].bRepeatable))
 		{
 			return;
 		}
@@ -679,7 +710,7 @@ public:
 		Script Answers(AllClasses);
 		const auto Kept = [&](State S)
 		{
-			Normalize(S);
+			Forget(S); // without sorting the players: which of them has something can be all that changes
 			return S;
 		};
 		MarkCounts(Base);
@@ -702,6 +733,10 @@ public:
 				int Outcomes = 0;
 				do
 				{
+					if (!SpendOnRaces())
+					{
+						return;
+					}
 					if (RunAction(Base, How, Answers) && !M.WasEndless() &&
 						(M.Get().Counts != Base.Counts || Pack(Kept(M.Get())) != Before))
 					{
@@ -734,6 +769,16 @@ public:
 		}
 	}
 
+	/** False when no more time is left for races. */
+	bool SpendOnRaces()
+	{
+		if (--RaceBudget <= 0)
+		{
+			Limits.insert("too many events can happen at the same moment");
+		}
+		return RaceBudget > 0;
+	}
+
 	void LimitRaces()
 	{
 		Limits.insert("two events at the same moment have more than " + std::to_string(MaxRaceOutcomes) + " outcomes");
@@ -749,6 +794,10 @@ public:
 				LimitRaces();
 				return;
 			}
+			if (!SpendOnRaces())
+			{
+				return;
+			}
 			Race R;
 			R.At = Id;
 			std::tie(R.First, R.Second) = std::move(Open.back());
@@ -761,9 +810,10 @@ public:
 					Cell(Known, Mine.Fact, Mine.Player) = Mine.Value;
 				}
 			}
-			bool bLostB = false, bLostA = false;
+			bool bLostB = false, bLostA = false, bDoneByA = false, bDoneByB = false;
 			std::optional<FactValue> Asked;
-			if (!RunPair(Known, R.First, R.Second, R.AfterBad, bLostB, Asked) || !RunPair(Known, R.Second, R.First, R.AfterGood, bLostA, Asked))
+			if (!RunPair(Known, R.First, R.Second, R.AfterBad, bLostB, bDoneByA, Asked) ||
+				!RunPair(Known, R.Second, R.First, R.AfterGood, bLostA, bDoneByB, Asked))
 			{
 				continue;
 			}
@@ -788,12 +838,13 @@ public:
 			const std::uint32_t FoundAB = Find(Base, R.AfterBad), FoundBA = Find(Base, R.AfterGood);
 			if (FoundAB == NoNode || FoundBA == NoNode)
 			{
-				continue; // only when the search was cut short
+				Limits.insert("two events at the same moment lead to where the search did not get");
+				continue;
 			}
-			const bool bRuinedAB = IsRuined(FoundAB), bRuinedBA = IsRuined(FoundBA);
+			const bool bRuinedAB = !bDoneByA && IsRuined(FoundAB), bRuinedBA = !bDoneByB && IsRuined(FoundBA);
 			R.bRuins = bRuinedAB != bRuinedBA;
 			// Coming second and changing nothing is how "first come, first served" looks.
-			if (!R.bRuins && (bLostA || bLostB || CanBecome(FoundAB, FoundBA) || CanBecome(FoundBA, FoundAB)))
+			if (!R.bRuins && (bLostA || bLostB || CanBecome(FoundAB, FoundBA) || CanBecome(FoundBA, FoundAB) || RaceBudget <= 0))
 			{
 				continue;
 			}
@@ -1232,6 +1283,12 @@ private:
 		if (bNew)
 		{
 			It->second = MakePhase(S);
+			PhaseBytes += PhaseKey.size() + It->second.bRewardMatters.size() / 8 + sizeof(Phase);
+			for (const std::vector<int>* List : {&It->second.DeadQuests, &It->second.DeadShared, &It->second.DeadPrivate, &It->second.FreeShared,
+				&It->second.FreePrivate, &It->second.SameAsSkipped, &It->second.Events, &It->second.WorldFacts})
+			{
+				PhaseBytes += List->size() * sizeof(int);
+			}
 		}
 		return It->second;
 	}
@@ -1297,7 +1354,7 @@ private:
 				for (int I = Mine.FirstStep; I < Mine.FirstStep + Mine.NumSteps; ++I)
 				{
 					const Step& T = P->Steps[Ix(I)];
-					for (const int Condition : {T.SkipWhen, T.OnlyIf, T.When, T.FailWhen})
+					for (const int Condition : {T.SkipWhen, T.OnlyIf, T.When, T.FailWhen, T.Except})
 					{
 						ReadsOf(bMay[Ix(I)] ? Condition : None, bFact, bStep, bQuest, bPlayers);
 					}
@@ -1328,16 +1385,15 @@ private:
 		{
 			return R.Quest == Root && !bOver && (R.Step == None || bMay[Ix(R.Step)]);
 		};
-		for (std::size_t A = 0; A < P->Rewards.size(); ++A)
+		for (const std::vector<int>& Lines : SameReward)
 		{
-			for (std::size_t B = 0; B < P->Rewards.size(); ++B)
+			// What one line has given keeps the others from giving it, and also itself.
+			if (std::any_of(Lines.begin(), Lines.end(), [&](int R) { return MayGive(P->Rewards[Ix(R)]); }))
 			{
-				const Reward &Mine = P->Rewards[A], &Other = P->Rewards[B];
-				if (A != B && Mine.Amount == 0 && Other.Amount == 0 && Mine.Quest == Root && Other.Quest == Root &&
-					Mine.Name == Other.Name && (MayGive(Mine) || MayGive(Other)))
+				bPlayers = true;
+				for (const int R : Lines)
 				{
-					// What Mine has given keeps Other from giving it, and also Mine itself.
-					Ph.bRewardMatters[A] = bPlayers = true;
+					Ph.bRewardMatters[Ix(R)] = true;
 				}
 			}
 		}
@@ -1384,6 +1440,7 @@ private:
 						Watch(T.OnlyIf);
 						Watch(T.FailWhen);
 						Watch(S.Steps[Ix(I)] == StepStatus::Running ? T.When : None);
+						Watch(S.Steps[Ix(I)] == StepStatus::Running ? T.Except : None);
 					}
 				}
 			}
@@ -1454,10 +1511,10 @@ private:
 	bool SamePlayer(const State& S, int A, int B) const { return ComparePlayers(S, A, B) == 0; }
 
 	/**
-	 * Brings a state into the form in which it is stored. Order says which slot each player had before.
-	 * bNoTime: another timer runs out at this same moment, so the game cannot change any fact before that.
+	 * Takes out what nothing depends on any more. bNoTime: another timer runs out at this same moment, so the game
+	 * cannot change any fact before that.
 	 */
-	void Normalize(State& S, std::array<int, MaxPlayers>* Order = nullptr, bool bNoTime = false)
+	const Phase& Forget(State& S, bool bNoTime = false)
 	{
 		const Phase& Ph = PhaseOf(S);
 		for (const int Q : Ph.DeadQuests)
@@ -1490,21 +1547,30 @@ private:
 		}
 		S.Runs = Blank.Runs;
 		S.Random = 0;
+		for (int Slot = 0; Slot < MaxPlayers; ++Slot)
+		{
+			for (std::size_t I = 0; I < Ph.DeadPrivate.size() && (S.Present >> Slot & 1) != 0; ++I)
+			{
+				S.Private[Ix(Slot * P->NumPrivate + Ph.DeadPrivate[I])] = Blank.Private[Ix(Ph.DeadPrivate[I])];
+			}
+			for (std::size_t I = 0; I < Ph.FreePrivate.size() && !bNoTime && (S.Present >> Slot & 1) != 0; ++I)
+			{
+				S.Private[Ix(Slot * P->NumPrivate + Ph.FreePrivate[I])] = Unknown;
+			}
+		}
+		return Ph;
+	}
 
+	/** Brings a state into the form in which it is stored. Order says which slot each player had before. */
+	void Normalize(State& S, std::array<int, MaxPlayers>* Order = nullptr, bool bNoTime = false)
+	{
+		const Phase& Ph = Forget(S, bNoTime);
 		std::array<int, MaxPlayers> Sorted{};
 		int Players = 0;
 		for (int Slot = 0; Slot < MaxPlayers; ++Slot)
 		{
 			if (S.Present >> Slot & 1)
 			{
-				for (const int F : Ph.DeadPrivate)
-				{
-					S.Private[Ix(Slot * P->NumPrivate + F)] = Blank.Private[Ix(F)];
-				}
-				for (std::size_t I = 0; I < Ph.FreePrivate.size() && !bNoTime; ++I)
-				{
-					S.Private[Ix(Slot * P->NumPrivate + Ph.FreePrivate[I])] = Unknown;
-				}
 				Sorted[Ix(Players++)] = Slot;
 			}
 		}
@@ -2053,9 +2119,11 @@ private:
 
 	/**
 	 * Both events one after the other, with the outcomes of chance they had alone. False if that cannot be. Asked is a
-	 * fact that has to be decided first, if there is one.
+	 * fact that has to be decided first, if there is one. bDoneByFirst: the first event has finished the quest, so
+	 * whatever happens to it when it starts again has nothing to do with the order.
 	 */
-	bool RunPair(const State& From, const Move& First, const Move& Second, State& End, bool& bSecondLost, std::optional<FactValue>& Asked)
+	bool RunPair(const State& From, const Move& First, const Move& Second, State& End, bool& bSecondLost, bool& bDoneByFirst,
+		std::optional<FactValue>& Asked)
 	{
 		ReplayChooser Chance(P->Facts);
 		std::vector<FactValue> Rolls = First.Rolls;
@@ -2068,6 +2136,7 @@ private:
 		{
 			return false;
 		}
+		bDoneByFirst = From.Quests[Ix(Root)] != QuestStatus::Completed && M.Get().Quests[Ix(Root)] == QuestStatus::Completed;
 		// A count that the first event has started anew only gets to 1 by the second.
 		const std::vector<Listener>& Listeners = P->Events[Ix(Second.Event)].Listeners;
 		bSecondLost = std::any_of(Listeners.begin(), Listeners.end(), [&](const Listener& L)
@@ -2137,7 +2206,7 @@ private:
 		return Id == NoNode;
 	}
 
-	/** Whether one state can still turn into another, whatever the timers say. Says no when that takes too long to find out. */
+	/** Whether one state can still turn into another, whatever the timers say. Means nothing once RaceBudget is used up. */
 	bool CanBecome(std::uint32_t From, std::uint32_t To)
 	{
 		const std::uint64_t* const Goal = &Packed[Ix(To) * (Words + 1)];
@@ -2147,10 +2216,14 @@ private:
 		{
 			Open.push_back(Id);
 		}
-		for (std::size_t I = 0; I < Open.size() && RaceBudget > 0; ++I)
+		for (std::size_t I = 0; I < Open.size(); ++I)
 		{
-			for (std::uint32_t E = Nodes[Open[I]].FirstEdge; E < Nodes[Open[I]].FirstEdge + Nodes[Open[I]].NumEdges; ++E, --RaceBudget)
+			for (std::uint32_t E = Nodes[Open[I]].FirstEdge; E < Nodes[Open[I]].FirstEdge + Nodes[Open[I]].NumEdges; ++E)
 			{
+				if (E % EdgesPerAction == 0 && !SpendOnRaces())
+				{
+					return false;
+				}
 				const std::uint32_t Next = Edges[E] >> 1;
 				if (Visited[Next] != Round)
 				{
@@ -2192,6 +2265,12 @@ private:
 		int Outcomes = 0;
 		do
 		{
+			if (NumActions >= MaxActions)
+			{
+				Limits.insert("more than " + std::to_string(MaxActions) + " actions");
+				bCutShort = true;
+				return;
+			}
 			++NumActions;
 			std::vector<int> Held;
 			bool bRests = From != NoNode || RunBegin(How.Value, Answers, Held);
@@ -2220,6 +2299,7 @@ private:
 		if (Outcomes >= MaxOutcomes)
 		{
 			Limits.insert("one action has more than " + std::to_string(MaxOutcomes) + " outcomes");
+			bCutShort = true;
 		}
 	}
 
@@ -2319,9 +2399,16 @@ private:
 		}
 	}
 
+	/** Tries everything that can happen in a state. If that is cut short, the state does not count as explored. */
 	void Expand(std::uint32_t Id)
 	{
-		Nodes[Id].bExpanded = true;
+		bCutShort = false;
+		TryEverything(Id);
+		Nodes[Id].bExpanded = !bCutShort;
+	}
+
+	void TryEverything(std::uint32_t Id)
+	{
 		Nodes[Id].FirstEdge = std::uint32_t(Edges.size());
 		if (IsFinished(Nodes[Id].Status) && (!P->Quests[Ix(Root)].bRepeatable || Live))
 		{
@@ -2478,12 +2565,17 @@ private:
 	const Program* P = nullptr;
 	int Root;
 	int MaxStates;
+	std::int64_t MaxActions, RaceBudget;
+	int MaxMegabytes;
+	std::size_t PhaseBytes = 0;
+	bool bCutShort = false;
 	const Machine* Live = nullptr;
 	bool bOnlyReliable = false;
 	Machine M;
 	State Blank; // the values every state starts from when it is unpacked
 	std::vector<int> Weights;
 	std::vector<Classes> AllClasses;
+	std::vector<std::vector<int>> SameReward; // lines of the quest that give the same thing
 
 	std::vector<bool> bQuestMatters, bRewardTracked;
 	std::vector<int> SharedBits, PrivateBits, StepBits, CountBits;
@@ -2504,6 +2596,5 @@ private:
 	std::map<std::vector<std::uint64_t>, std::uint32_t> ByState;
 	std::vector<std::uint32_t> SameState, Visited;
 	std::uint32_t Round = 0;
-	std::int64_t RaceBudget = 50'000'000;
 };
 }

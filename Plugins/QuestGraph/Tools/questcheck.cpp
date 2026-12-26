@@ -2,8 +2,9 @@
 //   cd Plugins/QuestGraph
 //   clang++ -std=c++20 -O2 -ISource/QuestGraph/Public -ISource/QuestGraph/Private Tools/questcheck.cpp Source/QuestGraph/Private/Core/*.cpp -o questcheck
 //   ./questcheck [--states N] file.quest ...
-// Exit code 0: every file passed. 1: errors, or not everything could be tried. 2: a file could not be read.
+// Exit code 0: every file passed. 1: errors, or not everything could be tried. 2: a file could not be read, or none was named.
 #include "Core/QuestChecker.h"
+#include "Core/QuestMap.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -16,7 +17,7 @@ int main(int Count, char** Arguments)
 {
 	using namespace reuse::questgraph;
 	CheckOptions Options;
-	int ExitCode = Count < 2 ? 2 : 0;
+	int ExitCode = 0, Files = 0;
 	for (int I = 1; I < Count; ++I)
 	{
 		const std::string Name = Arguments[I];
@@ -25,6 +26,7 @@ int main(int Count, char** Arguments)
 			Options.MaxStates = std::max(1, std::atoi(Arguments[++I]));
 			continue;
 		}
+		++Files;
 		std::ifstream File(Name, std::ios::binary);
 		if (!File)
 		{
@@ -45,7 +47,20 @@ int main(int Count, char** Arguments)
 			std::fputs(Report.Text(*Parsed.Quests, Name).c_str(), stdout);
 			bPassed = Report.Passed();
 		}
+		if (bPassed)
+		{
+			std::printf("It takes for granted that the map and the game have:\n");
+			for (const std::string& Need : NeedsOf(*Parsed.Quests))
+			{
+				std::printf("    %s\n", Need.c_str());
+			}
+		}
 		ExitCode = std::max(ExitCode, bPassed ? 0 : 1);
+	}
+	if (Files == 0)
+	{
+		std::printf("nothing was checked; use: questcheck [--states N] file.quest ...\n");
+		return 2;
 	}
 	return ExitCode;
 }

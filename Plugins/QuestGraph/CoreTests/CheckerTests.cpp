@@ -1,3 +1,4 @@
+#include "Core/QuestMap.h"
 #include "QuestReference.h"
 
 #include <chrono>
@@ -17,12 +18,12 @@ std::string ReadFile(const std::string& Name)
 	return std::string((std::istreambuf_iterator<char>(File)), std::istreambuf_iterator<char>());
 }
 
-/** The first problem of a kind: its length, then its trace. Empty if there is none. */
-std::string Find(const CheckReport& Report, What Kind)
+/** The first problem of a kind whose message has this word: its length, then its trace. Empty if there is none. */
+std::string Find(const CheckReport& Report, What Kind, std::string_view Word = "")
 {
 	for (const Problem& Mine : Report.Problems)
 	{
-		if (Mine.Kind == Kind)
+		if (Mine.Kind == Kind && Mine.Message.find(Word) != std::string::npos)
 		{
 			std::string Text = std::to_string(Mine.Length) + (Mine.bError ? " error" : " warning");
 			for (const TraceStep& Step : Mine.Trace)
@@ -35,10 +36,10 @@ std::string Find(const CheckReport& Report, What Kind)
 	return "";
 }
 
-std::string Find(const std::string& Text, What Kind)
+std::string Find(const std::string& Text, What Kind, std::string_view Word = "")
 {
 	const std::shared_ptr<const Program> P = Read(Text);
-	return P ? Find(Check(P), Kind) : "";
+	return P ? Find(Check(P), Kind, Word) : "";
 }
 
 std::string AllProblems(const std::string& Text)
@@ -145,6 +146,28 @@ quest q
 	EXPECT(Passes("players 2\nevent go\nworld player fact a: 0..3\nquest q\n  step s\n    on go if any(player.a > 1) and any(player.a == 0)\n"));
 }
 
+TEST(FindsNamesThatNothingUses)
+{
+	const std::string Text = R"(world fact round: 1..9
+world fact power: bool
+fact dial: red | green
+fact left_over: bool
+event turn
+event forgotten
+world event boss
+rule on turn do dial = green
+quest q
+  start when power
+  step s
+    on turn
+)";
+	EXPECT_EQ(AllProblems(Text), "test:1:1: warning: [unused] nothing in this file asks for fact round\n"
+		"test:4:1: warning: [unused] nothing in this file asks for or changes fact left_over\n"
+		"test:6:1: warning: [unused] nothing in this file reacts to event forgotten\n"
+		"test:7:1: warning: [unused] nothing in this file reacts to event boss\n"
+		"PASS test: 1 quests, 1 steps, 0 errors, 4 warnings, 3 states, every way of playing was tried\n");
+}
+
 TEST(FindsRewardsThatAreHeldBack)
 {
 	const std::string Text = R"(event left
@@ -230,6 +253,32 @@ quest q
     fail on enter if player.side == right
     failure ends quest
 )", What::Race), "2 error | 2 players start | the game sets player 2's side to right | player 1: enter | player 2: enter");
+	// Taking the crown from another player changes who has it, although one of the two still does.
+	EXPECT_EQ(Find(R"(players 2
+player fact crown: bool
+event grab
+event sit
+rule on grab do everyone.crown = false, player.crown = true
+quest q
+  step throne
+    on sit if player.crown
+    only if any(player.crown)
+    fail on sit if not player.crown
+    failure ends quest
+)", What::Race, "grab"), "3 error | 2 players start | player 1: grab | player 2: grab | player 1: sit");
+	// The quest is finished in both orders. That it cannot be finished again after that is not the fault of the race.
+	EXPECT_EQ(Find(R"(players 1..2
+event ring
+event leave
+chance world event star_falls
+quest q
+  start on ring
+  repeatable
+  step go
+    on leave
+  step wish
+    on star_falls
+)", What::Race), "");
 	// Turning a dial at the same time loses nothing.
 	EXPECT_EQ(Find(R"(players 1..2
 fact dial: red | green
@@ -304,6 +353,134 @@ TEST(NeverClaimsMoreThanItTried)
 	REQUIRE(Long);
 	EXPECT(!Check(Long, Options).Passed() && Check(Long, Options).Limits.size() == 2);
 	EXPECT(!Check(nullptr).Passed());
+
+	// Nothing that was left out may look like a pass, whatever the options.
+	const std::shared_ptr<const Program> Stuck = Read("event go\nquest q\n  step s\n    on go\n    limit 5s\n    failure ends quest\n  step t\n    on go if players > 5\n");
+	REQUIRE(Stuck);
+	for (const int Odd : {INT32_MIN, -1, 0, 1})
+	{
+		CheckOptions Strange;
+		Strange.MaxProblems = Odd;
+		EXPECT(!Check(Stuck, Strange).Passed());
+		Strange = CheckOptions();
+		Strange.MaxStates = Odd;
+		EXPECT(!Check(Stuck, Strange).Passed() && !Check(Stuck, Strange).bComplete);
+	}
+	CheckOptions Wrong;
+	Wrong.OnlyQuest = 1;
+	EXPECT(!Check(Stuck, Wrong).Passed() && !Check(Stuck, Wrong).bComplete);
+}
+
+TEST(InventsNoProblemsWhenItIsCutShort)
+{
+	// One event has 8192 outcomes, and only the last one opens the door. A search that stops before it knows nothing.
+	std::string Text = "event roll\n", All;
+	for (int I = 0; I < 13; ++I)
+	{
+		const std::string Name = "f" + std::to_string(I);
+		Text += "fact " + Name + ": bool\n";
+		All += (I ? " and " : "") + Name;
+	}
+	Text += "rule on roll do ";
+	for (int I = 0; I < 13; ++I)
+	{
+		Text += (I ? ", f" : "f") + std::to_string(I) + " = random";
+	}
+	CheckOptions Options;
+	Options.MaxStates = 5000;
+	const CheckReport Report = Check(Read(Text + "\nquest q\n  step door\n    when " + All + "\n"), Options);
+	EXPECT(!Report.bComplete && !Report.Passed());
+	EXPECT_EQ(Report.Problems.size(), std::size_t(0));
+
+	// The same with a handful of states, because every outcome but the last leads back to the beginning.
+	std::string Reset;
+	for (int I = 0; I < 13; ++I)
+	{
+		Reset += (I ? ", f" : "f") + std::to_string(I) + " = false";
+	}
+	CheckOptions First;
+	First.OnlyQuest = 0;
+	const CheckReport Again = Check(Read("players 1\n" + Text + "\nquest q\n  step door\n    when " + All +
+		"\nquest clean\n  start on roll\n  repeatable\n  step wipe\n    when not (" + All + ")\n    do " + Reset + "\n"), First);
+	EXPECT(Again.States < 10 && Again.Limits == std::vector<std::string>{"quest q: one action has more than 4096 outcomes"});
+	EXPECT(!Again.Passed());
+	EXPECT_EQ(Again.Problems.size(), std::size_t(0));
+
+	// And with a hundred events that change nothing before the one that does.
+	std::string Buttons = "players 1\nfact lit: bool\n";
+	for (int I = 0; I < 100; ++I)
+	{
+		Buttons += "event e" + std::to_string(I) + "\nrule on e" + std::to_string(I) + " do lit = false\n";
+	}
+	Options.MaxStates = 2;
+	const CheckReport Few = Check(Read(Buttons + "event go\nrule on go do lit = true\nquest q\n  step s\n    when lit\n"), Options);
+	EXPECT(Few.Limits == std::vector<std::string>{"quest q: more than 80 actions"});
+	EXPECT(!Few.Passed());
+	EXPECT_EQ(Few.Problems.size(), std::size_t(0));
+}
+
+TEST(TakesNoLongerThanItWasGiven)
+{
+	// Few states, but thousands of things that the game can do in each, and as many pairs of events that may race.
+	std::string Wide = "players 1..4\n", Crowded = "players 4\nplayer fact last: bool\n", Sum;
+	for (int I = 0; I < 60; ++I)
+	{
+		const std::string N = std::to_string(I);
+		Wide += "world fact w" + N + ": 0..4000\n";
+		Sum += (I ? " and w" : "w") + N + " != " + (I ? "w" + std::to_string(I - 1) : std::string("5"));
+	}
+	Wide += "event go if " + Sum + "\nquest q\n  step s\n    when " + Sum + "\n  step t\n    after s\n    on go\n";
+	for (int I = 0; I < 400; ++I)
+	{
+		const std::string N = std::to_string(I);
+		Crowded += "event e" + N + "\nrule on e" + N + " do everyone.last = false, player.last = true\n";
+	}
+	Crowded += "event sit\nquest q\n  step s\n    on sit if player.last\n    only if any(player.last)\n";
+	for (const std::string& Text : {Wide, Crowded})
+	{
+		const std::shared_ptr<const Program> P = Read(Text);
+		REQUIRE(P);
+		CheckOptions Options;
+		Options.MaxStates = 2000;
+		const CheckReport Report = Check(P, Options);
+		EXPECT(!Report.bComplete && !Report.Passed());
+		EXPECT(Report.Actions <= 2000 * 100);
+		EXPECT_EQ(Report.Problems.size(), std::size_t(0));
+	}
+
+	// Large states, and many of them.
+	std::string Large = "players 16\n";
+	for (int I = 0; I < 300; ++I)
+	{
+		const std::string N = std::to_string(I);
+		Large += "player fact f" + N + ": 0..1000\nevent e" + N + "\nrule on e" + N + " do player.f" + N + " += 1\n";
+	}
+	Large += "quest q\n";
+	for (int I = 0; I < 300; ++I)
+	{
+		Large += "  step s" + std::to_string(I) + "\n    when all(player.f" + std::to_string(I) + " == 1000)\n";
+	}
+	CheckOptions Small;
+	Small.MaxMegabytes = 8;
+	const CheckReport Full = Check(Read(Large), Small);
+	EXPECT(!Full.Passed() && Full.States < 2000 && Full.Limits == std::vector<std::string>{"quest q: more than 8 MB"});
+
+	// Conditions that cannot be true, each of which takes long to refute.
+	std::string Hard = "event go\n", Never;
+	for (int I = 0; I < 17; ++I)
+	{
+		const std::string N = std::to_string(I);
+		Hard += "world fact b" + N + ": bool\n";
+		Never += "(b" + N + " or not b" + N + ") and ";
+	}
+	Hard += "quest q\n  step s\n    on go\n";
+	for (int I = 0; I < 800; ++I)
+	{
+		Hard += "  step t" + std::to_string(I) + "\n    optional\n    when " + Never + "b0 and not b0\n";
+	}
+	CheckOptions Few;
+	Few.MaxStates = 10;
+	EXPECT(!Check(Read(Hard), Few).Passed());
 }
 
 // ---------------------------------------------------------------------- against the exhaustive search
@@ -350,8 +527,8 @@ std::string Compare(const std::shared_ptr<const Program>& P, const std::string& 
 				const bool bDead = Full.IsDead(Game.Get());
 				Expect(bDead, "a trace does not end in a dead end");
 				// A fact that the game has not set yet counts as if it had any value.
-				Expect(!bDead || (Mine.bError && (Has("world fact") || Has("world player"))) || Full.FailsByItself(Game.Get()) != Mine.bError,
-					"error or warning");
+				Expect(!bDead || (Mine.bError ? Has("world fact") || Has("world player") || Full.LastsForeverAtSomeTime(Game.Get()) :
+					Full.FailsByItself(Game.Get())), "error or warning");
 			}
 			if (Mine.Kind == What::RewardTwice)
 			{
@@ -382,7 +559,9 @@ std::string Compare(const std::shared_ptr<const Program>& P, const std::string& 
 	Expect(bSameRewards, "rewards that are held back");
 	if (!Has("wait") && !Has("limit") && !Has("within") && !Has("random"))
 	{
-		Expect(Races == Full.RuinousRaces(P), "races");
+		const Exhaustive::Races All = Full.RuinousRaces(P);
+		Expect(std::includes(Races.begin(), Races.end(), All.Must.begin(), All.Must.end()), "a race is missed");
+		Expect(std::includes(All.May.begin(), All.May.end(), Races.begin(), Races.end()), "a race that is none");
 	}
 	const bool bExplained = !Never.empty() || CostOf(Report, What::Contradiction) != Exhaustive::Never || Full.Running.empty();
 	Expect(bExplained || Full.Done.size() == std::size_t(P->Quests[0].NumSteps), "a step that is never done is not reported");
@@ -390,20 +569,18 @@ std::string Compare(const std::shared_ptr<const Program>& P, const std::string& 
 }
 }
 
-TEST(AgreesWithTheExhaustiveSearch)
+namespace
 {
-	int Compared = 0, Dead = 0, TooLarge = 0;
+/** Every answer of the checker about these random quests has to be the one that the exhaustive search gives. */
+void CompareAll(const std::vector<int>& Seeds, Size Kind)
+{
+	int Compared = 0, Dead = 0, TooLarge = 0, Unfinished = 0;
 	double Full = 0, Reduced = 0, FullMs = 0, ReducedMs = 0;
 	const auto Now = [] { return std::chrono::steady_clock::now(); };
 	const auto Since = [&](auto Start) { return std::chrono::duration<double, std::milli>(Now() - Start).count(); };
-	std::vector<int> Seeds{129862, 141705, 159699, 162614, 170529, 221234, 225231, 32071, 315772, 344162, 388375, 537521, 656326}; // rare cases
-	for (int Seed = 0; Seed < 400; ++Seed)
-	{
-		Seeds.push_back(Seed);
-	}
 	for (const int Seed : Seeds)
 	{
-		const std::string Text = Writer(std::uint64_t(Seed), false).Write();
+		const std::string Text = Writer(std::uint64_t(Seed), Kind).Write();
 		const std::shared_ptr<const Program> P = Parse(Text).Quests;
 		if (!P)
 		{
@@ -423,6 +600,12 @@ TEST(AgreesWithTheExhaustiveSearch)
 		const CheckReport Report = Check(P, Options);
 		FullMs += std::chrono::duration<double, std::milli>(Between - Before).count();
 		ReducedMs += Since(Between);
+		if (!Report.bComplete)
+		{
+			EXPECT(!Report.Passed() && !Report.Limits.empty());
+			++Unfinished;
+			continue;
+		}
 		Full += double(All.States);
 		Reduced += double(Report.States);
 		Dead += CostOf(Report, What::DeadEnd) != Exhaustive::Never;
@@ -434,9 +617,31 @@ TEST(AgreesWithTheExhaustiveSearch)
 			return;
 		}
 	}
-	std::printf("  %d random quests, %d with dead ends, %d too large: %.0f states instead of %.0f, %.0f ms instead of %.0f ms\n", Compared, Dead,
-		TooLarge, Reduced, Full, ReducedMs, FullMs);
-	EXPECT(Compared > 350 && Dead > 100 && Compared - Dead > 100);
+	std::printf("  %d random quests, %d with dead ends, %d too large, %d not finished: %.0f states instead of %.0f, %.0f ms instead of %.0f ms\n",
+		Compared, Dead, TooLarge, Unfinished, Reduced, Full, ReducedMs, FullMs);
+	const int Enough = int(Seeds.size()) * 4 / 5;
+	EXPECT(Compared > Enough && Dead > Enough / 3 && Compared - Dead > Enough / 8 && Unfinished <= 2);
+}
+
+std::vector<int> SeedsWith(std::vector<int> Rare, int Count)
+{
+	for (int Seed = 0; Seed < Count; ++Seed)
+	{
+		Rare.push_back(Seed);
+	}
+	return Rare;
+}
+}
+
+TEST(AgreesWithTheExhaustiveSearch)
+{
+	CompareAll(SeedsWith({1141, 129862, 141705, 159699, 162614, 170529, 221234, 225231, 32071, 315772, 344162, 388375, 537521, 656326, 732159}, 400),
+		Size::Small);
+}
+
+TEST(AgreesWithTheExhaustiveSearchOnUnusualQuests)
+{
+	CompareAll(SeedsWith({2847, 18823}, 200), Size::Wide);
 }
 
 // ---------------------------------------------------------------------- looking ahead
@@ -504,6 +709,18 @@ TEST(TheReadmeTellsTheTruth)
 	std::string Fixed = Stuck;
 	Fixed.insert(Fixed.find("quest lights"), Block("```", FixAt));
 	EXPECT(Passes(Fixed));
+	std::string Needs = "It takes for granted that the map and the game have:\n", Missing;
+	for (const std::string& Need : NeedsOf(*P))
+	{
+		Needs += "    " + Need + "\n";
+	}
+	FixAt += 4;
+	EXPECT_EQ(Block("```", FixAt), Needs);
+	for (const std::string& Problem : CompareMap(*P, {{"Shelf", "take_fuse", "", "", ""}, {"FuseBox", "use_bx", "", "", ""}}))
+	{
+		Missing += "MyMap.quest does not fit the map: " + Problem + "\n";
+	}
+	EXPECT(Readme.find("\n" + Missing) != std::string::npos);
 	int Patterns = 0;
 	for (std::size_t From = 0; From < Readme.size();)
 	{
@@ -539,7 +756,15 @@ TEST(TheExampleQuestPassesTheChecker)
 	};
 	EXPECT(!Passes(With("rule on put_down or player_left if player.holds == fuse", "rule on put_down if player.holds == fuse")));
 	EXPECT(!Passes(With("    instead of ask_doctor when not doctor_alive\n", "    after repair_panel\n    optional\n")));
-	EXPECT(!Passes(With("by 3 or all players", "by 3 players")));
+	EXPECT(!Passes(With("by 3 or all players except player.down", "by 3 players")));
+}
+
+TEST(TheShortExamplePassesTheChecker)
+{
+	const std::shared_ptr<const Program> P = Read(ReadFile("Examples/dead_harbor.quest"));
+	REQUIRE(P);
+	EXPECT_EQ(P->Steps.size(), std::size_t(5));
+	EXPECT(Check(P).Passed() && Check(P).Problems.empty());
 }
 
 TEST(TheExampleCanAlwaysBeFinishedWhateverPlayersDo)

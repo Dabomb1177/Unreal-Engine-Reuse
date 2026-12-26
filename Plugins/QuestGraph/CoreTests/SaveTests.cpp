@@ -62,7 +62,7 @@ TEST(ASavedGameGoesOnAsIfNothingHadHappened)
 	int Compared = 0;
 	for (int Seed = 0; Seed < 400; ++Seed)
 	{
-		const std::shared_ptr<const Program> P = Parse(Writer(std::uint64_t(Seed) + 3000, true).Write()).Quests;
+		const std::shared_ptr<const Program> P = Parse(Writer(std::uint64_t(Seed) + 3000, Size::Big).Write()).Quests;
 		if (!P)
 		{
 			continue;
@@ -187,6 +187,42 @@ TEST(ANewStepThatPlayersArePastIsSkipped)
 	EXPECT_EQ(H.Step("left_way"), "running");
 }
 
+TEST(KeptRewardsFollowAnEditedFile)
+{
+	const std::string Text = "event go\nquest q\n  reward trophy\n  step s\n    on go\n    reward points 5\n    reward points 7\n    reward medal\n";
+	Game G(Text, 1);
+	REQUIRE(G.P);
+	for (int R = 0; R < 4; ++R)
+	{
+		G.M.Keep("ada", R);
+	}
+	const auto NamesOf = [](Game& To)
+	{
+		std::string All;
+		for (const int R : To.M.TakeKept("ada"))
+		{
+			All += To.P->Rewards[std::size_t(R)].Name + std::to_string(To.P->Rewards[std::size_t(R)].Amount) + " ";
+		}
+		return All;
+	};
+	Game Same(Text, 0);
+	EXPECT_EQ(Move(G, Same), "");
+	EXPECT_EQ(NamesOf(Same), "trophy0 points5 points7 medal0 ");
+
+	// The medal is given elsewhere, the trophy is gone, and there is a new line above.
+	Game Other("event go\nquest q\n  step r was s\n    on go\n    reward cap\n    reward points 5\n    reward points 7\n  step t\n    on go\n    reward medal\n", 0);
+	EXPECT_EQ(Move(G, Other), "reward trophy of q no longer exists; ada is still owed it and will not get it\nstep q.t is new\n");
+	EXPECT_EQ(NamesOf(Other), "points5 points7 medal0 ");
+
+	std::vector<std::string> Notes;
+	for (const std::string Line : {"owed \"\" q - trophy", "owed \"ada\" q -", "owed \"ada\" q - trophy#0", "owed \"ada\" q - trophy#x"})
+	{
+		Game Damaged(Text, 0);
+		Damaged.M.Load(G.M.Save() + Line + "\n", Notes);
+		EXPECT(Damaged.M.NumKept() == 0 || Damaged.M.NumKept() == 4);
+	}
+}
+
 TEST(ALimitThatBecameShorterAppliesToARunningTimer)
 {
 	Game G(Original, 1);
@@ -212,6 +248,7 @@ TEST(ADamagedSaveNeverBreaksAGame)
 		G.Do("hit", I % 3);
 	}
 	G.M.RemovePlayer(2);
+	G.M.Keep("person2", 0);
 	const std::string Good = G.M.Save();
 	std::vector<std::string> Notes;
 	Game Other(Original, 1);
@@ -246,7 +283,12 @@ TEST(ADamagedSaveNeverBreaksAGame)
 		}
 		++Loaded;
 		const State& S = M.Get();
-		bool bSound = S.Steps.size() == G.P->Steps.size() && S.Deadlines.size() == S.Steps.size() * 2;
+		bool bSound = S.Steps.size() == G.P->Steps.size() && S.Deadlines.size() == S.Steps.size() * 2 && M.NumKept() <= 4;
+		bSound = bSound && (S.Quests[0] != QuestStatus::Active || S.Runs[0] > 0); // otherwise nobody is shown the quest
+		for (const int R : M.TakeKept("person2"))
+		{
+			bSound = bSound && R >= 0 && R < int(G.P->Rewards.size());
+		}
 		for (std::size_t F = 0; F < G.P->SharedFacts.size(); ++F)
 		{
 			const Fact& Mine = G.P->Facts[std::size_t(G.P->SharedFacts[F])];

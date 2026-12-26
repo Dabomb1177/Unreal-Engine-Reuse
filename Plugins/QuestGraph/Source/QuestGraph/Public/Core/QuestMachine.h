@@ -23,6 +23,7 @@ inline bool IsFinished(QuestStatus Status) { return Status >= QuestStatus::Compl
 /** A value the checker has not chosen yet, because nothing has looked at it. Never seen in a game. */
 inline constexpr std::int32_t Unknown = INT32_MIN;
 inline constexpr std::int64_t TimerOff = -1;
+inline constexpr std::size_t MaxRemembered = 256; // people who have left, but whose rewards are known
 
 /** Everything that changes. Arrays are parallel to those of the Program. */
 struct State
@@ -128,8 +129,8 @@ public:
 	std::int32_t Value(int Fact, int Slot) const;
 	/** Whether this condition holds. Actor is the player that `player.` stands for. */
 	bool Holds(int Condition, int Actor) const;
-	/** Players needed for a step done by several, at the present number of players. */
-	int CrowdNeeded(const Step& Step) const;
+	/** Players needed now for a step done by several. Those who are excepted count only if they have done their part. */
+	int CrowdNeeded(int Step) const;
 	/** The time at which the wait, limit or window runs out, or TimerOff. */
 	std::int64_t DeadlineOf(int Step, bool bWindow) const { return S.Deadlines[std::size_t(Step * 2 + bWindow)]; }
 
@@ -137,6 +138,20 @@ public:
 	std::vector<std::string> Explain(int Step) const;
 
 	std::vector<Output> TakeOutputs();
+
+	/**
+	 * Keeps a reward for a person who is away, until TakeKept asks for it or a save of this game is thrown away. Nothing
+	 * is kept for an empty key, because nobody can come back as nobody.
+	 */
+	void Keep(std::string_view Key, int Reward);
+	/** The rewards kept for this person, oldest first. After this they are no longer kept. */
+	std::vector<int> TakeKept(std::string_view Key);
+	std::size_t NumKept() const { return KeptRewards.size(); }
+	/**
+	 * The form in which AddPlayer remembers a key: without quotes and control characters, and not too long. Number is
+	 * for several people with the same key: from 2 on it is added to the end.
+	 */
+	static std::string CleanKey(std::string_view Key, int Number = 1);
 
 	std::string Save() const;
 	/**
@@ -172,6 +187,11 @@ private:
 	{
 		std::string Key;
 		std::vector<int> Given;
+	};
+	struct Kept
+	{
+		std::string Key;
+		int Reward = None;
 	};
 
 	void Begin();
@@ -210,6 +230,7 @@ private:
 	mutable State S; // mutable because reading an Unknown value chooses it
 	std::array<std::string, MaxPlayers> Keys;
 	std::vector<Absent> Left;
+	std::vector<Kept> KeptRewards;
 	std::vector<Output> Outputs;
 	std::vector<std::uint64_t> Marked; // units to look at, a bit each
 	std::size_t FirstMarked = 0;       // no word below this one has a bit set

@@ -90,6 +90,17 @@ public:
 	/** Where everything stands, for people and agents. */
 	FString Describe();
 
+	/**
+	 * What does not fit between the quest file and the triggers that are on the map now: events, places and values that
+	 * only one of the two has. Happens by itself five seconds after the quests start or a trigger appears, and what is
+	 * new is logged as a warning.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "QuestGraph")
+	TArray<FString> CheckMap() const;
+
+	/** Called when a trigger has appeared. */
+	void CheckMapSoon();
+
 	/** Lets time pass and notices who came and went. Happens ten times a second by itself. */
 	UFUNCTION(BlueprintCallable, Category = "QuestGraph")
 	void UpdateQuests();
@@ -132,11 +143,15 @@ public:
 	UPROPERTY(BlueprintAssignable, Category = "QuestGraph")
 	FQuestGraphStepFailed OnStepFailed;
 
-	/** Server only: the game hands the reward over here. Amount is 1 for a reward without an amount. */
+	/**
+	 * Server only: the game hands the reward over here. Amount is 1 for a reward without an amount. For a player who is
+	 * away this waits until they are back, and SaveQuests keeps it that long.
+	 */
 	UPROPERTY(BlueprintAssignable, Category = "QuestGraph")
 	FQuestGraphReward OnReward;
 
 	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type Reason) override;
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
 
@@ -152,7 +167,7 @@ private:
 		FString Key;
 		int32 Slot = INDEX_NONE;
 		bool bHere = false;
-		double GoneSince = 0;
+		double LeavesAt = 0; // while not bHere
 	};
 	struct FEarlyFact
 	{
@@ -165,14 +180,11 @@ private:
 	{
 		FName Quest, Step;
 	};
-	struct FOwedReward
+	struct FReadyReward
 	{
-		FString Key;
-		int32 Slot = INDEX_NONE;
-		FName Reward;
-		int32 Amount = 1;
-		FName Quest;
 		TWeakObjectPtr<APlayerState> To;
+		FString Key;
+		int32 Reward = INDEX_NONE;
 	};
 
 	bool IsServer() const;
@@ -184,6 +196,8 @@ private:
 	void PassTime();
 	void SyncPlayers();
 	void Join(APlayerState& State);
+	void ClearOwnFacts();
+	void WarnAboutMap();
 	void Leave(int32 Member);
 	int32 FindSlot(const AActor* Who);
 	EQuestGraphResult Write(FName Fact, int32 Index, int32 Number, AActor* Who);
@@ -216,7 +230,9 @@ private:
 	TArray<FMember> Members;
 	TArray<FEarlyFact> EarlyFacts;
 	TArray<FFailure> Failures;
-	TArray<FOwedReward> Owed; // to players who are away for a moment
-	TSet<FName> Complained;
-	bool bViewsStale = false, bPublishing = false, bToldFull = false;
+	TArray<FReadyReward> Ready; // to be handed over in this moment. What waits for an absent player is in Machine
+	TSet<FName> Reported;       // events and facts that the game has used so far
+	TSet<FString> Complained;
+	double MapCheckAt = 0;
+	bool bViewsStale = false, bPublishing = false, bToldFull = false, bToldFew = false, bToldUnbound = false, bMapUnchecked = false;
 };

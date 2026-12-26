@@ -125,15 +125,88 @@ TEST(RefusesWhatIsTooLarge)
 	}
 	const ParseResult Facts = Parse(Many);
 	EXPECT(!Facts.Quests && Facts.Errors.size() <= 50);
-	EXPECT(!Parse("event e if " + std::string(5000, '(') + "true" + std::string(5000, ')')).Quests);
-	std::string Long = "event e if true";
-	for (int I = 0; I < 5000; ++I)
+	const auto Conditional = [](const std::string& Condition)
 	{
-		Long += " or true";
-	}
-	EXPECT(!Parse(Long).Quests);
+		const ParseResult Result = Parse("fact b: bool\nevent e if " + Condition + "\nquest q\n  step s\n    on e\n");
+		return Result.Quests ? "fine" : Result.Errors[0].Message;
+	};
+	const auto Deep = [](std::size_t Levels) { return std::string(Levels, '(') + "b" + std::string(Levels, ')'); };
+	const auto Long = [](int Parts)
+	{
+		std::string Text = "b";
+		for (int I = 1; I < Parts; ++I)
+		{
+			Text += " or b";
+		}
+		return Text;
+	};
+	EXPECT_EQ(Conditional(Deep(20)), "fine");
+	EXPECT_EQ(Conditional(Deep(5000)), "this condition is nested too deeply");
+	EXPECT_EQ(Conditional(Long(100)), "fine");
+	EXPECT_EQ(Conditional(Long(5000)), "this condition is too long");
 	EXPECT(!Parse(std::string("quest q\0q", 9)).Quests);
 	EXPECT(!Parse("quest q\n  step a\n    wait 99999999999999999999h").Quests);
+
+	const auto Rules = [](int Count)
+	{
+		std::string Text = "event go\nfact n: 0..9\n";
+		for (int I = 0; I < Count; ++I)
+		{
+			Text += "rule on go do n += 1\n";
+		}
+		return Parse(Text + "quest q\n  step s\n    on go\n");
+	};
+	EXPECT(Rules(1024).Quests && !Rules(1025).Quests);
+	const auto Named = [](std::size_t Letters, std::size_t Label)
+	{
+		const std::string Name(Letters, 'a');
+		return Parse("event " + Name + " \"" + std::string(Label, 'x') + "\"\nquest q\n  step s\n    on " + Name + "\n");
+	};
+	EXPECT(Named(64, 1000).Quests && !Named(65, 5).Quests && !Named(5, 1001).Quests);
+}
+
+TEST(RefusesNamesThatMeanNothingInUnreal)
+{
+	for (const std::string Text : {"event none\nquest q\n  step s\n    on none\n", "event e\nquest none\n  step s\n    on e\n",
+		"event e\nquest q\n  step none\n    on e\n", "event e\nfact none: bool\nquest q\n  step s\n    on e\n",
+		"event e\nquest q\n  reward none\n  step s\n    on e\n"})
+	{
+		const ParseResult Result = Parse(Text);
+		EXPECT(!Result.Quests);
+		REQUIRE(!Result.Errors.empty());
+		EXPECT(Result.Errors[0].Message.find("none") != std::string::npos);
+	}
+	EXPECT(Parse("event e\nplayer fact holds: none | fuse\nquest q\n  step s\n    on e if player.holds == none\n").Quests);
+}
+
+TEST(ReadsWhatOnlyCodeReportsAndWhoIsExcepted)
+{
+	const std::shared_ptr<const Program> P = Read(R"(world fact round: 1..50 only rises from code
+world player fact down: bool from code
+world player fact at_altar: bool
+event boss_died from code
+event kneel from code if not player.down
+quest q
+  step a
+    on kneel by all players except player.down within 10s
+  step b
+    on kneel by 2 or all players except player.down or players > 3
+)");
+	REQUIRE(P);
+	EXPECT(P->Facts[0].bFromCode && P->Facts[0].Direction == 1 && P->Facts[1].bFromCode && !P->Facts[2].bFromCode);
+	EXPECT(P->Events[std::size_t(P->FindEvent("boss_died"))].bFromCode && P->Events[std::size_t(P->FindEvent("kneel"))].bFromCode);
+	EXPECT_EQ(P->ConditionText(P->Steps[0].Except), "player.down");
+	EXPECT(P->Steps[0].WindowMs == 10000 && P->Steps[1].Except != None && P->Steps[1].Crowd == 2);
+	const auto Mistake = [](const std::string& Text)
+	{
+		const ParseResult Result = Parse(Text + "\nevent e\nquest q\n  step s\n    on e\n");
+		return Result.Errors.empty() ? "" : Result.Errors[0].Message;
+	};
+	EXPECT_EQ(Mistake("fact f: bool from code"), "`from code` is for world facts; the game cannot set any other");
+	EXPECT(Mistake("event x from map").find("code") != std::string::npos);
+	const ParseResult Fixed = Parse("player fact down: bool\nevent e\nquest q\n  step s\n    on e by 2 players except player.down\n");
+	REQUIRE(!Fixed.Errors.empty());
+	EXPECT(Fixed.Errors[0].Message.find("except") != std::string::npos);
 }
 
 TEST(SurvivesAnythingAndKeepsWhatItAccepts)
@@ -147,7 +220,7 @@ TEST(SurvivesAnythingAndKeepsWhatItAccepts)
 	int Accepted = 0, Tried = 0;
 	for (int Seed = 0; Seed < 6000; ++Seed)
 	{
-		std::string Text = Seed % 3 == 0 ? std::string(Small) : Writer(std::uint64_t(Seed), Seed % 2 == 0).Write();
+		std::string Text = Seed % 3 == 0 ? std::string(Small) : Writer(std::uint64_t(Seed), Seed % 2 == 0 ? Size::Big : Size::Small).Write();
 		for (int Edits = 1 + D.Roll(4); Edits > 0 && !Text.empty(); --Edits)
 		{
 			const std::size_t At = std::size_t(D.Roll(int(Text.size())));

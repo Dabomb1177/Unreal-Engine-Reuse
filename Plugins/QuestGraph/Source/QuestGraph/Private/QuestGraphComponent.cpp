@@ -1,6 +1,7 @@
 #include "QuestGraphComponent.h"
 
 #include "Core/QuestChecker.h"
+#include "Core/QuestMap.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/Controller.h"
@@ -12,6 +13,7 @@
 #include "Net/UnrealNetwork.h"
 #include "QuestGraphPlayerComponent.h"
 #include "QuestGraphSettings.h"
+#include "QuestGraphSubsystem.h"
 #include "QuestGraphText.h"
 #include "QuestGraphTriggerComponent.h"
 
@@ -31,13 +33,15 @@ static_assert(uint8(Core::Result::Applied) == uint8(EQuestGraphResult::Applied) 
 
 namespace
 {
-constexpr int32 MaxOwed = 256;
+constexpr double SecondsUntilMapCheck = 5.0; // so that everything on the map has begun play
 
 UQuestGraphPlayerComponent* ComponentOf(const APlayerState* State)
 {
 	const APlayerController* Controller = State ? State->GetPlayerController() : nullptr;
 	return Controller ? Controller->FindComponentByClass<UQuestGraphPlayerComponent>() : nullptr;
 }
+
+std::string TextOrNothing(FName Name) { return Name.IsNone() ? std::string() : ToCore(Name); }
 }
 
 UQuestGraphComponent::UQuestGraphComponent()
@@ -93,6 +97,15 @@ void UQuestGraphComponent::BeginPlay()
 	StartOwnFile();
 }
 
+void UQuestGraphComponent::EndPlay(const EEndPlayReason::Type Reason)
+{
+	if (IsServer())
+	{
+		ClearOwnFacts(); // a player who travels keeps the controller, and with it the component on it
+	}
+	Super::EndPlay(Reason);
+}
+
 void UQuestGraphComponent::StartOwnFile()
 {
 	if (IsServer() && !Program)
@@ -144,16 +157,19 @@ bool UQuestGraphComponent::Adopt(const std::string& Text, const FString& Name)
 	{
 		return false;
 	}
+	ClearOwnFacts();
 	Program = Parsed.Quests;
 	Machine = Core::Machine();
 	RunningName = Name;
 	Members.Reset();
 	EarlyFacts.Reset();
 	Failures.Reset();
-	Owed.Reset();
+	Ready.Reset();
+	Reported.Reset();
 	Complained.Reset();
-	bToldFull = false;
+	bToldFull = bToldFew = bToldUnbound = false;
 	bViewsStale = true;
+	CheckMapSoon();
 	SetComponentTickEnabled(true);
 	return true;
 }
@@ -166,13 +182,7 @@ bool UQuestGraphComponent::ReloadFile()
 	{
 		return StartFile(QuestFile);
 	}
-	const TArray<FOwedReward> StillOwed = Owed;
-	if (!UQuestGraphSettings::ReadFile(QuestFile, Text) || !Adopt(Text, QuestFile) || !LoadQuests(Save))
-	{
-		return false;
-	}
-	Owed.Append(StillOwed);
-	return true;
+	return UQuestGraphSettings::ReadFile(QuestFile, Text) && Adopt(Text, QuestFile) && LoadQuests(Save);
 }
 
 FString UQuestGraphComponent::SaveQuests()
@@ -183,7 +193,14 @@ FString UQuestGraphComponent::SaveQuests()
 	}
 	PassTime();
 	Publish();
-	return ToFString(Machine.Save());
+	// Called by a listener, this comes before some rewards have been handed over. The save owes them, then.
+	Collect();
+	Core::Machine Now = Machine;
+	for (const FReadyReward& Mine : Ready)
+	{
+		Now.Keep(std::string(TCHAR_TO_UTF8(*Mine.Key)), Mine.Reward);
+	}
+	return ToFString(Now.Save());
 }
 
 bool UQuestGraphComponent::LoadQuests(const FString& Save)
@@ -207,8 +224,9 @@ bool UQuestGraphComponent::LoadQuests(const FString& Save)
 	SecondsAtZero = GetSeconds() - double(Machine.Get().NowMs) / 1000.0;
 	EarlyFacts.Reset();
 	Failures.Reset();
-	Owed.Reset();
+	Ready.Reset();
 	Members.Reset();
+	const UQuestGraphSettings* Settings = GetDefault<UQuestGraphSettings>();
 	for (int32 Slot = 0; Slot < Core::MaxPlayers; ++Slot)
 	{
 		if (Machine.IsPresent(Slot) && Machine.KeyOf(Slot).empty())
@@ -220,7 +238,7 @@ bool UQuestGraphComponent::LoadQuests(const FString& Save)
 			FMember& Absent = Members.AddDefaulted_GetRef();
 			Absent.Key = ToFString(Machine.KeyOf(Slot));
 			Absent.Slot = Slot;
-			Absent.GoneSince = GetSeconds();
+			Absent.LeavesAt = GetSeconds() + FMath::Max(Settings->ReconnectSeconds, Settings->SecondsAfterLoading);
 		}
 	}
 	bViewsStale = true;
@@ -260,7 +278,8 @@ void UQuestGraphComponent::SyncPlayers()
 	for (FMember& Mine : Members)
 	{
 		const bool bHere = Here.Contains(Mine.State.Get());
-		Mine.GoneSince = Mine.bHere && !bHere ? Now : Mine.GoneSince;
+		Mine.LeavesAt = Mine.bHere && !bHere ? Now + GetDefault<UQuestGraphSettings>()->ReconnectSeconds : Mine.LeavesAt;
+		bViewsStale |= Mine.bHere != bHere; // the clock may have stood still, and with it the times that clients see
 		Mine.bHere = bHere;
 	}
 	for (APlayerState* State : Here)
@@ -269,12 +288,27 @@ void UQuestGraphComponent::SyncPlayers()
 		{
 			Join(*State);
 		}
+		APlayerController* Controller = State->GetPlayerController();
+		if (Controller && !Controller->FindComponentByClass<UQuestGraphPlayerComponent>())
+		{
+			NewObject<UQuestGraphPlayerComponent>(Controller)->RegisterComponent();
+			bViewsStale = true;
+		}
 	}
 	for (int32 I = Members.Num() - 1; I >= 0; --I)
 	{
-		if (!Members[I].bHere && Now - Members[I].GoneSince >= GetDefault<UQuestGraphSettings>()->ReconnectSeconds)
+		if (!Members[I].bHere && Now >= Members[I].LeavesAt)
 		{
 			Leave(I);
+		}
+	}
+	for (int32 I = 0; I < Members.Num() && Machine.NumKept() > 0; ++I)
+	{
+		const FMember& Mine = Members[I];
+		for (const int Reward : Mine.bHere ? Machine.TakeKept(std::string(TCHAR_TO_UTF8(*Mine.Key))) : std::vector<int>())
+		{
+			Ready.Add(FReadyReward{Mine.State, Mine.Key, Reward});
+			bViewsStale = true;
 		}
 	}
 	if (bBegins)
@@ -310,13 +344,13 @@ void UQuestGraphComponent::SyncPlayers()
 
 void UQuestGraphComponent::Join(APlayerState& State)
 {
-	const FString Name = GetPlayerKey(State).Replace(TEXT("\""), TEXT("'")).Replace(TEXT("\\"), TEXT("/")); // a save has it in quotes
-	FString Key = Name;
+	const std::string Identity(TCHAR_TO_UTF8(*GetPlayerKey(State)));
+	FString Key = ToFString(Core::Machine::CleanKey(Identity));
 	const auto IsMine = [&Key](const FMember& Other) { return !Key.IsEmpty() && Other.Key.Equals(Key); };
 	// Two players on one machine can have the same identity.
 	for (int32 N = 2; Members.ContainsByPredicate([&](const FMember& Other) { return Other.bHere && IsMine(Other); }); ++N)
 	{
-		Key = FString::Printf(TEXT("%s#%d"), *Name, N);
+		Key = ToFString(Core::Machine::CleanKey(Identity, N));
 	}
 	FMember* Mine = Members.FindByPredicate(IsMine);
 	if (!Mine)
@@ -342,12 +376,6 @@ void UQuestGraphComponent::Join(APlayerState& State)
 	Mine->Pawn = nullptr;
 	Mine->bHere = true;
 	bViewsStale = true; // also for someone who is back: the new connection has seen nothing yet
-
-	APlayerController* Controller = State.GetPlayerController();
-	if (Controller && !Controller->FindComponentByClass<UQuestGraphPlayerComponent>())
-	{
-		NewObject<UQuestGraphPlayerComponent>(Controller)->RegisterComponent();
-	}
 }
 
 void UQuestGraphComponent::Leave(int32 Member)
@@ -355,9 +383,25 @@ void UQuestGraphComponent::Leave(int32 Member)
 	const int32 Slot = Members[Member].Slot;
 	Machine.RemovePlayer(Slot);
 	Collect(); // while it is still known who had this slot
-	Owed.RemoveAll([Slot](const FOwedReward& Mine) { return Mine.Key.IsEmpty() && Mine.Slot == Slot; });
 	Members.RemoveAt(Member);
 	bViewsStale = true;
+	if (!bToldFew && !Members.IsEmpty() && Members.Num() < Program->MinPlayers)
+	{
+		UE_LOG(LogQuestGraph, Warning, TEXT("%s is made for %d players or more, and only %d are left. The checker has not tried that."),
+			*RunningName, Program->MinPlayers, Members.Num());
+		bToldFew = true;
+	}
+}
+
+void UQuestGraphComponent::ClearOwnFacts()
+{
+	for (const FMember& Mine : Members)
+	{
+		if (UQuestGraphPlayerComponent* Component = ComponentOf(Mine.State.Get()))
+		{
+			Component->ShowFacts({});
+		}
+	}
 }
 
 int32 UQuestGraphComponent::FindSlot(const AActor* Who)
@@ -380,6 +424,11 @@ int32 UQuestGraphComponent::FindSlot(const AActor* Who)
 
 void UQuestGraphComponent::PassTime()
 {
+	if (!Members.ContainsByPredicate([](const FMember& Mine) { return Mine.bHere; }))
+	{
+		// Time stands still while nobody is here, for example while the players of a save are still loading the map.
+		SecondsAtZero = GetSeconds() - double(IsRunning() ? Machine.Get().NowMs : 0) / 1000.0;
+	}
 	const int64 Now = int64((GetSeconds() - SecondsAtZero) * 1000.0);
 	if (IsRunning() && !Machine.Advance(Now))
 	{
@@ -395,6 +444,7 @@ void UQuestGraphComponent::UpdateQuests()
 		PassTime();
 		SyncPlayers();
 		Publish();
+		WarnAboutMap();
 	}
 }
 
@@ -424,13 +474,14 @@ EQuestGraphResult UQuestGraphComponent::RaiseEvent(FName Event, AActor* Who)
 	const int32 Index = Program->FindEvent(ToCore(Event));
 	if (Index == Core::None)
 	{
-		if (!Complained.Contains(Event))
+		if (!Complained.Contains(Event.ToString()))
 		{
-			Complained.Add(Event);
+			Complained.Add(Event.ToString());
 			UE_LOG(LogQuestGraph, Warning, TEXT("%s has no event %s"), *RunningName, *Event.ToString());
 		}
 		return EQuestGraphResult::Invalid;
 	}
+	Reported.Add(Event);
 	PassTime();
 	const int32 Slot = Program->Events[Index].bWorld ? int32(Core::None) : FindSlot(Who);
 	return IsRunning() ? Finish(Machine.Raise(Index, Slot)) : EQuestGraphResult::NotRunning;
@@ -465,14 +516,15 @@ EQuestGraphResult UQuestGraphComponent::Write(FName Fact, int32 Index, int32 Num
 	}
 	if (Index == Core::None)
 	{
-		if (!Complained.Contains(Fact))
+		if (!Complained.Contains(Fact.ToString()))
 		{
-			Complained.Add(Fact);
+			Complained.Add(Fact.ToString());
 			UE_LOG(LogQuestGraph, Warning, TEXT("%s has no fact %s"), *RunningName, *Fact.ToString());
 		}
 		return EQuestGraphResult::Invalid;
 	}
 	const bool bPlayer = Program->Facts[Index].bPlayer;
+	Reported.Add(Fact);
 	PassTime();
 	const int32 Slot = bPlayer ? FindSlot(Who) : int32(Core::None);
 	if (IsRunning())
@@ -512,15 +564,14 @@ void UQuestGraphComponent::Collect()
 		}
 		else if (Mine.Kind == Core::Output::What::Reward)
 		{
-			const Core::Reward& Reward = Program->Rewards[Mine.Index];
-			if (const FMember* To = Members.FindByPredicate([&Mine](const FMember& Other) { return Other.Slot == Mine.Slot; }))
+			const FMember* To = Members.FindByPredicate([&Mine](const FMember& Other) { return Other.Slot == Mine.Slot; });
+			if (To && To->bHere)
 			{
-				FOwedReward& New = Owed.AddDefaulted_GetRef();
-				New.Key = To->Key;
-				New.Slot = To->Slot;
-				New.Reward = ToFName(Reward.Name);
-				New.Amount = Reward.Amount == 0 ? 1 : Reward.Amount;
-				New.Quest = ToFName(Program->Quests[Reward.Quest].Name);
+				Ready.Add(FReadyReward{To->State, To->Key, Mine.Index});
+			}
+			else if (To)
+			{
+				Machine.Keep(std::string(TCHAR_TO_UTF8(*To->Key)), Mine.Index);
 			}
 		}
 	}
@@ -552,33 +603,30 @@ void UQuestGraphComponent::Publish()
 
 void UQuestGraphComponent::HandOver()
 {
-	TArray<FOwedReward> Ready;
-	for (int32 I = 0; I < Owed.Num();)
+	// One at a time, because a listener may save, and what is still in Ready then belongs in the save.
+	while (!Ready.IsEmpty())
 	{
-		const FMember* To = Members.FindByPredicate([&](const FMember& Mine)
-			{ return Mine.bHere && (Owed[I].Key.IsEmpty() ? Mine.Slot == Owed[I].Slot : Mine.Key.Equals(Owed[I].Key)); });
-		if (To)
+		const FReadyReward Mine = Ready[0];
+		Ready.RemoveAt(0);
+		const Core::Reward& Reward = Program->Rewards[Mine.Reward];
+		const FName Name = ToFName(Reward.Name), Quest = ToFName(Program->Quests[Reward.Quest].Name);
+		const int32 Amount = Reward.Amount == 0 ? 1 : Reward.Amount;
+		if (!Mine.To.IsValid())
 		{
-			Owed[I].To = To->State;
-			Ready.Add(Owed[I]);
-			Owed.RemoveAt(I);
+			Machine.Keep(std::string(TCHAR_TO_UTF8(*Mine.Key)), Mine.Reward);
+			continue;
 		}
-		else
+		if (!OnReward.IsBound() && !bToldUnbound)
 		{
-			++I;
+			UE_LOG(LogQuestGraph, Warning, TEXT("%s gives %s to %s, but nothing is bound to OnReward, so nobody gets anything."), *RunningName,
+				*Name.ToString(), *Mine.To->GetPlayerName());
+			bToldUnbound = true;
 		}
-	}
-	if (Owed.Num() > MaxOwed)
-	{
-		Owed.RemoveAt(0, Owed.Num() - MaxOwed);
-	}
-	for (const FOwedReward& Mine : Ready)
-	{
 		if (UQuestGraphPlayerComponent* Component = ComponentOf(Mine.To.Get()))
 		{
-			Component->ClientReward(Mine.Reward, Mine.Amount, Mine.Quest);
+			Component->ClientReward(Name, Amount, Quest);
 		}
-		OnReward.Broadcast(Mine.Reward, Mine.Amount, Mine.To.Get(), Mine.Quest);
+		OnReward.Broadcast(Name, Amount, Mine.To.Get(), Quest);
 	}
 }
 
@@ -629,7 +677,7 @@ void UQuestGraphComponent::UpdateViews()
 				Item.Title = ToFString(Step.Title);
 				Item.Status = bDone ? EQuestGraphStepStatus::Done : EQuestGraphStepStatus::Running;
 				Item.bOptional = Step.bOptional;
-				Item.Goal = Step.Crowd > 0 ? FMath::Max(1, Machine.CrowdNeeded(Step)) : Step.Times;
+				Item.Goal = Step.Crowd > 0 ? FMath::Max(1, Machine.CrowdNeeded(I)) : Step.Times;
 				Item.Progress = bDone ? Item.Goal : Step.Crowd > 0 ? std::popcount(Now.Crowds[I]) : Now.Counts[I];
 				const int64 Main = Machine.DeadlineOf(I, false), Window = Machine.DeadlineOf(I, true);
 				const int64 Ends = Main == Core::TimerOff || (Window != Core::TimerOff && Window < Main) ? Window : Main;
@@ -788,6 +836,59 @@ TArray<FString> UQuestGraphComponent::Explain(FName Quest, FName Step)
 	return Reasons;
 }
 
+void UQuestGraphComponent::CheckMapSoon()
+{
+	bMapUnchecked = true;
+	MapCheckAt = GetSeconds() + SecondsUntilMapCheck;
+}
+
+TArray<FString> UQuestGraphComponent::CheckMap() const
+{
+	TArray<FString> Problems;
+	const UQuestGraphSubsystem* Subsystem = GetWorld() ? GetWorld()->GetSubsystem<UQuestGraphSubsystem>() : nullptr;
+	if (!IsServer() || !Program || !Subsystem)
+	{
+		return Problems;
+	}
+	std::vector<Core::MapTrigger> Triggers;
+	for (const UQuestGraphTriggerComponent* Mine : Subsystem->GetTriggers())
+	{
+		Core::MapTrigger New;
+		New.Name = std::string(TCHAR_TO_UTF8(*(Mine->GetOwner() ? Mine->GetOwner()->GetActorNameOrLabel() : Mine->GetName())));
+		New.Event = TextOrNothing(Mine->Event);
+		New.Fact = TextOrNothing(Mine->Fact);
+		New.Inside = TextOrNothing(Mine->ValueInside);
+		New.Outside = TextOrNothing(Mine->ValueOutside);
+		Triggers.push_back(New);
+	}
+	for (const std::string& Problem : Core::CompareMap(*Program, Triggers))
+	{
+		Problems.Add(ToFString(Problem));
+	}
+	return Problems;
+}
+
+void UQuestGraphComponent::WarnAboutMap()
+{
+	if (!bMapUnchecked || !Program || GetSeconds() < MapCheckAt)
+	{
+		return;
+	}
+	bMapUnchecked = false;
+	bool bAny = false;
+	for (const FString& Problem : CheckMap())
+	{
+		if (!Complained.Contains(Problem))
+		{
+			Complained.Add(Problem);
+			UE_LOG(LogQuestGraph, Warning, TEXT("%s.quest does not fit the map: %s"), *RunningName, *Problem);
+			bAny = true;
+		}
+	}
+	UE_CLOG(bAny, LogQuestGraph, Warning,
+		TEXT("The quests may be impossible to finish on this map, although the checker passes the file. If a part of the map was not loaded yet, enter QuestGraph.Map in the console when it is."));
+}
+
 FString UQuestGraphComponent::Describe()
 {
 	if (!IsServer())
@@ -846,7 +947,23 @@ FString UQuestGraphComponent::Describe()
 			Add(Fact, Mine.Slot, (State ? State->GetPlayerName() : FString(TEXT("absent player"))) + TEXT("."));
 		}
 	}
-	return Text;
+	TArray<FString> Silent;
+	for (const Core::Event& Mine : Program->Events)
+	{
+		if (!Mine.bBuiltIn && !Mine.Listeners.empty() && !Reported.Contains(ToFName(Mine.Name)))
+		{
+			Silent.Add(ToFString(Mine.Name));
+		}
+	}
+	for (const Core::Fact& Mine : Program->Facts)
+	{
+		if (Mine.bWorld && !Reported.Contains(ToFName(Mine.Name)))
+		{
+			Silent.Add(ToFString(Mine.Name));
+		}
+	}
+	return Text + (Silent.IsEmpty() ? FString(TEXT("The game has used every event and world fact at least once.\n")) :
+		TEXT("The game has not used these events and world facts yet: ") + FString::Join(Silent, TEXT(", ")) + TEXT("\n"));
 }
 
 void UQuestGraphComponent::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const

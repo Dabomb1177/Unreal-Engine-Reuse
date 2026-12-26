@@ -1,6 +1,7 @@
 #include "QuestGraphSubsystem.h"
 
 #include "Core/QuestChecker.h"
+#include "Core/QuestMap.h"
 #include "Engine/World.h"
 #include "GameFramework/GameStateBase.h"
 #include "GameFramework/PlayerController.h"
@@ -9,6 +10,7 @@
 #include "QuestGraphComponent.h"
 #include "QuestGraphSettings.h"
 #include "QuestGraphText.h"
+#include "QuestGraphTriggerComponent.h"
 
 bool UQuestGraphSubsystem::DoesSupportWorldType(const EWorldType::Type WorldType) const
 {
@@ -36,6 +38,33 @@ void UQuestGraphSubsystem::OnWorldBeginPlay(UWorld& World)
 	}
 }
 
+TArray<UQuestGraphTriggerComponent*> UQuestGraphSubsystem::GetTriggers() const
+{
+	TArray<UQuestGraphTriggerComponent*> Found;
+	for (const TWeakObjectPtr<UQuestGraphTriggerComponent>& Mine : Triggers)
+	{
+		if (Mine.IsValid())
+		{
+			Found.Add(Mine.Get());
+		}
+	}
+	return Found;
+}
+
+void UQuestGraphSubsystem::AddTrigger(UQuestGraphTriggerComponent* Trigger)
+{
+	Triggers.AddUnique(Trigger);
+	if (UQuestGraphComponent* Quests = UQuestGraphComponent::GetQuestGraph(this))
+	{
+		Quests->CheckMapSoon();
+	}
+}
+
+void UQuestGraphSubsystem::RemoveTrigger(UQuestGraphTriggerComponent* Trigger)
+{
+	Triggers.RemoveAll([Trigger](const TWeakObjectPtr<UQuestGraphTriggerComponent>& Mine) { return !Mine.IsValid() || Mine.Get() == Trigger; });
+}
+
 bool UQuestGraphSubsystem::CheckFile(const FString& Name, FString& Text)
 {
 	namespace Core = reuse::questgraph;
@@ -59,6 +88,14 @@ bool UQuestGraphSubsystem::CheckFile(const FString& Name, FString& Text)
 	Options.MaxStates = GetDefault<UQuestGraphSettings>()->CheckerStates;
 	const Core::CheckReport Report = Core::Check(Parsed.Quests, Options);
 	Text = QuestGraph::ToFString(Report.Text(*Parsed.Quests, std::string(TCHAR_TO_UTF8(*(Name + TEXT(".quest"))))));
+	if (Report.Passed())
+	{
+		Text += TEXT("It takes for granted that the map and the game have:\n");
+		for (const std::string& Need : Core::NeedsOf(*Parsed.Quests))
+		{
+			Text += TEXT("    ") + QuestGraph::ToFString(Need) + TEXT("\n");
+		}
+	}
 	return Report.Passed();
 }
 
@@ -91,7 +128,12 @@ FAutoConsoleCommandWithWorldAndArgs CheckCommand(TEXT("QuestGraph.Check"),
 	TEXT("Checks one quest file, or all of them if no name is given."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Arguments, UWorld*)
 	{
-		for (const FString& Name : Arguments.IsEmpty() ? UQuestGraphSettings::FindFiles() : Arguments)
+		const TArray<FString> Names = Arguments.IsEmpty() ? UQuestGraphSettings::FindFiles() : Arguments;
+		if (Names.IsEmpty())
+		{
+			LogLines(FString::Printf(TEXT("There are no quest files: %s"), *UQuestGraphSettings::PathOf(TEXT("*"))));
+		}
+		for (const FString& Name : Names)
 		{
 			FString Text;
 			UQuestGraphSubsystem::CheckFile(Name, Text);
@@ -102,6 +144,15 @@ FAutoConsoleCommandWithWorldAndArgs CheckCommand(TEXT("QuestGraph.Check"),
 FAutoConsoleCommandWithWorldAndArgs ShowCommand(TEXT("QuestGraph.Show"),
 	TEXT("Server: where all quests, steps and facts stand, and what each running step waits for."),
 	OnQuests([](UQuestGraphComponent& Quests, const TArray<FString>&, APlayerController*) { return Quests.Describe(); }));
+
+FAutoConsoleCommandWithWorldAndArgs MapCommand(TEXT("QuestGraph.Map"),
+	TEXT("Server: compares the quest file with the triggers that are on the map now."),
+	OnQuests([](UQuestGraphComponent& Quests, const TArray<FString>&, APlayerController*)
+	{
+		const TArray<FString> Problems = Quests.CheckMap();
+		return Problems.IsEmpty() ? FString(TEXT("The quest file and the triggers on the map fit together.")) :
+			FString::Join(Problems, TEXT("\n"));
+	}));
 
 FAutoConsoleCommandWithWorldAndArgs ReloadCommand(TEXT("QuestGraph.Reload"),
 	TEXT("Server: reads the quest file again and goes on from where the players are."),

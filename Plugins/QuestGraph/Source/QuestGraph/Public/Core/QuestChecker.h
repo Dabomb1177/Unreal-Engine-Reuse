@@ -10,8 +10,9 @@ namespace reuse::questgraph
 {
 struct CheckOptions
 {
-	int MaxStates = 300000; // for each quest
-	int MaxProblems = 20;   // for each quest
+	int MaxStates = 300000; // for each quest; the actions tried are limited too, to 40 for each of these
+	int MaxMegabytes = 512; // for the states of one quest
+	int MaxProblems = 20;   // dead ends listed for each quest
 	bool bRaces = true;
 	int OnlyQuest = None;
 };
@@ -48,7 +49,8 @@ struct Problem
 		RewardTwice,   // the same thing can be earned from two lines; the second one gives nothing
 		Race,          // two players act at the same moment and the order decides
 		Endless,       // steps and quests keep changing each other
-		NeverHolds     // a condition that is possible in itself, but never holds when it matters
+		NeverHolds,    // a condition that is possible in itself, but never holds when it matters
+		Unused         // a fact or an event that makes no difference to anything
 	};
 	What Kind = What::DeadEnd;
 	bool bError = true; // otherwise a warning
@@ -67,6 +69,7 @@ struct CheckReport
 	std::vector<std::string> Limits; // which limits were reached
 	std::int64_t States = 0, Actions = 0;
 	std::vector<Problem> Problems;
+	int NotShown = 0; // dead ends beyond MaxProblems
 
 	bool Passed() const;
 	/** For people and agents to read. */

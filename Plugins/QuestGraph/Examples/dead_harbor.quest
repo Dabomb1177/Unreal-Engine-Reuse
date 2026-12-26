@@ -1,0 +1,56 @@
+# A quest of five steps for a round based zombies map: power, three parts, vault, a co-op secret, holding out.
+players 1..4
+
+world player fact zone "the zone": outside | altar
+world player fact down "is down": bool from code
+
+fact gear_part: on_map | carried | placed
+fact lens_part: on_map | carried | placed
+fact fuse_part: on_map | carried | placed
+player fact holds: nothing | gear | lens | fuse
+
+event pull_power_switch "turn on the power"
+event take_gear "take the gear" if gear_part == on_map and player.holds == nothing
+event take_lens "take the lens" if lens_part == on_map and player.holds == nothing
+event take_fuse "take the fuse" if fuse_part == on_map and player.holds == nothing
+event use_vault_door "put a part into the vault door"
+event drop_part "drop the part" from code
+event open_vault "open the vault"
+event kneel "kneel at the altar" if not player.down
+
+rule on take_gear do player.holds = gear, gear_part = carried
+rule on take_lens do player.holds = lens, lens_part = carried
+rule on take_fuse do player.holds = fuse, fuse_part = carried
+rule on drop_part or player_left if player.holds == gear do player.holds = nothing, gear_part = on_map
+rule on drop_part or player_left if player.holds == lens do player.holds = nothing, lens_part = on_map
+rule on drop_part or player_left if player.holds == fuse do player.holds = nothing, fuse_part = on_map
+rule on use_vault_door if player.holds == gear do player.holds = nothing, gear_part = placed
+rule on use_vault_door if player.holds == lens do player.holds = nothing, lens_part = placed
+rule on use_vault_door if player.holds == fuse do player.holds = nothing, fuse_part = placed
+
+quest dead_harbor "Dead Harbor"
+  reward trophy to everyone
+
+  step power "Turn on the power"
+    on pull_power_switch
+    reward points 250 to player
+
+  step collect "Bring the three parts to the vault"
+    after power
+    when gear_part == placed and lens_part == placed and fuse_part == placed
+    reward points 1000
+
+  step vault "Open the vault"
+    after collect
+    on open_vault
+
+  step secret "Kneel at the altar together"
+    after vault
+    on kneel by all players except player.down within 10s if player.zone == altar
+    hint "Nobody may be missing."
+
+  step hold "Hold the altar"
+    after secret
+    only if any(player.zone == altar and not player.down)
+    wait 60s
+    reward wonder_weapon to everyone

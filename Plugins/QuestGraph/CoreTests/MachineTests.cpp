@@ -9,7 +9,7 @@ TEST(AgreesWithTheSimpleInterpreter)
 	int Actions = 0, Endless = 0;
 	for (int Seed = 0; Seed < 2500; ++Seed)
 	{
-		const std::string Text = Writer(std::uint64_t(Seed) + 1000000, true).Write();
+		const std::string Text = Writer(std::uint64_t(Seed) + 1000000, Size::Big).Write();
 		const ParseResult Parsed = Parse(Text);
 		if (!Parsed.Quests)
 		{
@@ -176,7 +176,7 @@ quest q
 	EXPECT_EQ(G.Step("kills"), "running");
 	G.Do("kill", 0);
 	EXPECT_EQ(G.Step("kills"), "done");
-	EXPECT_EQ(G.M.CrowdNeeded(G.P->Steps[1]), 2);
+	EXPECT_EQ(G.M.CrowdNeeded(1), 2);
 	G.Do("go", 1);
 	G.Do("kneel", 0);
 	EXPECT(G.Do("kneel", 0) == Result::NoEffect);
@@ -191,6 +191,105 @@ quest q
 	G.M.RemovePlayer(Third);
 	EXPECT_EQ(G.Step("kneel_down"), "done");
 	EXPECT_EQ(G.Quest(), "completed");
+}
+
+TEST(DoesNotWaitForPlayersWhoCannotTakePart)
+{
+	Game G(R"(players 1..4
+world player fact down: bool
+event kneel if not player.down
+quest q
+  step together
+    on kneel by all players except player.down
+  step two
+    after together
+    on kneel by 2 or all players except player.down within 10s
+)", 4);
+	REQUIRE(G.P);
+	EXPECT_EQ(G.M.CrowdNeeded(0), 4);
+	G.Do("kneel", 0);
+	G.Do("kneel", 1);
+	G.Set("down", "true", 2);
+	EXPECT_EQ(G.M.CrowdNeeded(0), 3);
+	EXPECT_EQ(G.Step("together"), "running");
+	G.Set("down", "true", 0); // has done it already, so this one still counts
+	EXPECT_EQ(G.M.CrowdNeeded(0), 3);
+	G.Set("down", "false", 2);
+	EXPECT_EQ(G.M.CrowdNeeded(0), 4);
+	G.Set("down", "true", 2);
+	EXPECT(G.Do("kneel", 2) == Result::NotNow);
+	G.Set("down", "true", 3); // the last one who was missing
+	EXPECT_EQ(G.Step("together"), "done");
+
+	// When everybody is down nobody has done it, and that is not the same as everybody.
+	G.Set("down", "true", 1);
+	EXPECT_EQ(G.M.CrowdNeeded(1), 0);
+	EXPECT_EQ(G.Step("two"), "running");
+	G.Set("down", "false", 1);
+	EXPECT_EQ(G.M.CrowdNeeded(1), 1);
+	G.Do("kneel", 1);
+	EXPECT_EQ(G.Quest(), "completed");
+}
+
+TEST(KeepsRewardsForPlayersWhoAreAway)
+{
+	const std::string Text = "event go\nquest q\n  reward trophy\n  step s\n    on go\n    reward points 5\n    reward points 7\n";
+	Game G(Text, 1);
+	REQUIRE(G.P);
+	EXPECT(G.M.TakeKept("ada").empty());
+	G.M.Keep("ada", 1);
+	G.M.Keep("bob", 0);
+	G.M.Keep("ada", 0);
+	G.M.Keep("ada", 3); // no such reward
+	G.M.Keep("ada", -1);
+	G.M.Keep("", 1); // nobody can come back as nobody
+	EXPECT_EQ(G.M.NumKept(), std::size_t(3));
+	Game H(Text, 0);
+	std::vector<std::string> Notes;
+	EXPECT(H.M.Load(G.M.Save(), Notes) && Notes.empty());
+	EXPECT(H.M.TakeKept("ada") == (std::vector<int>{1, 0}));
+	EXPECT(H.M.TakeKept("ada").empty());
+	EXPECT(H.M.TakeKept("bob") == std::vector<int>{0});
+	EXPECT_EQ(H.M.NumKept(), std::size_t(0));
+
+	for (int I = 0; I < 5000; ++I)
+	{
+		G.M.Keep("crowd" + std::to_string(I), 0);
+	}
+	EXPECT(G.M.NumKept() <= 1024 && G.M.TakeKept("crowd4999").size() == 1 && G.M.TakeKept("bob").empty());
+	Machine Empty;
+	Empty.Keep("ada", 0);
+	EXPECT(Empty.TakeKept("ada").empty());
+}
+
+TEST(KnowsPeopleByCleanKeys)
+{
+	EXPECT_EQ(Machine::CleanKey("a\"b\\c\n\x01 d"), "abc d");
+	const std::string Long(300, 'x');
+	EXPECT_EQ(Machine::CleanKey(Long).size(), std::size_t(128));
+	EXPECT(Machine::CleanKey(Long, 2) != Machine::CleanKey(Long) && Machine::CleanKey(Long, 2).size() == 128);
+	EXPECT_EQ(Machine::CleanKey("ada", 12), "ada#12");
+	// A letter of several bytes is never cut in half.
+	const std::string Umlauts = "x" + [] { std::string All; for (int I = 0; I < 100; ++I) { All += "\xC3\xA4"; } return All; }();
+	EXPECT_EQ(Machine::CleanKey(Umlauts).size(), std::size_t(127));
+	EXPECT_EQ(Machine::CleanKey(Umlauts, 2).size(), std::size_t(127));
+	for (const std::string& Key : {Long, Umlauts, std::string("\xFF\x80\xE2\x82"), Machine::CleanKey(Umlauts, 2)})
+	{
+		EXPECT_EQ(Machine::CleanKey(Machine::CleanKey(Key)), Machine::CleanKey(Key));
+	}
+
+	// The same person after a save, whatever the key looks like.
+	const std::string Text = "player fact n: 0..9\nevent go\nrule on go do player.n += 1\nquest q\n  step s\n    on go 5 times\n";
+	Game G(Text, 0);
+	const int Slot = G.M.AddPlayer(Long);
+	G.Do("go", Slot);
+	EXPECT_EQ(G.M.AddPlayer(Long), Slot);
+	Game H(Text, 0);
+	std::vector<std::string> Notes;
+	EXPECT(H.M.Load(G.M.Save(), Notes));
+	EXPECT_EQ(H.M.AddPlayer(Long), Slot);
+	EXPECT_EQ(H.M.KeyOf(Slot), Machine::CleanKey(Long));
+	EXPECT_EQ(H.Fact("n", Slot), "1");
 }
 
 TEST(LimitsFailuresAndRetries)
@@ -457,7 +556,7 @@ TEST(GivesTheSameGameForTheSameSeed)
 {
 	for (int Seed = 0; Seed < 200; ++Seed)
 	{
-		const ParseResult Parsed = Parse(Writer(std::uint64_t(Seed), true).Write());
+		const ParseResult Parsed = Parse(Writer(std::uint64_t(Seed), Size::Big).Write());
 		if (!Parsed.Quests)
 		{
 			continue;

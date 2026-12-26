@@ -26,11 +26,15 @@ public:
 	UPROPERTY(Config, EditAnywhere, Category = "QuestGraph", meta = (ClampMin = "0"))
 	float ReconnectSeconds = 30.f;
 
+	/** The same for the players of a save, after LoadQuests, because they may have to join and load the map first. */
+	UPROPERTY(Config, EditAnywhere, Category = "QuestGraph", meta = (ClampMin = "0"))
+	float SecondsAfterLoading = 120.f;
+
 	/** Whether bots with a player state count as players, for example in `all players`. */
 	UPROPERTY(Config, EditAnywhere, Category = "QuestGraph")
 	bool bCountBots = false;
 
-	/** The most states the checker tries for each quest before it gives up and says so. */
+	/** The most states the checker tries for each quest before it gives up and says so. A thousand take up to 0.1 s. */
 	UPROPERTY(Config, EditAnywhere, Category = "QuestGraph", meta = (ClampMin = "1"))
 	int32 CheckerStates = 300000;
 

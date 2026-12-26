@@ -28,7 +28,7 @@ enum class EQuestGraphResult : uint8
 	NotRunning,
 	/** Only the server may do this. */
 	NotServer,
-	/** The player is too far away from the trigger. */
+	/** There is no trigger for this event that the player could reach from here. */
 	OutOfReach,
 	/** A client has asked the server. The answer comes in OnUseAnswered of the player's component. */
 	Sent
@@ -70,7 +70,10 @@ struct QUESTGRAPH_API FQuestGraphQuest
 	UPROPERTY(BlueprintReadOnly, Category = "QuestGraph")
 	int32 Runs = 0;
 
-	bool operator==(const FQuestGraphQuest&) const = default;
+	bool operator==(const FQuestGraphQuest& Other) const
+	{
+		return Quest == Other.Quest && Title == Other.Title && Status == Other.Status && Runs == Other.Runs;
+	}
 };
 
 USTRUCT(BlueprintType)
@@ -105,7 +108,11 @@ struct QUESTGRAPH_API FQuestGraphStep
 	UPROPERTY(BlueprintReadOnly, Category = "QuestGraph")
 	double EndTime = 0;
 
-	bool operator==(const FQuestGraphStep&) const = default;
+	bool operator==(const FQuestGraphStep& Other) const
+	{
+		return Quest == Other.Quest && Step == Other.Step && Title == Other.Title && Status == Other.Status &&
+			bOptional == Other.bOptional && Progress == Other.Progress && Goal == Other.Goal && EndTime == Other.EndTime;
+	}
 };
 
 USTRUCT(BlueprintType)
@@ -128,5 +135,8 @@ struct QUESTGRAPH_API FQuestGraphFact
 	UPROPERTY(BlueprintReadOnly, Category = "QuestGraph")
 	int32 Number = 0;
 
-	bool operator==(const FQuestGraphFact&) const = default;
+	bool operator==(const FQuestGraphFact& Other) const
+	{
+		return Fact == Other.Fact && Label == Other.Label && Value == Other.Value && Number == Other.Number;
+	}
 };

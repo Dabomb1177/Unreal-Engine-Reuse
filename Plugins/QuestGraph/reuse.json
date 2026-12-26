@@ -1,7 +1,7 @@
 {
 	"name": "QuestGraph",
 	"summary": "Quests and multi-step secrets written as text files, with a checker that tries every way of playing and shows the shortest one in which players get permanently stuck.",
-	"multiplayer": "The server runs the quests and owns facts, timers, chance and rewards. Clients may only use a trigger near them, which the server checks. Everyone, also late joiners, sees started quests, running and done steps and shared facts; a player's own facts and rewards go only to that player; hidden steps and secret facts are not sent.",
+	"multiplayer": "The server runs the quests and owns facts, timers, chance and rewards. Clients may only use a trigger near them, which the server checks. Everyone, also late joiners, sees started quests, running and done steps and shared facts; a player's own facts and rewards go only to that player; hidden steps and secret facts are not sent. A reward for a player who lost the connection waits until they are back, also in a save.",
 	"tags": ["quests", "objectives", "easter-egg", "secrets", "co-op", "zombies", "story", "checker", "save"],
 	"requires": []
 }

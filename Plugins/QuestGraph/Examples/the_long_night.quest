@@ -2,12 +2,12 @@
 # `questcheck` passes this file: whatever players, zombies, chance and timers do, nobody can get stuck.
 players 1..4
 
-# ---- What the game reports. Quests can read these facts but not change them.
+# ---- What the game reports. Quests can read these facts but not change them. `zone` comes from triggers on the map.
 world fact round "the round": 1..50 only rises
 world fact power "the power is on": bool only rises
 world fact doctor_alive "Doctor Weiss is alive": bool = true only falls
 world player fact zone "the zone": outside | altar | lab | roof
-world player fact down "is down": bool
+world player fact down "is down": bool from code
 
 # ---- What the quest remembers.
 player fact holds "the item in hand": nothing | fuse | sample
@@ -22,22 +22,22 @@ event use_panel "use the electrical panel in the lab"
 event talk_to_doctor "talk to Doctor Weiss" if doctor_alive
 event read_diary "read the diary on the doctor's desk"
 event take_sample "take the blood sample from the lab fridge" if sample == in_lab and player.holds == nothing
-event put_down "put down what you carry"
+event put_down "put down what you carry" from code
 event pour_sample "pour the sample into the altar bowl"
-event kill_zombie "kill a zombie"
+event kill_zombie "kill a zombie" from code
 event look_through_telescope "look through the telescope on the roof"
 event dial_red "turn the dial to red"
 event dial_green "turn the dial to green"
 event dial_blue "turn the dial to blue"
 event pull_lever "pull the lever next to the dial"
-event kneel "kneel at the altar"
+event kneel "kneel at the altar" if not player.down
 event take_roof_crystal "take the crystal on the roof"
 event take_lab_crystal "take the crystal in the lab"
 event take_well_crystal "take the crystal in the well"
 event ring_bell "ring the bell"
 event seal_gate "seal the gate with the crystals"
 event open_gate "open the gate with the crystals"
-event board_truck "get into the truck"
+event board_truck "get into the truck" if not player.down
 event find_bear "find a toy bear"
 event build_shield "build the shield at the workbench"
 world event boss_killed "the Warden falls"
@@ -104,7 +104,7 @@ quest the_long_night "The Long Night"
 
   step kneel_together "Kneel at the altar together"
     after enter_code
-    on kneel by 3 or all players within 10s if player.zone == altar
+    on kneel by 3 or all players except player.down within 10s if player.zone == altar
     hint "One voice is not enough."
 
   step hold_altar "Hold the altar for 45 seconds"
@@ -151,7 +151,7 @@ quest the_long_night "The Long Night"
 
   step escape "Everyone into the truck"
     after seal or open
-    on board_truck by all players
+    on board_truck by all players except player.down
 
   step bears "Find the three toy bears"
     optional

@@ -61,7 +61,11 @@ public:
 	/** A player has changed from one pawn to another; either can be null. Called by the quests. */
 	static void PawnTaken(APawn* From, APawn* To);
 
+	/** Of the triggers that raise this event and that Who can reach and use, the one nearest to Where. Null if there is none. */
+	static UQuestGraphTriggerComponent* FindToUse(FName Wanted, const FVector& Where, const AActor* Who);
+
 	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type Reason) override;
 
 private:
 	struct FVisitor
@@ -71,6 +75,7 @@ private:
 		bool bTold = false;
 	};
 
+	static void LeaveElsewhere(APawn& Pawn, const TArray<TWeakObjectPtr<UQuestGraphTriggerComponent>>& Around);
 	void Enter(APawn* Pawn);
 	void Leave(const APawn* Pawn);
 

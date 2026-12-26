@@ -8,6 +8,7 @@
 #include "GameFramework/PlayerState.h"
 #include "QuestGraphComponent.h"
 #include "QuestGraphPlayerComponent.h"
+#include "QuestGraphSubsystem.h"
 
 UQuestGraphTriggerComponent::UQuestGraphTriggerComponent()
 {
@@ -27,6 +28,10 @@ void UQuestGraphTriggerComponent::BeginPlay()
 	{
 		return;
 	}
+	if (UQuestGraphSubsystem* Subsystem = GetWorld()->GetSubsystem<UQuestGraphSubsystem>())
+	{
+		Subsystem->AddTrigger(this);
+	}
 	OnComponentBeginOverlap.AddDynamic(this, &UQuestGraphTriggerComponent::OnBegin);
 	OnComponentEndOverlap.AddDynamic(this, &UQuestGraphTriggerComponent::OnEnd);
 	if (const AGameStateBase* GameState = GetWorld()->GetGameState())
@@ -45,6 +50,26 @@ void UQuestGraphTriggerComponent::BeginPlay()
 			Enter(Pawn);
 		}
 	}
+}
+
+void UQuestGraphTriggerComponent::EndPlay(const EEndPlayReason::Type Reason)
+{
+	if (UQuestGraphSubsystem* Subsystem = GetWorld() ? GetWorld()->GetSubsystem<UQuestGraphSubsystem>() : nullptr)
+	{
+		Subsystem->RemoveTrigger(this);
+	}
+	if (Reason == EEndPlayReason::Destroyed || Reason == EEndPlayReason::RemovedFromWorld)
+	{
+		const TArray<FVisitor> Inside = Visitors;
+		for (const FVisitor& Mine : Inside)
+		{
+			if (Mine.Pawn.IsValid())
+			{
+				Leave(Mine.Pawn.Get()); // where there is no box any more, nobody is in it
+			}
+		}
+	}
+	Super::EndPlay(Reason);
 }
 
 void UQuestGraphTriggerComponent::OnBegin(UPrimitiveComponent*, AActor* Other, UPrimitiveComponent*, int32, bool, const FHitResult&)
@@ -87,13 +112,68 @@ void UQuestGraphTriggerComponent::PawnTaken(APawn* From, APawn* To)
 			Trigger->Leave(From);
 		}
 	}
-	for (const TWeakObjectPtr<UQuestGraphTriggerComponent>& Trigger : TriggersAt(To))
+	const TArray<TWeakObjectPtr<UQuestGraphTriggerComponent>> Around = TriggersAt(To);
+	if (To)
+	{
+		LeaveElsewhere(*To, Around);
+	}
+	for (const TWeakObjectPtr<UQuestGraphTriggerComponent>& Trigger : Around)
 	{
 		if (Trigger.IsValid())
 		{
 			Trigger->Enter(To);
 		}
 	}
+}
+
+/**
+ * A player who is new, or whose quests have just been loaded, may be remembered in a box where the new pawn is not.
+ * Boxes that the pawn is in report the right value themselves.
+ */
+void UQuestGraphTriggerComponent::LeaveElsewhere(APawn& Pawn, const TArray<TWeakObjectPtr<UQuestGraphTriggerComponent>>& Around)
+{
+	const UQuestGraphSubsystem* Subsystem = Pawn.GetWorld()->GetSubsystem<UQuestGraphSubsystem>();
+	UQuestGraphComponent* Quests = UQuestGraphComponent::GetQuestGraph(&Pawn);
+	if (!Subsystem || !Quests)
+	{
+		return;
+	}
+	for (const UQuestGraphTriggerComponent* Other : Subsystem->GetTriggers())
+	{
+		const bool bReported = Around.ContainsByPredicate([Other](const TWeakObjectPtr<UQuestGraphTriggerComponent>& Mine)
+			{ return Mine.IsValid() && Mine->Fact == Other->Fact; });
+		FQuestGraphFact Now;
+		if (!Other->Fact.IsNone() && !bReported && Quests->GetFact(Other->Fact, &Pawn, Now) && Now.Value == Other->ValueInside)
+		{
+			Quests->SetFact(Other->Fact, Other->ValueOutside, &Pawn);
+		}
+	}
+}
+
+UQuestGraphTriggerComponent* UQuestGraphTriggerComponent::FindToUse(FName Wanted, const FVector& Where, const AActor* Who)
+{
+	const UWorld* World = Who ? Who->GetWorld() : nullptr;
+	const UQuestGraphSubsystem* Subsystem = World ? World->GetSubsystem<UQuestGraphSubsystem>() : nullptr;
+	if (!Subsystem || Wanted.IsNone())
+	{
+		return nullptr;
+	}
+	UQuestGraphTriggerComponent* Best = nullptr;
+	double BestDistance = 0;
+	for (UQuestGraphTriggerComponent* Mine : Subsystem->GetTriggers())
+	{
+		if (Mine->bInteraction && Mine->Event == Wanted && Mine->IsInReach(Who))
+		{
+			// Where comes from a client and can be anything. A distance that is no number never beats another trigger.
+			const double Distance = FVector::DistSquared(Mine->GetComponentLocation(), Where);
+			if (!Best || Distance < BestDistance)
+			{
+				Best = Mine;
+				BestDistance = Distance;
+			}
+		}
+	}
+	return Best;
 }
 
 /** Also called again for a pawn that is inside already, when its player or the quests are new. */
@@ -170,7 +250,7 @@ EQuestGraphResult UQuestGraphTriggerComponent::Use(AActor* Who)
 		{
 			return EQuestGraphResult::NoSuchPlayer;
 		}
-		Component->ServerUse(this);
+		Component->ServerUse(Event, GetComponentLocation());
 		return EQuestGraphResult::Sent;
 	}
 	UQuestGraphComponent* Quests = UQuestGraphComponent::GetQuestGraph(this);

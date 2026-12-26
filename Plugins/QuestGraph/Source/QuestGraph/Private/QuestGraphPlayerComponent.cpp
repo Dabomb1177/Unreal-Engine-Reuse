@@ -17,10 +17,10 @@ UQuestGraphPlayerComponent::UQuestGraphPlayerComponent()
 	SetIsReplicatedByDefault(true);
 }
 
-void UQuestGraphPlayerComponent::ServerUse_Implementation(UQuestGraphTriggerComponent* Trigger)
+void UQuestGraphPlayerComponent::ServerUse_Implementation(FName Event, FVector Where)
 {
 	const double Now = GetWorld()->GetTimeSeconds();
-	if (Now - SecondStarted >= 1.0)
+	if (Now < SecondStarted || Now - SecondStarted >= 1.0) // a player who travels keeps this component, but the clock starts anew
 	{
 		SecondStarted = Now;
 		UsesThisSecond = 0;
@@ -31,13 +31,13 @@ void UQuestGraphPlayerComponent::ServerUse_Implementation(UQuestGraphTriggerComp
 	}
 	const APlayerController* Controller = GetOwner<APlayerController>();
 	APawn* Pawn = Controller ? Controller->GetPawn() : nullptr;
-	ClientUseAnswered(Trigger, !Trigger ? EQuestGraphResult::Invalid :
-		!Trigger->IsInReach(Pawn) ? EQuestGraphResult::OutOfReach : Trigger->Use(Pawn));
+	UQuestGraphTriggerComponent* Trigger = UQuestGraphTriggerComponent::FindToUse(Event, Where, Pawn);
+	ClientUseAnswered(Event, Trigger ? Trigger->Use(Pawn) : EQuestGraphResult::OutOfReach);
 }
 
-void UQuestGraphPlayerComponent::ClientUseAnswered_Implementation(UQuestGraphTriggerComponent* Trigger, EQuestGraphResult Result)
+void UQuestGraphPlayerComponent::ClientUseAnswered_Implementation(FName Event, EQuestGraphResult Result)
 {
-	OnUseAnswered.Broadcast(Trigger, Result);
+	OnUseAnswered.Broadcast(Event, Result);
 }
 
 void UQuestGraphPlayerComponent::ClientReward_Implementation(FName Reward, int32 Amount, FName Quest)

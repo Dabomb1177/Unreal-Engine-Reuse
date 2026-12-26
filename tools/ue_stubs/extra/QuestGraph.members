@@ -1,0 +1,3 @@
+// Members Plugins/QuestGraph uses that the shared stand-ins lack, one class a line. Written from knowledge of the public API.
+AActor: void GetOverlappingComponents(TArray<UPrimitiveComponent*>& OverlappingComponents) const;
+APlayerState: void SetPlayerName(const FString& S);

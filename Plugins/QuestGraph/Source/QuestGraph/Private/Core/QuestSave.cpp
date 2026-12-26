@@ -61,23 +61,35 @@ template <class T, class F> int FindRenamed(const std::vector<T>& Items, std::st
 	return Former;
 }
 
+/** Quest, step and name. The second line with the same name in a step is name#2, and so on. */
 std::string RewardText(const Program& P, int Index)
 {
 	const Reward& R = P.Rewards[Idx(Index)];
-	return P.Quests[Idx(R.Quest)].Name + " " + (R.Step == None ? "-" : P.Steps[Idx(R.Step)].Name) + " " + R.Name;
+	const auto Before = std::count_if(P.Rewards.begin(), P.Rewards.begin() + Index, [&](const Reward& Other)
+		{ return Other.Quest == R.Quest && Other.Step == R.Step && Other.Name == R.Name; });
+	return P.Quests[Idx(R.Quest)].Name + " " + (R.Step == None ? "-" : P.Steps[Idx(R.Step)].Name) + " " + R.Name +
+		(Before > 0 ? "#" + std::to_string(Before + 1) : "");
 }
 
 /** The line that gives this reward now. The same thing in another step of the quest counts, an amount does not. */
 int FindReward(const Program& P, int Quest, std::string_view StepName, std::string_view Name)
 {
 	const int Step = StepName == "-" ? None : FindRenamed(P.Steps, StepName, [&](const questgraph::Step& S) { return S.Quest == Quest; });
-	int Elsewhere = None;
+	int Elsewhere = None, Before = 0;
+	if (const std::size_t Mark = Name.find('#'); Mark != Name.npos)
+	{
+		if (!ReadWhole(Name.substr(Mark + 1), Before) || --Before < 0)
+		{
+			return None;
+		}
+		Name = Name.substr(0, Mark);
+	}
 	for (std::size_t R = 0; R < P.Rewards.size(); ++R)
 	{
 		const Reward& Mine = P.Rewards[R];
 		if (Mine.Quest == Quest && Mine.Name == Name)
 		{
-			if (Mine.Step == Step && (Step != None || StepName == "-"))
+			if (Mine.Step == Step && (Step != None || StepName == "-") && Before-- == 0)
 			{
 				return int(R);
 			}
@@ -141,6 +153,10 @@ std::string Machine::Save() const
 			Add("left \"", Memory.Key, "\" ", RewardText(*P, R));
 		}
 	}
+	for (const Kept& Mine : KeptRewards)
+	{
+		Add("owed \"", Mine.Key, "\" ", RewardText(*P, Mine.Reward));
+	}
 	Text += '\n';
 	return Text;
 }
@@ -174,12 +190,12 @@ bool Machine::Load(std::string_view Text, std::vector<std::string>& Notes)
 		if (Is("player", 3))
 		{
 			int Slot = None;
-			if (!ReadWhole(W[1], Slot) || Slot < 0 || Slot >= MaxPlayers || W[2].size() > 128)
+			if (!ReadWhole(W[1], Slot) || Slot < 0 || Slot >= MaxPlayers)
 			{
 				return false;
 			}
 			N.Present |= 1u << Slot;
-			New.Keys[Idx(Slot)] = W[2];
+			New.Keys[Idx(Slot)] = CleanKey(W[2]);
 			return true;
 		}
 		if (Is("fact", 3) || Is("own", 4))
@@ -229,7 +245,7 @@ bool Machine::Load(std::string_view Text, std::vector<std::string>& Notes)
 				return true;
 			}
 			N.Quests[Idx(Q)] = QuestStatus(Status);
-			N.Runs[Idx(Q)] = Runs;
+			N.Runs[Idx(Q)] = std::max(Runs, QuestStatus(Status) == QuestStatus::Active ? 1 : 0);
 			return true;
 		}
 		if (Is("step", 8))
@@ -264,12 +280,24 @@ bool Machine::Load(std::string_view Text, std::vector<std::string>& Notes)
 			}
 			return true;
 		}
+		if (Is("owed", 5))
+		{
+			const int Q = FindQuest(W[2]);
+			const int R = Q == None ? None : FindReward(*P, Q, W[3], W[4]);
+			New.Keep(W[1], R);
+			if (R == None)
+			{
+				Notes.push_back("reward " + std::string(W[4]) + " of " + std::string(W[2]) + " no longer exists; " + std::string(W[1]) +
+					" is still owed it and will not get it");
+			}
+			return !CleanKey(W[1]).empty();
+		}
 		if (Is("given", 5) || Is("left", 5))
 		{
 			const bool bLeft = W[0] == "left";
 			const std::size_t Names = bLeft ? 2 : 1;
 			std::uint32_t To = 0;
-			if ((!bLeft && !ReadWhole(W[4], To)) || (bLeft && (W[1].empty() || W[1].size() > 128)))
+			if ((!bLeft && !ReadWhole(W[4], To)) || (bLeft && CleanKey(W[1]).empty()))
 			{
 				return false;
 			}
@@ -281,9 +309,13 @@ bool Machine::Load(std::string_view Text, std::vector<std::string>& Notes)
 			}
 			else if (R != None)
 			{
-				const auto Known = std::find_if(New.Left.begin(), New.Left.end(), [&](const Absent& A) { return A.Key == W[1]; });
-				Absent& Memory = Known != New.Left.end() ? *Known : New.Left.emplace_back(Absent{std::string(W[1]), {}});
-				Memory.Given.push_back(R);
+				const std::string Key = CleanKey(W[1]);
+				const auto Known = std::find_if(New.Left.begin(), New.Left.end(), [&](const Absent& A) { return A.Key == Key; });
+				if (Known == New.Left.end() && New.Left.size() >= MaxRemembered)
+				{
+					return true;
+				}
+				(Known != New.Left.end() ? *Known : New.Left.emplace_back(Absent{Key, {}})).Given.push_back(R);
 			}
 			return true;
 		}

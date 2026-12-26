@@ -18,6 +18,8 @@ constexpr std::int64_t MaxDurationMs = 24LL * 60 * 60 * 1000;
 constexpr std::size_t MaxOfAKind = 1024;
 constexpr std::size_t MaxNodesInCondition = 256;
 constexpr std::size_t MaxReplacements = 32;
+constexpr std::size_t MaxNameLetters = 64; // Unreal ends the program over a name of more than 1023
+constexpr std::size_t MaxStringBytes = 1000;
 
 enum class Kind : std::uint8_t { Word, Number, Duration, String, Symbol, End };
 
@@ -60,21 +62,6 @@ std::size_t Distance(std::string_view A, std::string_view B)
 		}
 	}
 	return Row[B.size()];
-}
-
-template <class C> std::string Suggest(std::string_view Wrong, const C& Names)
-{
-	std::string Best;
-	std::size_t BestDistance = Wrong.size() / 3 + 2;
-	for (const auto& Name : Names)
-	{
-		if (Wrong.size() < 64 && std::string_view(Name).size() < 64 && Distance(Wrong, Name) < BestDistance)
-		{
-			BestDistance = Distance(Wrong, Name);
-			Best = Name;
-		}
-	}
-	return Best.empty() ? "" : "; did you mean " + Best + "?";
 }
 
 /** Splits the text into lines of tokens. A line that ends with a comma, `and`, `or` or an open bracket goes on. */
@@ -266,7 +253,7 @@ private:
 			if (Text[At] == '"')
 			{
 				++At;
-				return T;
+				return T.Text.size() <= MaxStringBytes ? T : Broken(T, "a text can have at most 1000 bytes");
 			}
 			if (Text[At] == '\\' && (Peek(1) == '"' || Peek(1) == '\\'))
 			{
@@ -406,6 +393,10 @@ private:
 		{
 			return Fail(Now(), "names are written in lower case: " + Now().Text);
 		}
+		if (Now().Text.size() > MaxNameLetters)
+		{
+			return Fail(Now(), "a name can have at most 64 letters");
+		}
 		if (IsReserved(Now().Text))
 		{
 			return Fail(Now(), Now().Text + " is a word of the format and cannot be a name");
@@ -451,8 +442,18 @@ private:
 
 	// ------------------------------------------------------------------ names
 
+	/** Unreal has a name None, which means no name. It can be a value, but nothing can be called so. */
+	bool IsUsable(const Token& At, const std::string& Name)
+	{
+		return Name != "none" || Fail(At, "none means nothing in Unreal, so it cannot be the name of this");
+	}
+
 	bool Unused(const Token& At, const std::string& Name)
 	{
+		if (!IsUsable(At, Name))
+		{
+			return false;
+		}
 		const auto [It, bNew] = Names.emplace(Name, At.Line);
 		return bNew || Fail(At, Name + " is already the name of something else, on line " + std::to_string(It->second));
 	}
@@ -617,7 +618,7 @@ private:
 				Fail(At, "too many steps");
 				return;
 			}
-			if (ReadName(S.Name, "a name for the step") && P.FindStep(CurQuest, S.Name) != None)
+			if (ReadName(S.Name, "a name for the step") && IsUsable(At, S.Name) && P.FindStep(CurQuest, S.Name) != None)
 			{
 				Fail(At, "this quest already has a step " + S.Name);
 			}
@@ -651,7 +652,14 @@ private:
 		return !Words.Any() || IsWord("fact") || IsWord("event") || Expect("fact or event");
 	}
 
-	/** [world] [player] [secret] [chance] fact NAME ["label"] [was OLD] : TYPE [= VALUE] [only rises|falls] */
+	/** Said behind an event or a fact of which the map has no trigger, because the game's code takes care of it. */
+	bool ReadFromCode(bool& bFromCode)
+	{
+		bFromCode = TakeWord("from");
+		return !bFromCode || TakeWord("code") || Expect("code, as in: from code");
+	}
+
+	/** [world] [player] [secret] [chance] fact NAME ["label"] [was OLD] : TYPE [= VALUE] [only rises|falls] [from code] */
 	bool DeclareFact(const Prefix& Words)
 	{
 		Fact F;
@@ -704,6 +712,15 @@ private:
 			{
 				return Fail(Value, "`only rises` and `only falls` are for world facts that are bool or a number");
 			}
+		}
+		const Token From = Now();
+		if (!ReadFromCode(Added.bFromCode))
+		{
+			return false;
+		}
+		if (Added.bFromCode && !F.bWorld)
+		{
+			return Fail(From, "`from code` is for world facts; the game cannot set any other");
 		}
 		return ExpectEnd();
 	}
@@ -846,7 +863,7 @@ private:
 		}
 		else
 		{
-			static constexpr std::string_view Known[] = {"players", "fact", "event", "rule", "quest", "world", "player",
+			static const std::vector<std::string> Known{"players", "fact", "event", "rule", "quest", "world", "player",
 				"secret", "chance"};
 			Expect("players, fact, event, rule or quest" + Suggest(First.Text, Known));
 		}
@@ -889,7 +906,7 @@ private:
 		Skip();
 		Event& E = P.Events[std::size_t(Index)];
 		ReadText(E.Label);
-		return ReadIf(E.If, !E.bWorld) && ExpectEnd();
+		return ReadFromCode(E.bFromCode) && ReadIf(E.If, !E.bWorld) && ExpectEnd();
 	}
 
 	bool DefineRule()
@@ -914,6 +931,10 @@ private:
 		if (!ReadEffects(R.Effects, bActor) || !ExpectEnd())
 		{
 			return false;
+		}
+		if (!HasSpaceFor(P.Rules))
+		{
+			return Fail((*Tokens)[0], "too many rules");
 		}
 		P.Rules.push_back(R);
 		Listen(Events, {Reacts::Rule, int(P.Rules.size()) - 1, If});
@@ -962,7 +983,7 @@ private:
 		{
 			return ReadReward(Q.Rewards, None);
 		}
-		static constexpr std::string_view Known[] = {"start", "fail", "repeatable", "reward", "fact", "step"};
+		static const std::vector<std::string> Known{"start", "fail", "repeatable", "reward", "fact", "step"};
 		return Fail(At, "a quest has start, fail, repeatable, reward, fact and step; found " + At.Text +
 			Suggest(At.Text, Known));
 	}
@@ -1090,7 +1111,7 @@ private:
 			Skip();
 			return ExpectEnd();
 		}
-		static constexpr std::string_view Known[] = {"after", "choice", "do", "fail", "failure", "hidden", "hint",
+		static const std::vector<std::string> Known{"after", "choice", "do", "fail", "failure", "hidden", "hint",
 			"instead", "limit", "on", "only", "optional", "reward", "skip", "wait", "when", "step"};
 		return Fail(At, "a step cannot have a line that starts with " + (At.Text.empty() ? "this" : At.Text) +
 			Suggest(At.Text, Known));
@@ -1125,7 +1146,7 @@ private:
 		return ExpectEnd();
 	}
 
-	/** EVENT [or EVENT] [N times] [by N players | by all players | by N or all players [within TIME]] [if COND] */
+	/** EVENT [or EVENT] [N times | by N players | by [N or] all players [except COND]] [within TIME] [if COND] */
 	bool ReadTrigger(Step& S)
 	{
 		S.Done = Trigger::Event;
@@ -1193,6 +1214,18 @@ private:
 			{
 				return Expect("players");
 			}
+			const Token Except = Now();
+			if (TakeWord("except"))
+			{
+				if (!S.bCrowdAtMostAll)
+				{
+					return Fail(Except, "`except` goes with `all players`; a fixed number of players has no exceptions");
+				}
+				if (!ReadCondition(S.Except, true))
+				{
+					return false;
+				}
+			}
 			if (TakeWord("within") && !ReadDuration(S.WindowMs))
 			{
 				return false;
@@ -1255,7 +1288,8 @@ private:
 		R.Line = Now().Line;
 		R.Quest = CurQuest;
 		R.Step = Step;
-		if (!ReadName(R.Name, "the name of the reward"))
+		const Token NameAt = Now();
+		if (!ReadName(R.Name, "the name of the reward") || !IsUsable(NameAt, R.Name))
 		{
 			return false;
 		}
@@ -2001,7 +2035,7 @@ private:
 				continue;
 			}
 			const Step& S = P.Steps[std::size_t(Mine.Step)];
-			for (const int Root : {S.SkipWhen, S.OnlyIf, S.When, S.FailWhen})
+			for (const int Root : {S.SkipWhen, S.OnlyIf, S.When, S.FailWhen, S.Except})
 			{
 				Reads(Root);
 			}
@@ -2050,6 +2084,21 @@ template <class T> int IndexOf(const std::vector<T>& Items, std::string_view Nam
 }
 
 ParseResult Parse(std::string_view Text) { return Parser(Text).Run(); }
+
+std::string Suggest(std::string_view Wrong, const std::vector<std::string>& Names)
+{
+	std::string Best;
+	std::size_t BestDistance = Wrong.size() / 3 + 2;
+	for (const std::string& Name : Names)
+	{
+		if (Wrong.size() <= MaxNameLetters && Distance(Wrong, Name) < BestDistance)
+		{
+			BestDistance = Distance(Wrong, Name);
+			Best = Name;
+		}
+	}
+	return Best.empty() ? "" : "; did you mean " + Best + "?";
+}
 
 int Program::FindFact(std::string_view Name) const { return IndexOf(Facts, Name); }
 int Program::FindEvent(std::string_view Name) const { return IndexOf(Events, Name); }

@@ -1,9 +1,11 @@
 #include "Engine/Engine.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/GameStateBase.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/PlayerState.h"
+#include "GameFramework/WorldSettings.h"
 #include "Misc/AutomationTest.h"
 #include "QuestGraphComponent.h"
 #include "QuestGraphPlayerComponent.h"
@@ -16,6 +18,10 @@ void UQuestGraphTestListener::HearQuest(const FQuestGraphQuest& Quest)
 {
 	const TCHAR* const Words[] = {TEXT("active"), TEXT("completed"), TEXT("failed")};
 	Heard.Add(Quest.Quest.ToString() + TEXT(" ") + Words[uint8(Quest.Status)]);
+	if (ToSave && Quest.Status == EQuestGraphStatus::Completed)
+	{
+		Save = ToSave->SaveQuests();
+	}
 }
 
 void UQuestGraphTestListener::HearStep(const FQuestGraphStep& Step)
@@ -52,7 +58,7 @@ player fact holds: nothing | fuse
 secret fact code: red | green = green
 event take_fuse
 event pull_lever
-event pull_wrong_lever
+event pull_wrong_lever from code
 rule on take_fuse do player.holds = fuse
 
 quest night "The night"
@@ -84,7 +90,11 @@ struct FQuestTestWorld
 		GEngine->CreateNewWorldContext(EWorldType::Game).SetCurrentWorld(World);
 		World->InitializeActorsForPlay(FURL());
 		World->BeginPlay();
-		GameState = World->SpawnActor<AGameStateBase>();
+		for (TActorIterator<AWorldSettings> It(World); It && !World->HasBegunPlay(); ++It)
+		{
+			It->NotifyBeginPlay(); // without a game mode nobody else starts the actors
+		}
+		GameState = World->SpawnActor<AQuestGraphTestState>();
 		Quests = AddQuests();
 		Listener = NewObject<UQuestGraphTestListener>(GameState);
 		Quests->OnQuestChanged.AddDynamic(Listener, &UQuestGraphTestListener::HearQuest);
@@ -102,6 +112,7 @@ struct FQuestTestWorld
 	UQuestGraphComponent* AddQuests() const
 	{
 		UQuestGraphComponent* New = NewObject<UQuestGraphComponent>(GameState);
+		New->StartText(TestQuests, TEXT("test")); // or it would look for a file with the name of the map
 		New->RegisterComponent();
 		return New;
 	}
@@ -116,6 +127,30 @@ struct FQuestTestWorld
 		Controller->PlayerState = State;
 		GameState->PlayerArray.AddUnique(State);
 		return State;
+	}
+
+	UQuestGraphTriggerComponent* AddTrigger(FName Event, bool bInteraction, FName Fact = NAME_None, FName Inside = TEXT("true"),
+		const FVector& Where = FVector(0.0, 0.0, 0.0)) const
+	{
+		AActor* Owner = World->SpawnActor<AActor>();
+		UQuestGraphTriggerComponent* Trigger = NewObject<UQuestGraphTriggerComponent>(Owner);
+		Owner->SetRootComponent(Trigger);
+		Trigger->SetBoxExtent(FVector(100.0));
+		Trigger->Event = Event;
+		Trigger->bInteraction = bInteraction;
+		Trigger->Fact = Fact;
+		Trigger->ValueInside = Inside;
+		Trigger->ValueOutside = TEXT("outside");
+		Trigger->RegisterComponent();
+		Owner->SetActorLocation(Where);
+		return Trigger;
+	}
+
+	/** Adds all triggers that the quests need. Without them warnings are logged after five seconds. */
+	void FitMap() const
+	{
+		AddTrigger(TEXT("take_fuse"), true, TEXT("zone"), TEXT("altar"));
+		AddTrigger(TEXT("pull_lever"), true);
 	}
 
 	void Wait(float Seconds) const
@@ -133,7 +168,7 @@ struct FQuestTestWorld
 	}
 
 	UWorld* World = nullptr;
-	AGameStateBase* GameState = nullptr;
+	AQuestGraphTestState* GameState = nullptr;
 	UQuestGraphComponent* Quests = nullptr;
 	UQuestGraphTestListener* Listener = nullptr;
 };
@@ -218,7 +253,7 @@ QUEST_TEST(FQuestGraphClientTest, "Reuse.QuestGraph.ClientsAreRefused")
 	FQuestTestWorld Test;
 	APlayerState* Ada = Test.AddPlayer(TEXT("Ada"));
 	Test.Quests->StartText(TestQuests, TEXT("test"));
-	Test.GameState->SetRole(ROLE_SimulatedProxy);
+	Test.GameState->BecomeClient();
 	TestFalse(TEXT("start"), Test.Quests->StartText(TestQuests, TEXT("test")));
 	TestTrue(TEXT("fact"), Test.Quests->SetFact(TEXT("power"), TEXT("true")) == EQuestGraphResult::NotServer);
 	TestTrue(TEXT("event"), Test.Quests->RaiseEvent(TEXT("take_fuse"), Ada) == EQuestGraphResult::NotServer);
@@ -229,6 +264,7 @@ QUEST_TEST(FQuestGraphClientTest, "Reuse.QuestGraph.ClientsAreRefused")
 QUEST_TEST(FQuestGraphReturnTest, "Reuse.QuestGraph.PlayersComeBackToTheirPlace")
 {
 	FQuestTestWorld Test;
+	Test.FitMap();
 	APlayerState* Ada = Test.AddPlayer(TEXT("Ada"));
 	Test.AddPlayer(TEXT("Bob"));
 	Test.Quests->StartText(TestQuests, TEXT("test"));
@@ -242,7 +278,7 @@ QUEST_TEST(FQuestGraphReturnTest, "Reuse.QuestGraph.PlayersComeBackToTheirPlace"
 
 	Test.GameState->PlayerArray.Remove(Ada);
 	Test.Quests->UpdateQuests();
-	const APlayerState* AdaAgain = Test.AddPlayer(TEXT("Ada"));
+	APlayerState* AdaAgain = Test.AddPlayer(TEXT("Ada"));
 	Test.Quests->UpdateQuests();
 	TestTrue(TEXT("a new connection finds the fuse"), Holds(AdaAgain) == FName(TEXT("fuse")));
 	const UQuestGraphPlayerComponent* New = AdaAgain->GetPlayerController()->FindComponentByClass<UQuestGraphPlayerComponent>();
@@ -254,6 +290,22 @@ QUEST_TEST(FQuestGraphReturnTest, "Reuse.QuestGraph.PlayersComeBackToTheirPlace"
 	TestTrue(TEXT("a fresh start"), Holds(AdaAgain) == FName(TEXT("nothing")));
 	TestTrue(TEXT("the save loads"), Test.Quests->LoadQuests(Save));
 	TestTrue(TEXT("the fuse is back"), Holds(AdaAgain) == FName(TEXT("fuse")));
+	AddExpectedError(TEXT("This is not a save of quests"));
+	Test.Quests->SetFact(TEXT("zone"), TEXT("altar"), AdaAgain);
+	Test.Quests->RaiseEvent(TEXT("pull_lever"), AdaAgain);
+	Test.Wait(1.f);
+	const FString Holding = Test.Quests->SaveQuests(); // a second before the end
+	const TArray<TObjectPtr<APlayerState>> All = Test.GameState->PlayerArray;
+	Test.GameState->PlayerArray.Reset();
+	TestTrue(TEXT("a save loads while nobody is here"), Test.Quests->LoadQuests(Holding));
+	Test.Wait(20.f);
+	TestEqual(TEXT("time stands still"), Test.Listener->Count(TEXT("night completed")), 0);
+	Test.GameState->PlayerArray = All;
+	Test.Quests->UpdateQuests();
+	TestTrue(TEXT("and everyone is still known"), Holds(AdaAgain) == FName(TEXT("fuse")));
+	Test.Wait(2.f);
+	TestEqual(TEXT("then it goes on"), Test.Listener->Count(TEXT("night completed")), 1);
+
 	TestFalse(TEXT("something else does not load"), Test.Quests->LoadQuests(TEXT("something else")));
 	TestEqual(TEXT("the reward was given once"), Test.Listener->Count(TEXT("points 500 Ada")), 1);
 	return true;
@@ -266,12 +318,7 @@ QUEST_TEST(FQuestGraphTriggerTest, "Reuse.QuestGraph.TriggersRaiseEvents")
 	Test.Quests->StartText(TestQuests, TEXT("test"));
 	Test.Quests->SetFact(TEXT("power"), TEXT("true"));
 
-	AActor* Shelf = Test.World->SpawnActor<AActor>();
-	UQuestGraphTriggerComponent* Trigger = NewObject<UQuestGraphTriggerComponent>(Shelf);
-	Shelf->SetRootComponent(Trigger);
-	Trigger->SetBoxExtent(FVector(100.0));
-	Trigger->Event = TEXT("take_fuse");
-	Trigger->RegisterComponent();
+	UQuestGraphTriggerComponent* Trigger = Test.AddTrigger(TEXT("take_fuse"), false);
 	TestTrue(TEXT("a trigger to walk into cannot be used"), Trigger->Use(Ada) == EQuestGraphResult::Invalid);
 	Trigger->bInteraction = true;
 	Trigger->Reach = 50.f;
@@ -285,6 +332,69 @@ QUEST_TEST(FQuestGraphTriggerTest, "Reuse.QuestGraph.TriggersRaiseEvents")
 	TestTrue(TEXT("40 cm from the box is near enough"), Trigger->IsInReach(Visitor));
 	Visitor->SetActorLocation(FVector(140.0, 140.0, 0.0));
 	TestFalse(TEXT("57 cm from its corner is not"), Trigger->IsInReach(Visitor));
+
+	// A client names an event and a place. The server takes only what the player can reach, whatever the place is.
+	UQuestGraphTriggerComponent* Next = Test.AddTrigger(TEXT("take_fuse"), true, NAME_None, NAME_None, FVector(300.0, 0.0, 0.0));
+	Next->Reach = 50.f;
+	Test.AddTrigger(TEXT("take_fuse"), true, NAME_None, NAME_None, FVector(9000.0, 0.0, 0.0));
+	const auto Find = [Visitor](FName Event, double X) { return UQuestGraphTriggerComponent::FindToUse(Event, FVector(X, 0.0, 0.0), Visitor); };
+	Visitor->SetActorLocation(FVector(150.0, 0.0, 0.0));
+	TestTrue(TEXT("the one that was used"), Find(TEXT("take_fuse"), 0.0) == Trigger && Find(TEXT("take_fuse"), 300.0) == Next);
+	TestTrue(TEXT("one out of reach is never found"), Find(TEXT("take_fuse"), 9000.0) == Next);
+	TestTrue(TEXT("nor one for something else"), Find(TEXT("pull_lever"), 0.0) == nullptr && Find(NAME_None, 0.0) == nullptr);
+	Visitor->SetActorLocation(FVector(0.0, 5000.0, 0.0));
+	TestTrue(TEXT("nor any from far away"), Find(TEXT("take_fuse"), 0.0) == nullptr);
+	return true;
+}
+
+QUEST_TEST(FQuestGraphMapTest, "Reuse.QuestGraph.SaysWhatTheMapLacks")
+{
+	FQuestTestWorld Test;
+	Test.Quests->StartText(TestQuests, TEXT("test"));
+	const auto Mentions = [&Test](const TCHAR* Word)
+	{ return Test.Quests->CheckMap().ContainsByPredicate([Word](const FString& Mine) { return Mine.Contains(Word); }); };
+	TestTrue(TEXT("nothing is on the map"), Mentions(TEXT("take_fuse")) && Mentions(TEXT("pull_lever")) && Mentions(TEXT("altar")));
+	TestFalse(TEXT("what code raises needs no trigger"), Mentions(TEXT("pull_wrong_lever")));
+	Test.AddTrigger(TEXT("take_fuse"), true);
+	UQuestGraphTriggerComponent* Altar = Test.AddTrigger(TEXT("pull_lever"), true, TEXT("zone"), TEXT("altar"));
+	TestEqual(TEXT("everything is there"), Test.Quests->CheckMap().Num(), 0);
+	Altar->ValueInside = TEXT("alter");
+	TestTrue(TEXT("a value that the file does not have"), Mentions(TEXT("did you mean altar?")));
+	Altar->ValueInside = TEXT("altar");
+	Altar->GetOwner()->Destroy();
+	TestTrue(TEXT("a trigger that is gone does not count"), Mentions(TEXT("pull_lever")));
+	return true;
+}
+
+QUEST_TEST(FQuestGraphOwedTest, "Reuse.QuestGraph.RewardsWaitForAbsentPlayers")
+{
+	FQuestTestWorld Test;
+	APlayerState* Ada = Test.AddPlayer(TEXT("Ada"));
+	APlayerState* Bob = Test.AddPlayer(TEXT("Bob"));
+	Test.Quests->StartText(TestQuests, TEXT("test"));
+	Test.Listener->ToSave = Test.Quests;
+	Test.FitMap();
+	Test.Quests->SetFact(TEXT("power"), TEXT("true"));
+	Test.Quests->RaiseEvent(TEXT("take_fuse"), Ada);
+	Test.Quests->SetFact(TEXT("zone"), TEXT("altar"), Ada);
+	Test.Quests->RaiseEvent(TEXT("pull_lever"), Ada);
+	Test.GameState->PlayerArray.Remove(Bob); // the connection is lost two seconds before the end
+	Test.Wait(3.f);
+	TestEqual(TEXT("Ada is rewarded"), Test.Listener->Count(TEXT("trophy 1 Ada")), 1);
+	TestEqual(TEXT("Bob is not here"), Test.Listener->Count(TEXT("trophy 1 Bob")), 0);
+	const FString Save = Test.Quests->SaveQuests();
+
+	Test.Wait(GetDefault<UQuestGraphSettings>()->ReconnectSeconds + 5.f);
+	Test.AddPlayer(TEXT("Bob"));
+	Test.Quests->UpdateQuests();
+	TestEqual(TEXT("the trophy has waited, although the place has not"), Test.Listener->Count(TEXT("trophy 1 Bob")), 1);
+
+	TestTrue(TEXT("the save loads"), Test.Quests->LoadQuests(Save));
+	TestEqual(TEXT("it owes the trophy too"), Test.Listener->Count(TEXT("trophy 1 Bob")), 2);
+	TestEqual(TEXT("and nothing that was handed over before"), Test.Listener->Count(TEXT("trophy 1 Ada")), 1);
+	TestTrue(TEXT("a save from the moment of the end loads"), Test.Quests->LoadQuests(Test.Listener->Save));
+	TestEqual(TEXT("it was made before anybody had the trophy, 1"), Test.Listener->Count(TEXT("trophy 1 Ada")), 2);
+	TestEqual(TEXT("it was made before anybody had the trophy, 2"), Test.Listener->Count(TEXT("trophy 1 Bob")), 3);
 	return true;
 }
 

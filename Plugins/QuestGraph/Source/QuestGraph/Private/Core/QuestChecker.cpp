@@ -1,6 +1,7 @@
 #include "Core/QuestChecker.h"
 
 #include "Core/QuestExplorer.h"
+#include "Core/QuestMap.h"
 
 #include <algorithm>
 #include <array>
@@ -11,15 +12,16 @@ namespace reuse::questgraph
 {
 namespace
 {
-constexpr std::int64_t MaxEvaluations = 200'000;
+constexpr std::int64_t MaxEvaluations = 200'000;    // for one condition
+constexpr std::int64_t AllEvaluations = 1'000'000;  // for all of them
 
 // ---------------------------------------------------------------------- conditions that cannot hold
 
-/** Whether any values at all make a condition true. Says yes when it cannot tell. */
+/** Whether any values at all make a condition true. Says yes when it cannot tell, or when Left is used up. */
 class Satisfiable
 {
 public:
-	Satisfiable(const Program& InP, const std::vector<Classes>& InClasses) : P(InP), AllClasses(InClasses) {}
+	Satisfiable(const Program& InP, const std::vector<Classes>& InClasses, std::int64_t& InLeft) : P(InP), AllClasses(InClasses), Left(InLeft) {}
 
 	bool Try(int Root)
 	{
@@ -30,11 +32,12 @@ public:
 		for (const std::vector<std::int32_t>& Values : Options)
 		{
 			Combinations *= std::int64_t(Values.size());
-			if (Combinations > MaxEvaluations)
+			if (Combinations > std::min(MaxEvaluations, Left))
 			{
 				return true;
 			}
 		}
+		Left -= Combinations;
 		std::vector<std::size_t> Picks(Options.size());
 		for (std::int64_t I = 0; I < Combinations; ++I)
 		{
@@ -90,7 +93,7 @@ private:
 		case Op::Count:
 			// How many players fit is left free, unless no player can.
 			Variable({Of::Players, 0}, Range(P.MaxParty));
-			Variable({Of::Group, Root}, Satisfiable(P, AllClasses).Try(N.Left) ? Range(P.MaxParty) : Range(0));
+			Variable({Of::Group, Root}, Satisfiable(P, AllClasses, Left).Try(N.Left) ? Range(P.MaxParty) : Range(0));
 			return;
 		default: Collect(N.Left); Collect(N.Right);
 		}
@@ -143,6 +146,7 @@ private:
 
 	const Program& P;
 	const std::vector<Classes>& AllClasses;
+	std::int64_t& Left; // combinations that may still be tried
 	std::vector<Name> Names;
 	std::vector<std::vector<std::int32_t>> Options;
 };
@@ -154,7 +158,7 @@ private:
 const char* NameOf(Problem::What Kind)
 {
 	static constexpr const char* Names[] = {"dead-end", "never-reached", "contradiction", "reward-twice", "race",
-		"endless", "never-holds"};
+		"endless", "never-holds", "unused"};
 	return Names[std::size_t(Kind)];
 }
 
@@ -180,6 +184,10 @@ std::string CheckReport::Text(const Program& P, std::string_view File) const
 	{
 		Result += std::string(File) + ":1:1: error: [incomplete] not everything was tried: " + Limit + "\n";
 	}
+	if (NotShown > 0)
+	{
+		Result += std::string(File) + ":1:1: " + std::to_string(NotShown) + " more dead ends are not shown\n";
+	}
 	const std::ptrdiff_t Errors = std::count_if(Problems.begin(), Problems.end(), [](const Problem& Mine) { return Mine.bError; });
 	return Result + (Passed() ? "PASS " : "FAIL ") + std::string(File) + ": " + std::to_string(P.Quests.size()) + " quests, " +
 		std::to_string(P.Steps.size()) + " steps, " + std::to_string(Errors) + " errors, " +
@@ -203,7 +211,7 @@ class QuestCheck
 {
 public:
 	QuestCheck(const std::shared_ptr<const Program>& InQuests, int InQuest, const CheckOptions& InOptions, CheckReport& InReport)
-		: P(*InQuests), Quest(InQuest), Options(InOptions), Report(InReport), X(InQuests, InQuest, InOptions.MaxStates)
+		: P(*InQuests), Quest(InQuest), Options(InOptions), Report(InReport), X(InQuests, InQuest, InOptions.MaxStates, InOptions.MaxMegabytes)
 	{
 	}
 
@@ -218,7 +226,7 @@ public:
 		{
 			FindNeverReached(Impossible);
 		}
-		if (Options.bRaces)
+		if (Options.bRaces && X.Limits.empty())
 		{
 			FindRaces();
 		}
@@ -282,8 +290,11 @@ private:
 		{
 			All.push_back(Mine);
 		}
-		std::stable_sort(All.begin(), All.end(), [&](const DeadEnd& A, const DeadEnd& B) { return X.Nodes[A.Id].Cost < X.Nodes[B.Id].Cost; });
-		for (std::size_t I = 0; I < All.size() && I < Ix(Options.MaxProblems); ++I)
+		std::stable_sort(All.begin(), All.end(), [&](const DeadEnd& A, const DeadEnd& B)
+			{ return std::pair(A.bFails, X.Nodes[A.Id].Cost) < std::pair(B.bFails, X.Nodes[B.Id].Cost); });
+		const std::size_t Shown = std::min(All.size(), Ix(std::max(1, Options.MaxProblems)));
+		Report.NotShown += int(All.size() - Shown);
+		for (std::size_t I = 0; I < Shown; ++I)
 		{
 			Machine End;
 			const DeadEnd& Mine = All[I];
@@ -475,9 +486,56 @@ template <class F> void ForEachCondition(const Program& P, F&& Visit)
 	}
 	for (std::size_t S = 0; S < P.Steps.size(); ++S)
 	{
-		for (const int Condition : {P.Steps[S].OnlyIf, P.Steps[S].When, P.Steps[S].SkipWhen, P.Steps[S].FailWhen})
+		for (const int Condition : {P.Steps[S].OnlyIf, P.Steps[S].When, P.Steps[S].SkipWhen, P.Steps[S].FailWhen, P.Steps[S].Except})
 		{
 			Visit(Condition, P.Steps[S].Quest, int(S));
+		}
+	}
+}
+
+/** Names that are left over or written in two ways. */
+void FindUnused(const Program& P, CheckReport& Report)
+{
+	const std::vector<bool> bRead = FactsThatAreRead(P);
+	std::vector<bool> bWritten(P.Facts.size());
+	const auto Note = [&](const std::vector<Effect>& Effects)
+	{
+		for (const Effect& E : Effects)
+		{
+			bWritten[Ix(E.Fact)] = true;
+		}
+	};
+	for (const Rule& R : P.Rules)
+	{
+		Note(R.Effects);
+	}
+	for (const Step& S : P.Steps)
+	{
+		Note(S.Effects);
+		Note(S.FailEffects);
+	}
+	const auto Add = [&](int Line, std::string Message)
+	{
+		Problem New;
+		New.Kind = Problem::What::Unused;
+		New.bError = false;
+		New.Line = Line;
+		New.Message = "nothing in this file " + std::move(Message);
+		Report.Problems.push_back(std::move(New));
+	};
+	for (std::size_t F = 0; F < P.Facts.size(); ++F)
+	{
+		const Fact& Mine = P.Facts[F];
+		if (!bRead[F] && !bWritten[F])
+		{
+			Add(Mine.Line, (Mine.bWorld ? "asks for fact " : "asks for or changes fact ") + Mine.Name);
+		}
+	}
+	for (const Event& E : P.Events)
+	{
+		if (!E.bBuiltIn && E.Listeners.empty())
+		{
+			Add(E.Line, "reacts to event " + E.Name);
 		}
 	}
 }
@@ -492,11 +550,18 @@ CheckReport Check(const std::shared_ptr<const Program>& Quests, const CheckOptio
 		Report.Limits.push_back("there is no quest file");
 		return Report;
 	}
+	if (Options.OnlyQuest < None || Options.OnlyQuest >= int(Quests->Quests.size()))
+	{
+		Report.bComplete = false;
+		Report.Limits.push_back("there is no such quest");
+		return Report;
+	}
 	const std::vector<Classes> AllClasses = FindClasses(*Quests);
 	std::set<int> Impossible;
+	std::int64_t Left = AllEvaluations;
 	ForEachCondition(*Quests, [&](int Condition, int Quest, int Step)
 	{
-		if (Condition != None && !Impossible.count(Condition) && !Satisfiable(*Quests, AllClasses).Try(Condition))
+		if (Condition != None && !Impossible.count(Condition) && !Satisfiable(*Quests, AllClasses, Left).Try(Condition))
 		{
 			Impossible.insert(Condition);
 			Problem New;
@@ -508,6 +573,10 @@ CheckReport Check(const std::shared_ptr<const Program>& Quests, const CheckOptio
 			Report.Problems.push_back(std::move(New));
 		}
 	});
+	if (Options.OnlyQuest == None)
+	{
+		FindUnused(*Quests, Report);
+	}
 	for (int Q = 0; Q < int(Quests->Quests.size()); ++Q)
 	{
 		if (Options.OnlyQuest == None || Options.OnlyQuest == Q)
@@ -530,7 +599,7 @@ Outlook LookAhead(const Machine& Now, int Quest, int MaxStates)
 	{
 		return Result;
 	}
-	Explorer X(Now.ShareProgram(), Quest, MaxStates);
+	Explorer X(Now.ShareProgram(), Quest, MaxStates, CheckOptions().MaxMegabytes);
 	const questgraph::Quest& Mine = P->Quests[Ix(Quest)];
 	std::uint32_t Next = Explorer::NoNode;
 	bool bFinishes = false;

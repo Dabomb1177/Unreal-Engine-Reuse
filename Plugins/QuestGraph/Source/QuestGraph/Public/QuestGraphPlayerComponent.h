@@ -5,11 +5,9 @@
 #include "QuestGraphTypes.h"
 #include "QuestGraphPlayerComponent.generated.h"
 
-class UQuestGraphTriggerComponent;
-
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FQuestGraphMyFactChanged, const FQuestGraphFact&, Fact);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FQuestGraphMyReward, FName, Reward, int32, Amount, FName, Quest);
-DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FQuestGraphUseAnswered, UQuestGraphTriggerComponent*, Trigger, EQuestGraphResult, Result);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FQuestGraphUseAnswered, FName, Event, EQuestGraphResult, Result);
 
 /** What only one player gets to see. The server adds it to every player controller by itself. */
 UCLASS(ClassGroup = (Reuse))
@@ -32,16 +30,19 @@ public:
 	UPROPERTY(BlueprintAssignable, Category = "QuestGraph")
 	FQuestGraphMyReward OnMyReward;
 
-	/** On the player's own machine: what came of Use on a trigger. */
+	/** On the player's own machine: what came of Use on a trigger with this event. */
 	UPROPERTY(BlueprintAssignable, Category = "QuestGraph")
 	FQuestGraphUseAnswered OnUseAnswered;
 
-	/** Called by UQuestGraphTriggerComponent::Use on clients. */
+	/**
+	 * Called by UQuestGraphTriggerComponent::Use on clients. The trigger is described by its event and place, because
+	 * components of the map do not replicate. The server looks for it among those that the player can reach.
+	 */
 	UFUNCTION(Server, Reliable)
-	void ServerUse(UQuestGraphTriggerComponent* Trigger);
+	void ServerUse(FName Event, FVector Where);
 
 	UFUNCTION(Client, Reliable)
-	void ClientUseAnswered(UQuestGraphTriggerComponent* Trigger, EQuestGraphResult Result);
+	void ClientUseAnswered(FName Event, EQuestGraphResult Result);
 
 	UFUNCTION(Client, Reliable)
 	void ClientReward(FName Reward, int32 Amount, FName Quest);

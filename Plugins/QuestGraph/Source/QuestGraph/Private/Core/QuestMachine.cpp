@@ -8,7 +8,7 @@ namespace reuse::questgraph
 namespace
 {
 constexpr std::size_t MaxKeyBytes = 128;
-constexpr std::size_t MaxRemembered = 256;
+constexpr std::size_t MaxKept = 1024;
 
 std::size_t At(int Index) { return std::size_t(Index); }
 
@@ -96,16 +96,63 @@ void Machine::Begin()
 	HeldBackRewards.clear();
 }
 
-int Machine::AddPlayer(std::string_view RawKey)
+std::string Machine::CleanKey(std::string_view RawKey, int Number)
 {
+	const std::string Ending = Number > 1 ? "#" + std::to_string(Number) : "";
+	const std::size_t Most = MaxKeyBytes - Ending.size();
 	std::string Key;
-	for (const char C : RawKey.substr(0, MaxKeyBytes))
+	for (const char C : RawKey)
 	{
-		if (static_cast<unsigned char>(C) >= ' ' && C != '"' && C != '\\')
+		// A character of several bytes is left out as a whole when it does not fit.
+		const bool bStarts = (C & 0xC0) != 0x80;
+		const std::size_t Bytes = (C & 0x80) == 0 ? 1 : (C & 0xE0) == 0xC0 ? 2 : (C & 0xF0) == 0xE0 ? 3 : 4;
+		if (bStarts && Key.size() + Bytes > Most)
+		{
+			break;
+		}
+		if (static_cast<unsigned char>(C) >= ' ' && C != '"' && C != '\\' && Key.size() < Most)
 		{
 			Key += C;
 		}
 	}
+	return Key + Ending;
+}
+
+void Machine::Keep(std::string_view RawKey, int Reward)
+{
+	const std::string Key = CleanKey(RawKey);
+	if (P && !Key.empty() && Reward >= 0 && Reward < int(P->Rewards.size()))
+	{
+		if (KeptRewards.size() >= MaxKept)
+		{
+			KeptRewards.erase(KeptRewards.begin());
+		}
+		KeptRewards.push_back({Key, Reward});
+	}
+}
+
+std::vector<int> Machine::TakeKept(std::string_view RawKey)
+{
+	std::vector<int> Taken;
+	if (KeptRewards.empty())
+	{
+		return Taken;
+	}
+	const std::string Key = CleanKey(RawKey);
+	for (const Kept& Mine : KeptRewards)
+	{
+		if (Mine.Key == Key)
+		{
+			Taken.push_back(Mine.Reward);
+		}
+	}
+	std::erase_if(KeptRewards, [&](const Kept& Mine) { return Mine.Key == Key; });
+	return Taken;
+}
+
+int Machine::AddPlayer(std::string_view RawKey)
+{
+	const std::string Key = CleanKey(RawKey);
 	int Slot = None;
 	for (int I = MaxPlayers - 1; I >= 0; --I)
 	{
@@ -515,9 +562,15 @@ Path PathTo(const Step& Step, const std::vector<StepStatus>& Steps)
 	return Result;
 }
 
-int Machine::CrowdNeeded(const Step& Step) const
+int Machine::CrowdNeeded(int Index) const
 {
-	return Step.bCrowdAtMostAll ? std::min(Step.Crowd, std::popcount(S.Present)) : Step.Crowd;
+	const Step& Mine = P->Steps[At(Index)];
+	int Players = Mine.bCrowdAtMostAll ? 0 : MaxPlayers;
+	for (int Slot = 0; Slot < MaxPlayers && Mine.bCrowdAtMostAll; ++Slot)
+	{
+		Players += IsPresent(Slot) && ((S.Crowds[At(Index)] >> Slot & 1) != 0 || Mine.Except == None || !EvaluateNode(Mine.Except, Slot));
+	}
+	return std::min(Mine.Crowd, Players);
 }
 
 bool Machine::ReviewStep(int Index)
@@ -557,7 +610,7 @@ bool Machine::ReviewStep(int Index)
 		SetStep(Index, StepStatus::Open);
 		return true;
 	}
-	const int Needed = Mine.Crowd > 0 ? CrowdNeeded(Mine) : 0;
+	const int Needed = Mine.Crowd > 0 ? CrowdNeeded(Index) : 0;
 	if ((Mine.Done == Trigger::When && Evaluate(Mine.When, None)) ||
 		(Needed > 0 && std::popcount(S.Crowds[At(Index)]) >= Needed))
 	{
@@ -1019,7 +1072,7 @@ std::vector<std::string> Machine::Explain(int Index) const
 	}
 	if (Mine.Crowd > 0)
 	{
-		Text += " (" + std::to_string(std::popcount(S.Crowds[At(Index)])) + " of " + std::to_string(CrowdNeeded(Mine)) + " players)";
+		Text += " (" + std::to_string(std::popcount(S.Crowds[At(Index)])) + " of " + std::to_string(CrowdNeeded(Index)) + " players)";
 	}
 	return {Text};
 }
