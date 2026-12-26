@@ -1,7 +1,7 @@
 {
 	"name": "HordeNav",
 	"summary": "Hundreds of zombies share one route calculation, take several ways in and flow through doors and stairs without jamming.",
-	"multiplayer": "TODO: say what the server owns, what clients may ask for, and what they see",
-	"tags": [],
+	"multiplayer": "The server owns routes, targets, doors, links and movement; clients run nothing and may ask for nothing. Clients see agents through the character's normal movement replication. A crossing (vault, window, drop) is a replicated property that raises an event on every machine for the animation, so late joiners see crossings under way.",
+	"tags": ["ai", "navigation", "crowd", "horde", "zombies", "pathfinding", "flow field", "steering", "doors", "vault", "windows", "multiplayer", "server authority"],
 	"requires": []
 }

@@ -1,0 +1,3 @@
+// Members Plugins/HordeNav uses that the shared stand-ins lack, one class a line.
+AActor: float GetSimpleCollisionRadius() const; void DispatchBeginPlay(bool bFromLevelStreaming = false);
+ANavLinkProxy: TArray<struct FNavigationLink> PointLinks; static UClass* StaticClass();
