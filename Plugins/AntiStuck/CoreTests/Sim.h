@@ -498,6 +498,7 @@ struct Walker
 	double NextRepath = 1e18;
 	/** For Brain::Mover. bOwnMover: the simulation answers for it. Path is then only what AntiStuck looks up when it is slow. */
 	Asked Answer;
+	bool bTellsGoal = true; // A mover that also has GetTarget.
 	bool bOwnMover = true, bLent = false;
 	double NextRoute = 0;
 	std::vector<Vec> Field;
@@ -1007,7 +1008,9 @@ struct Crowd
 		}
 		if (W.Mind == Brain::Mover)
 		{
-			S.bHasPath = S.bHasGoal = W.Answer.bWants;
+			S.bHasPath = W.Answer.bWants;
+			S.bHasGoal = W.Answer.bWants && W.bTellsGoal;
+			S.Goal = S.bHasGoal ? S.Goal : Vec{};
 			S.Remaining = W.Answer.Remaining;
 			S.PathId = 1;
 			S.Target = W.Answer.Next + Ride();

@@ -213,7 +213,7 @@ Diagnosis Planner::Diagnose()
 		return Found;
 	}
 	std::vector<Vec> Route;
-	if (Who.bHasPath && Around.HasNav() && !Around.FindRoute(Who.Feet, Who.Goal, Route))
+	if (Who.bHasPath && Who.bHasGoal && Around.HasNav() && !Around.FindRoute(Who.Feet, Who.Goal, Route))
 	{
 		PathPoints(4 * Radius, Radius, Route);
 		if ((Route.back() - Who.Feet).Length2() < 2.5 * Radius)

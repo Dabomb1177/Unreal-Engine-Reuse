@@ -437,6 +437,35 @@ TEST(TwoBadPlacesDoNotSendItBackAndForthForever)
 	std::printf("two closed openings: at most %d actions in 300 s\n", MostActions);
 }
 
+TEST(AMoverThatKeepsItsGoalToItselfIsHelpedToo)
+{
+	// Behind a panel that the navmesh does not know, close to where it wants to go. No way leads to the origin of the
+	// level, which is where a goal would be that nobody has set.
+	for (const bool bTells : {true, false})
+	{
+		int Arrived = 0, Unreachable = 0;
+		for (int Seed = 0; Seed < 12; ++Seed)
+		{
+			Random R(static_cast<std::uint64_t>(Seed));
+			Crowd World;
+			World.Config.bMayRelocate = false;
+			World.Map.Fence();
+			World.Map.Add(0, 0, 150, 150, 300);
+			World.Map.Add(420, 0, 5, 45, 300).bNav = false;
+			World.Map.BuildNav();
+			Walker& W = World.Add({R.In(230, 310), R.In(-15, 15), 0}, {462, R.In(-5, 5), 0}, true);
+			W.Mind = Brain::Mover;
+			W.bTellsGoal = bTells;
+			World.Run(30);
+			Arrived += W.bArrived;
+			Unreachable += W.Causes[static_cast<std::size_t>(Cause::GoalUnreachable)];
+		}
+		std::printf("mover that %s its goal: %d of 12 arrive, %d times called unreachable\n", bTells ? "tells" : "does not tell", Arrived, Unreachable);
+		EXPECT_EQ(Arrived, 12);
+		EXPECT_EQ(Unreachable, 0);
+	}
+}
+
 TEST(AGoalThatCannotBeReachedIsNoReasonToAct)
 {
 	Crowd World;
