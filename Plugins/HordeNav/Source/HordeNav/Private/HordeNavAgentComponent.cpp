@@ -89,7 +89,7 @@ bool UHordeNavAgentComponent::GetWantedMove(FVector& OutVelocity, FVector& OutNe
 	const UHordeNavSubsystem* Horde = UHordeNavSubsystem::Get(this);
 	reuse::hordenav::Vec2 Velocity;
 	reuse::hordenav::Vec3 Next;
-	OutRemaining = 0.f;
+	OutRemaining = -1.f;
 	const bool bWanted = Horde && Handle && !Pawn->IsPlayerControlled() && Horde->Horde.WantedMove(Handle, Velocity, Next, OutRemaining);
 	OutVelocity = FVector(Velocity.X, Velocity.Y, 0);
 	OutNext = bWanted ? Horde->ToWorld(Next) : FVector::ZeroVector;

@@ -181,7 +181,7 @@ void UMapDoctorSubsystem::ExamineMap()
 	Survey.bPartial = !bWhole;
 	if (Walkers.Start(World, *CharacterClass.Get(), Survey, Input.Nav) == 0 && !Survey.Routes.empty())
 	{
-		Notes.push_back("No walker could be created, so nothing was confirmed by walking. Is the Character Class abstract, or does it destroy itself when it begins play?");
+		Notes.push_back("No walker could be created, so nothing was confirmed by walking.");
 	}
 	Survey.Notes.insert(Survey.Notes.begin(), Notes.begin(), Notes.end());
 }

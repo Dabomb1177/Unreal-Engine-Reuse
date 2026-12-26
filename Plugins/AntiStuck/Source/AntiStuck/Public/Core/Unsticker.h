@@ -73,6 +73,11 @@ public:
 	int QueueDepth() const;
 	/** Length of the way it still has to go when last seen, negative when unknown. */
 	double DistanceLeft() const { return Left; }
+	/**
+	 * For how many seconds it has been walking by itself although nothing asked it to. A push or a slide is over
+	 * soon, so beyond a few seconds something moves it that the caller does not know about.
+	 */
+	double MovedUnasked() const { return Unasked; }
 
 private:
 	enum class Stage : std::uint8_t { Watching, Planning, Acting, Verifying, GivenUp };
@@ -160,5 +165,7 @@ private:
 	bool bHasWalked = false;
 	/** How long nothing has asked it to move. */
 	double IdleTime = 0, NextNavLook = 0;
+	double Unasked = 0;
+	Vec UnaskedFrom;
 };
 }

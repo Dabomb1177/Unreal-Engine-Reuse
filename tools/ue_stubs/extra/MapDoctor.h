@@ -4,7 +4,6 @@
 namespace EComponentMobility { enum Type : int { Static, Stationary, Movable }; }
 class UBrushComponent : public UPrimitiveComponent { public: static UClass* StaticClass(); };
 class AStaticMeshActor : public AActor { public: UStaticMeshComponent* GetStaticMeshComponent() const; static UClass* StaticClass(); };
-enum class EAutoPossessAI : uint8 { Disabled, PlacedInWorld, Spawned, PlacedInWorldOrSpawned };
 
 class UWorldPartition : public UObject { public: bool IsStreamingEnabled() const; };
 

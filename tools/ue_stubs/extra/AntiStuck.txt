@@ -1,1 +1,3 @@
 Materials/MaterialInterface.h UMaterialInterface
+UObject/Class.h TBaseStructure
+UObject/UnrealType.h FProperty FBoolProperty FFloatProperty FDoubleProperty FStructProperty FObjectProperty TFieldIterator

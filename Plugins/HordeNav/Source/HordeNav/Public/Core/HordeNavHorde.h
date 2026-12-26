@@ -99,11 +99,13 @@ public:
 	const Graph* Map() const { return Now.Map.get(); }
 	bool IsChangingGraph() const { return Next.Map != nullptr; }
 
-	/** Agents keep off a goal's radius, as they do from each other. */
+	/** Agents keep off a goal's radius, as they do from each other, unless it is not solid. */
 	Id AddGoal(Vec3 Position, float Radius = 35);
 	bool MoveGoal(Id Goal, Vec3 Position);
 	/** A disabled goal attracts nobody. Appeal makes a goal seem that many centimetres closer. */
 	bool SetGoal(Id Goal, bool bEnabled, float Appeal);
+	/** Agents walk through a goal that is not solid, such as a player who lies in a doorway. */
+	bool SetSolid(Id Goal, bool bSolid);
 	bool RemoveGoal(Id Goal);
 	/** How many agents are after it. */
 	std::int32_t Pursuers(Id Goal) const;
@@ -144,7 +146,7 @@ public:
 
 	AgentState State(Id Agent) const;
 	Vec2 Velocity(Id Agent) const;
-	/** What it should do now to get on, also while it is lent. False when it should not: held, crossing, arrived, without a route, waiting for others or making room. */
+	/** What it should do now to get on. False when it should not: held, crossing, arrived, without a route, and unless it is lent, waiting for others or making room. Remaining is negative when no way leads anywhere. */
 	bool WantedMove(Id Agent, Vec2& Velocity, Vec3& Next, float& Remaining) const;
 	Id GoalOf(Id Agent) const;
 	/** Where the agent is heading for right now. */
@@ -193,7 +195,7 @@ private:
 		/** Until when it counts as low enough, and as standing on the ground. Jumps do not change that. */
 		double LowUntil = 0, GroundUntil = 0;
 		float Appeal = 0;
-		bool bEnabled = true;
+		bool bEnabled = true, bSolid = true;
 		std::int32_t Assigned = 0;
 		float Safe = 0;
 		std::int32_t Reaching = 0, StandingBy = 0;
@@ -201,8 +203,8 @@ private:
 		Vec3 PlacesAt{1e30f, 0, 0};
 		/** In a passage or a corner with no place next to it. Agents queue instead of taking places. */
 		bool bTight = false;
-		/** It stands on something. */
-		bool bOnTop = false;
+		/** It stands on something, and that is too long to walk round it from one place to another. */
+		bool bOnTop = false, bLong = false;
 	};
 	struct GateItem
 	{
@@ -289,6 +291,7 @@ private:
 	bool FindLanding(const Agent& A, Vec3 Wanted, std::int32_t Cell, Vec3& Found) const;
 	void EndCrossing(Agent& A);
 	bool CanReach(const Agent& A, const Goal& G, float Enough) const;
+	bool IsBeside(Vec3 P, const Goal& G) const;
 	/** Distance from the middle of a goal to the first ring of places. */
 	float FirstRing(const Goal& G) const { return Config.SurroundDistance + std::max(0.f, G.Radius - 35); }
 	void ArrangePlaces(std::int32_t GoalSlot);

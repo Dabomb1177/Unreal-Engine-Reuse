@@ -73,7 +73,8 @@ To move it for a moment although it has a target, such as a lunge or to free it 
 `SetMovedByOthers(true)`, and `false` afterwards. It keeps its target and others go round it.
 
 `GetWantedMove(Velocity, Next, Remaining)` says what the horde wants of a character now. True and yet not
-moving means that it is caught on something the navigation mesh does not know. **AntiStuck** on the same
+moving means that it is caught on something the navigation mesh does not know. False means that it is where it should be
+or waits for others; with a negative `Remaining`, that there is no way. **AntiStuck** on the same
 character finds these two functions by itself and frees it. No setup is needed.
 
 ## Doors, windows, ledges
@@ -114,7 +115,8 @@ metre, else as vaults. Smart links are not.
 A target is `InReach` when it is next to the zombie and at most `ReachHeight` (150 cm) higher or lower. Jumping does
 not change that. Zombies stand all round a crate and can attack.
 
-Higher up, or where no way leads, they come as near as they can and their state is `OutOfReach`. End that:
+Higher up, where no way leads, or in the middle of something wider than about 180 cm, they come as near as they can and
+their state is `OutOfReach`. End that:
 
 ```cpp
 // Server, once a second for each player.
@@ -134,6 +136,9 @@ Horde->RemoveTarget(MonkeyBomb);                                // destroying it
 ```
 
 Blueprint: `Get HordeNavSubsystem` and the same functions.
+
+Let pawns pass a downed player: `GetCapsuleComponent()->SetCollisionResponseToChannel(ECC_Pawn, ECR_Ignore)`, on clients
+too. Zombies then walk over them. A body that stays solid is an obstacle, and in a doorway it holds up everyone.
 
 ## Settings
 

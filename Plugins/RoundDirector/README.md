@@ -38,7 +38,8 @@ if (URoundDirectorComponent* Rounds = URoundDirectorComponent::Get(this))
 - **Opens zones.** Give spawn points a `Zone`, list the ones that start closed in the tuning's `ClosedZones`, and call
   `SetZoneOpen(Zone, true)` when the door opens.
 - **Reports busy enemies.** One that stands still on purpose, such as at a barrier, is replaced as stuck after 15 s unless
-  you call `ReportEnemyActivity` or set `bStandsStill` on its archetype. Hurting a player counts as activity.
+  you call `ReportEnemyActivity` or set `bStandsStill` on its archetype. Hurting a player counts as activity. Nothing to
+  do with HordeNav and AntiStuck on the enemy, see below.
 - **Optionally reports** ammunition (`SetPlayerAmmo`, 0 to 1) and near misses (`ReportNearMiss`) for better pacing, and
   damage (`ReportPlayerDamage`) if it does not go through the engine's damage functions.
 
@@ -67,6 +68,18 @@ Distances are in cm, times in seconds. Values that cannot work are repaired and 
 | `Pacing` | hurt players get 8 to 25 s at a quarter of the spawn speed, at most once per 25 s |
 | `Spawning` | never within 700 cm on the same floor; best 1500 to 3500 cm away along the path; in view only after 15 s without a hidden point, from 2000 cm on, and after 30 s from any distance; at most 16 path searches per update |
 | `Watch` | replaces enemies stuck for 15 s or far from everyone for 60 s, three times later while in view |
+
+### Enemies that stand still
+
+Once an enemy has stood for 2 s, the director asks its components why. It finds them by their functions, so it needs no
+plugin, and your own components can have the same ones (all `BlueprintPure`, all return bool):
+
+| Function | Offered by | Meaning |
+| --- | --- | --- |
+| `GetWantedMove(FVector&, FVector&, float&)` | HordeNav | false: it is meant to stand, in a queue, in an attack, or held. It gets twelve times `StuckSeconds`, not for ever, so that no mistake holds up a round. A negative last number means that it has no way: no extra time |
+| `IsQueued()` | AntiStuck | it stands behind others. The same as above, for enemies that follow paths |
+| `IsRecovering()` | AntiStuck | it is stuck and being freed: three times `StuckSeconds` |
+| `HasGivenUp()` | AntiStuck | true: nothing could free it. A third of `StuckSeconds`, so it is replaced as soon as nobody sees it. False, and `GetWantedMove` is true: somebody looks after it, three times `StuckSeconds` |
 
 Pacing only delays enemies. It never changes how many come, and only harm earns a breather, so training a horde without
 being hit does not, nor does damage that players do to themselves or each other. Each player has their own stream of

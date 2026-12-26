@@ -16,6 +16,7 @@
 #include "NavigationSystem.h"
 #include "Net/UnrealNetwork.h"
 #include "RoundDirectorIds.h"
+#include "RoundDirectorSigns.h"
 #include "RoundDirectorSubsystem.h"
 #include "RoundSpawnPoint.h"
 
@@ -32,6 +33,8 @@ namespace
 {
 /** An enemy destroyed this soon after a player hurt it counts as killed. */
 constexpr double KillCreditSeconds = 10.;
+/** Nobody needs a reason to stand still for less than this. */
+constexpr double AskWhyAfterSeconds = 2.;
 constexpr double NavMeshRefreshSeconds = 5.;
 constexpr int32 NavMeshPointsPerPlayer = 12;
 
@@ -79,7 +82,7 @@ public:
 		}
 		const APawn* Pawn = Viewer->Pawn.Get();
 		const FCollisionQueryParams Params(SCENE_QUERY_STAT(RoundDirectorSight), false, Pawn);
-		for (const double Height : {50., 150.})
+		for (const double Height : {170., 100., 30.}) // Head first: that is what one sees over a landing or a crate.
 		{
 			const FVector Target = ToUnreal(Position) + FVector(0., 0., Height);
 			FHitResult Hit;
@@ -694,6 +697,8 @@ void URoundDirectorComponent::SyncEnemies()
 		{
 			Enemies[i].Location = Actor->GetActorLocation();
 			Director.SetEnemyPosition(Enemies[i].Id, ToCore(Enemies[i].Location));
+			Director.SetStandReason(Enemies[i].Id, Director.GetStillSeconds(Enemies[i].Id) > AskWhyAfterSeconds
+				? RoundCore::ReasonFrom(RoundDirectorSigns::Read(*Actor)) : RoundCore::StandReason::Unknown);
 			continue;
 		}
 		const FTrackedEnemy Enemy = Untrack(i);

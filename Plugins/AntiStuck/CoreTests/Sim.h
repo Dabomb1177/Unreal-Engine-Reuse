@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <memory>
 #include <queue>
+#include <utility>
 
 namespace sim
 {
@@ -134,6 +135,40 @@ struct Level
 	std::vector<Surface> Surfaces;
 	int NX = 0, NY = 0;
 
+	/** For large levels, which boxes are close to each place. Empty: all of them are looked at. */
+	static constexpr double IndexCell = 200, IndexReach = 200;
+	std::vector<std::vector<int>> BoxIndex;
+	int IndexColumns = 0;
+
+	/** Changes no result, only the time it takes. Call it when all boxes are there; they may only move up and down later. */
+	void IndexBoxes()
+	{
+		IndexColumns = static_cast<int>((MaxX - MinX) / IndexCell) + 3;
+		const int Rows = static_cast<int>((MaxY - MinY) / IndexCell) + 3;
+		BoxIndex.assign(static_cast<std::size_t>(IndexColumns * Rows), {});
+		for (int C = 0; C < IndexColumns * Rows; ++C)
+		{
+			const Vec Middle{MinX + (C % IndexColumns - 0.5) * IndexCell, MinY + (C / IndexColumns - 0.5) * IndexCell, 0};
+			for (std::size_t I = 0; I < Boxes.size(); ++I)
+			{
+				if (Boxes[I].Distance(Middle) <= IndexReach + 0.71 * IndexCell) { BoxIndex[static_cast<std::size_t>(C)].push_back(static_cast<int>(I)); }
+			}
+		}
+	}
+	/** Calls Visit(index) in ascending order for at least the boxes within Reach of P. */
+	template <class F>
+	void VisitBoxes(const Vec& P, double Reach, F&& Visit) const
+	{
+		const int X = static_cast<int>(std::floor((P.X - MinX) / IndexCell)) + 1, Y = static_cast<int>(std::floor((P.Y - MinY) / IndexCell)) + 1;
+		const int C = X >= 0 && X < IndexColumns && Y >= 0 ? Y * IndexColumns + X : -1;
+		if (Reach > IndexReach || C < 0 || C >= static_cast<int>(BoxIndex.size()))
+		{
+			for (std::size_t I = 0; I < Boxes.size(); ++I) { Visit(I); }
+			return;
+		}
+		for (const int I : BoxIndex[static_cast<std::size_t>(C)]) { Visit(static_cast<std::size_t>(I)); }
+	}
+
 	Box& Add(double X, double Y, double HalfX, double HalfY, double Top, double Yaw = 0, double Bottom = 0)
 	{
 		Boxes.push_back({{X, Y, 0}, HalfX, HalfY, Yaw, Bottom, Top});
@@ -149,22 +184,27 @@ struct Level
 	bool FloorUnder(const Vec& P, double Up, double Down, Vec& Floor) const
 	{
 		double Best = 0;
-		bool bRound = false;
-		for (const Box& B : Boxes)
+		bool bRound = false, bInside = false;
+		VisitBoxes(P, 0, [&](std::size_t I)
 		{
-			if (B.Distance(P) > 0) { continue; }
-			if (P.Z + Up > B.Bottom && P.Z + Up < B.Top) { return false; }
+			const Box& B = Boxes[I];
+			if (B.Distance(P) > 0) { return; }
+			bInside |= P.Z + Up > B.Bottom && P.Z + Up < B.Top;
 			if (B.Top <= P.Z + Up && B.Top > Best) { Best = B.Top; bRound = B.bRound; }
-		}
+		});
+		if (bInside) { return false; }
 		Floor = {P.X, P.Y, Best};
 		return Best >= P.Z - Down && !bRound;
 	}
 	bool Free(const Vec& P, double Radius, double Low, double High, bool bNavOnly = false) const
 	{
-		return std::none_of(Boxes.begin(), Boxes.end(), [&](const Box& B)
+		bool bFree = true;
+		VisitBoxes(P, Radius, [&](std::size_t I)
 		{
-			return (B.bNav || !bNavOnly) && B.Spans(Low, High) && B.Distance(P) < Radius;
+			const Box& B = Boxes[I];
+			bFree = bFree && !((B.bNav || !bNavOnly) && B.Spans(Low, High) && B.Distance(P) < Radius);
 		});
+		return bFree;
 	}
 	bool SightClear(const Vec& A, const Vec& B) const
 	{
@@ -184,6 +224,84 @@ struct Level
 		return true;
 	}
 
+	/**
+	 * For matches in which hundreds of routes a second lead to a few goals: how many distance fields to keep, 0 for a
+	 * search per route. Closed cells cannot be walked on, for a navmesh that a door has cut. Call BuildLinks first.
+	 */
+	struct Field
+	{
+		int Goal = -1;
+		std::uint64_t Used = 0;
+		std::vector<float> Cost;
+		std::vector<int> Next;
+	};
+	int FieldsKept = 0;
+	std::vector<char> Closed;
+	std::vector<int> FirstLink, Links;
+	std::vector<float> LinkLengths;
+	mutable std::vector<Field> Fields;
+	mutable std::uint64_t FieldClock = 0;
+
+	void BuildLinks()
+	{
+		FirstLink.assign(1, 0);
+		Links.clear();
+		LinkLengths.clear();
+		Fields.clear();
+		Closed.assign(Surfaces.size(), 0);
+		for (std::size_t S = 0; S < Surfaces.size(); ++S)
+		{
+			const int C = Surfaces[S].Cell;
+			for (int J = -1; J <= 1; ++J)
+			{
+				for (int I = -1; I <= 1; ++I)
+				{
+					if ((!I && !J) || C % NX + I < 0 || C % NX + I >= NX || C / NX + J < 0 || C / NX + J >= NY) { continue; }
+					for (const int T : CellSurfaces[static_cast<std::size_t>(C + J * NX + I)])
+					{
+						const double Rise = Surfaces[static_cast<std::size_t>(T)].Z - Surfaces[S].Z;
+						if (std::fabs(Rise) > Nav.Step) { continue; }
+						Links.push_back(T);
+						LinkLengths.push_back(static_cast<float>(std::hypot(std::hypot(I, J) * Nav.Cell, Rise)));
+					}
+				}
+			}
+			FirstLink.push_back(static_cast<int>(Links.size()));
+		}
+	}
+	/** The way from everywhere to one place. */
+	const Field& FieldTo(int Goal) const
+	{
+		++FieldClock;
+		for (Field& F : Fields) { if (F.Goal == Goal) { F.Used = FieldClock; return F; } }
+		if (static_cast<int>(Fields.size()) < FieldsKept) { Fields.emplace_back(); }
+		Field& F = *std::min_element(Fields.begin(), Fields.end(), [](const Field& A, const Field& B) { return A.Used < B.Used; });
+		F.Goal = Goal;
+		F.Used = FieldClock;
+		F.Cost.assign(Surfaces.size(), 1e9f);
+		F.Next.assign(Surfaces.size(), -1);
+		using Entry = std::pair<float, int>;
+		std::priority_queue<Entry, std::vector<Entry>, std::greater<>> Open;
+		F.Cost[static_cast<std::size_t>(Goal)] = 0;
+		Open.push({0.f, Goal});
+		while (!Open.empty())
+		{
+			const auto [At, S] = Open.top();
+			Open.pop();
+			if (At > F.Cost[static_cast<std::size_t>(S)]) { continue; }
+			for (int L = FirstLink[static_cast<std::size_t>(S)]; L < FirstLink[static_cast<std::size_t>(S) + 1]; ++L)
+			{
+				const std::size_t T = static_cast<std::size_t>(Links[static_cast<std::size_t>(L)]);
+				const float Cost = At + LinkLengths[static_cast<std::size_t>(L)];
+				if (Closed[T] || Cost >= F.Cost[T]) { continue; }
+				F.Cost[T] = Cost;
+				F.Next[T] = S;
+				Open.push({Cost, static_cast<int>(T)});
+			}
+		}
+		return F;
+	}
+
 	Vec CellCenter(int C) const { return {MinX + (C % NX + 0.5) * Nav.Cell, MinY + (C / NX + 0.5) * Nav.Cell, 0}; }
 	void BuildNav()
 	{
@@ -194,7 +312,11 @@ struct Level
 		{
 			const Vec P = CellCenter(C);
 			std::vector<double> Tops{0};
-			for (const Box& B : Boxes) { if (B.bNav && !B.bRound && B.Distance(P) <= 0) { Tops.push_back(B.Top); } }
+			VisitBoxes(P, 0, [&](std::size_t I)
+			{
+				const Box& B = Boxes[I];
+				if (B.bNav && !B.bRound && B.Distance(P) <= 0) { Tops.push_back(B.Top); }
+			});
 			for (const double Z : Tops)
 			{
 				if (Free(P, Nav.Radius, Z + Nav.Step, Z + 170, true) && Free(P, 0.1, Z + 1, Z + 170, true))
@@ -266,6 +388,15 @@ struct Level
 		// The engine's default extent for the ends of a path.
 		const int Start = NearestSurface(From, 50, 250), Goal = NearestSurface(To, 50, 250);
 		if (Start < 0 || Goal < 0) { return false; }
+		if (FieldsKept > 0)
+		{
+			const Field& F = FieldTo(Goal);
+			if (F.Cost[static_cast<std::size_t>(Start)] >= 1e9f) { return false; }
+			std::vector<Vec> Cells;
+			for (int S = Start; S >= 0; S = F.Next[static_cast<std::size_t>(S)]) { Cells.push_back(SurfacePoint(S)); }
+			PullTight(From, To, Cells, Points);
+			return true;
+		}
 		struct Entry { double F; int S; bool operator<(const Entry& B) const { return F != B.F ? F > B.F : S > B.S; } };
 		std::vector<double> Cost(Surfaces.size(), 1e18);
 		std::vector<int> Parent(Surfaces.size(), -1);
@@ -306,6 +437,11 @@ struct Level
 		std::vector<Vec> Cells;
 		for (int S = Goal; S >= 0; S = Parent[static_cast<std::size_t>(S)]) { Cells.push_back(SurfacePoint(S)); }
 		std::reverse(Cells.begin(), Cells.end());
+		PullTight(From, To, Cells, Points);
+		return true;
+	}
+	void PullTight(const Vec& From, const Vec& To, const std::vector<Vec>& Cells, std::vector<Vec>& Points) const
+	{
 		Points.push_back(From);
 		for (std::size_t I = 0; I + 1 < Cells.size();)
 		{
@@ -314,8 +450,7 @@ struct Level
 			Points.push_back(Cells[N]);
 			I = N;
 		}
-		Points.push_back({To.X, To.Y, End.Z});
-		return true;
+		Points.push_back({To.X, To.Y, Cells.back().Z});
 	}
 };
 
@@ -326,6 +461,15 @@ enum class Brain
 	Timer,		// a new request every quarter of a second
 	EveryFrame,	// a new request every frame
 	Straight,	// no request at all: movement input straight towards the goal
+	Mover,		// something else steers it, like HordeNav, and says with GetWantedMove what it wants
+};
+
+/** What a mover answers. */
+struct Asked
+{
+	bool bWants = false;
+	Vec Velocity, Next;
+	double Remaining = 0;
 };
 
 struct Walker
@@ -352,11 +496,18 @@ struct Walker
 	std::size_t Index = 1;
 	std::uint64_t PathId = 1;
 	double NextRepath = 1e18;
+	/** For Brain::Mover. bOwnMover: the simulation answers for it. Path is then only what AntiStuck looks up when it is slow. */
+	Asked Answer;
+	bool bOwnMover = true, bLent = false;
+	double NextRoute = 0;
+	std::vector<Vec> Field;
 	std::vector<Vec> Samples;
 	double NextSample = 0;
 	int TimesBlocked = 0;
 
 	bool bWantsToMove = true, bArrived = false;
+	/** Time since its last movement. */
+	double Owed = 0;
 	double ArrivedAt = 0, StartAt = 0;
 
 	bool bHelped = false;
@@ -412,6 +563,9 @@ struct Crowd
 	/** Paths follow a goal that moves. */
 	double RepathEvery = 1e18;
 	double HelpEvery = 0.1;
+	/** Something like CrowdBudget lets characters move only this often, in larger steps, except while they are being freed. */
+	double MoveEvery = 0;
+	bool bFullRateWhileFreed = true;
 	/** World queries, counted in sweeps: in this step, in the worst step, and the most for one character at once. */
 	int Spent = 0, MostSpent = 0, MaxQueries = 0;
 	/** What characters that are not simulated here spend in every step. */
@@ -422,6 +576,44 @@ struct Crowd
 	/** Velocity of the platform on which this whole level rides. Only the code under test sees it. */
 	Vec Drift;
 	Vec Ride() const { return Drift * Time; }
+
+	/** For large crowds, who is close to each place. Empty: everybody is looked at. */
+	static constexpr double CrowdCell = 200, CrowdReach = 250;
+	std::vector<std::vector<int>> WalkerIndex;
+	int CrowdColumns = 0;
+	/** Changes no result, only the time it takes, as long as nobody has moved further than 100 cm since. */
+	void IndexWalkers()
+	{
+		CrowdColumns = static_cast<int>((Map.MaxX - Map.MinX) / CrowdCell) + 3;
+		const int Rows = static_cast<int>((Map.MaxY - Map.MinY) / CrowdCell) + 3;
+		WalkerIndex.resize(static_cast<std::size_t>(CrowdColumns * Rows));
+		for (std::vector<int>& Cell : WalkerIndex) { Cell.clear(); }
+		const auto Clip = [](double V, int Num) { return std::clamp(static_cast<int>(std::floor(V / CrowdCell)) + 1, 0, Num - 1); };
+		for (std::size_t I = 0; I < Walkers.size(); ++I)
+		{
+			const Vec P = Walkers[I].Feet - Vec{Map.MinX, Map.MinY, 0};
+			for (int Y = Clip(P.Y - CrowdReach, Rows); Y <= Clip(P.Y + CrowdReach, Rows); ++Y)
+			{
+				for (int X = Clip(P.X - CrowdReach, CrowdColumns); X <= Clip(P.X + CrowdReach, CrowdColumns); ++X)
+				{
+					WalkerIndex[static_cast<std::size_t>(Y * CrowdColumns + X)].push_back(static_cast<int>(I));
+				}
+			}
+		}
+	}
+	/** Calls Visit(index) in ascending order for at least the walkers whose middle is within Reach of P. */
+	template <class F>
+	void VisitWalkers(const Vec& P, double Reach, F&& Visit) const
+	{
+		const int X = static_cast<int>(std::floor((P.X - Map.MinX) / CrowdCell)) + 1, Y = static_cast<int>(std::floor((P.Y - Map.MinY) / CrowdCell)) + 1;
+		const int C = X >= 0 && X < CrowdColumns && Y >= 0 ? Y * CrowdColumns + X : -1;
+		if (Reach > CrowdReach - 100 || C < 0 || C >= static_cast<int>(WalkerIndex.size()))
+		{
+			for (std::size_t I = 0; I < Walkers.size(); ++I) { Visit(I); }
+			return;
+		}
+		for (const int I : WalkerIndex[static_cast<std::size_t>(C)]) { Visit(static_cast<std::size_t>(I)); }
+	}
 
 	static constexpr double Hover = 2.15, EdgeTolerance = 0.15;
 
@@ -445,24 +637,26 @@ struct Crowd
 	{
 		double Best = 2;
 		HitBox = -1;
-		for (std::size_t I = 0; I < Map.Boxes.size(); ++I)
+		const double Length = Way.Length2();
+		Map.VisitBoxes(From, Radius + Length, [&](std::size_t I)
 		{
 			Vec N;
 			const double Reach = Map.Boxes[I].Reach(From.Z, Radius, Height);
-			if (Reach <= 0) { continue; }
+			if (Reach <= 0) { return; }
 			const double T = SweepDisc(Map.Boxes[I], From, Way, Reach, N);
 			if (T <= 1 && T < Best) { Best = T; Normal = N; HitBox = static_cast<int>(I); }
-		}
-		for (std::size_t I = 0; bCharacters && I < Walkers.size(); ++I)
+		});
+		if (!bCharacters) { return Best; }
+		VisitWalkers(From, 2 * Radius + Length + 15, [&](std::size_t I) // Nobody is more than 15 cm wider than another.
 		{
 			const Walker& W = Walkers[I];
-			if (I == Self || (W.bArrived && !bArrivedStay) || W.Feet.Z >= From.Z + Height || W.Feet.Z + W.Size.Height <= From.Z) { continue; }
+			if (I == Self || (W.bArrived && !bArrivedStay) || W.Feet.Z >= From.Z + Height || W.Feet.Z + W.Size.Height <= From.Z) { return; }
 			const Vec M = From - W.Feet;
 			const double R = Radius + W.Size.Radius, A = Way.Dot2(Way), B = M.Dot2(Way), C = M.Dot2(M) - R * R;
-			if (B >= 0 || A < 1e-12 || B * B - A * C < 0) { continue; }
+			if (B >= 0 || A < 1e-12 || B * B - A * C < 0) { return; }
 			const double T = C <= 0 ? 0 : (-B - std::sqrt(B * B - A * C)) / A;
 			if (T <= 1 && T < Best) { Best = T; Normal = (M + Way * T).Unit2(); HitBox = -2; }
-		}
+		});
 		return Best;
 	}
 
@@ -508,24 +702,27 @@ struct Crowd
 		const double Contact = std::min(Riser.Top, Low + W.Size.Height);
 		if (StepHeight <= 0 || Contact <= Low - Hover || Riser.Bottom > Low + W.Size.Height - Radius) { return false; }
 		double Up = std::max(0.0, StepHeight - Hover);
-		for (const Box& B : Map.Boxes)
+		Map.VisitBoxes(W.Feet, Radius, [&](std::size_t I)
 		{
+			const Box& B = Map.Boxes[I];
 			if (B.Bottom >= Low + W.Size.Height - 1e-3 && B.Distance(W.Feet) < Radius) { Up = std::min(Up, B.Bottom - Low - W.Size.Height); }
-		}
+		});
 		Vec Feet = W.Feet.Up(Up), Normal;
 		int Hit;
 		const double Forward = Slip(Self, Feet, Way, bThrough, Normal, Hit);
 		if (Hit != -1 && Slide(Self, Feet, Way * (1 - Forward), Normal, bThrough) <= 0 && Forward <= 0) { return false; }
 
 		double Rest = 0, Top = 0, Off = 0;
-		bool bRound = false;
-		for (const Box& B : Map.Boxes)
+		bool bRound = false, bInside = false;
+		Map.VisitBoxes(Feet, Radius, [&](std::size_t I)
 		{
+			const Box& B = Map.Boxes[I];
 			const double R = B.Rest(Feet, Radius);
-			if (B.Bottom >= Feet.Z + W.Size.Height || R <= Rest) { continue; }
-			if (R > Feet.Z + 0.01) { return false; }
+			if (bInside || B.Bottom >= Feet.Z + W.Size.Height || R <= Rest) { return; }
+			bInside = R > Feet.Z + 0.01;
 			Rest = R; Top = B.Top; Off = B.Distance(Feet); bRound = B.bRound;
-		}
+		});
+		if (bInside) { return false; }
 		if (Rest >= Feet.Z - StepHeight - 4.8)
 		{
 			// Measured from the floor, or from the capsule when it touches a vertical face.
@@ -545,11 +742,12 @@ struct Crowd
 	{
 		double Best = Top = 0;
 		bRound = false;
-		for (const Box& B : Map.Boxes)
+		Map.VisitBoxes(W.Feet, W.Size.Radius, [&](std::size_t I)
 		{
+			const Box& B = Map.Boxes[I];
 			const double R = B.Rest(W.Feet, W.Size.Radius - EdgeTolerance);
 			if (R > Best && R <= W.Feet.Z + 0.5) { Best = R; Top = B.Top; bRound = B.bRound; }
-		}
+		});
 		return Best;
 	}
 
@@ -618,15 +816,16 @@ struct Crowd
 		double Down = 0.5 * (Rise + W.Velocity.Z) * Dt;
 		if (Down > 0)
 		{
-			for (const Box& B : Map.Boxes)
+			Map.VisitBoxes(W.Feet, W.Size.Radius, [&](std::size_t I)
 			{
+				const Box& B = Map.Boxes[I];
 				if (B.Bottom >= W.Feet.Z + W.Size.Height - 1e-3 && B.Distance(W.Feet) < W.Size.Radius
 					&& B.Bottom - W.Feet.Z - W.Size.Height < Down)
 				{
 					Down = B.Bottom - W.Feet.Z - W.Size.Height;
 					W.Velocity.Z = 0;
 				}
-			}
+			});
 			W.Feet.Z += Down;
 			return;
 		}
@@ -690,10 +889,45 @@ struct Crowd
 		}
 	}
 
+	/**
+	 * A mover of its own: it steers along the navmesh as if by a field, never gives up, and waits behind those who are
+	 * closer to the goal. A simulation with a real one fills in Answer itself.
+	 */
+	Wish FollowMover(Walker& W, double Dt)
+	{
+		if (W.bOwnMover)
+		{
+			std::vector<Vec> Way;
+			W.Answer = {};
+			if (Time >= W.AskAt)
+			{
+				W.AskAt = Time + 0.25;
+				if (Map.FindRoute(W.Feet, W.Goal, Way)) { W.Field = std::move(Way); }
+			}
+			while (W.Field.size() > 2 && (W.Field[1] - W.Feet).Length2() < W.Size.Radius) { W.Field.erase(W.Field.begin()); }
+			if (W.Field.size() < 2) { return {}; }
+			W.Answer.Next = W.Field[1];
+			const double Gap = (W.Field[1] - W.Feet).Length2();
+			W.Answer.Velocity = (W.Field[1] - W.Feet).Unit2() * (W.Field.size() > 2 ? W.Size.Speed : std::min(W.Size.Speed, Gap / std::max(0.2, Dt)));
+			W.Answer.Remaining = (W.Field[1] - W.Feet).Length();
+			for (std::size_t I = 2; I < W.Field.size(); ++I) { W.Answer.Remaining += (W.Field[I] - W.Field[I - 1]).Length(); }
+			const auto Waits = [&](const Walker& B)
+			{
+				const Vec To = B.Feet - W.Feet;
+				return &B != &W && !B.bLent && (!B.bArrived || bArrivedStay) && std::fabs(To.Z) < 100
+					&& To.Length2() < W.Size.Radius + B.Size.Radius + 6 && To.Unit2().Dot2(W.Answer.Velocity.Unit2()) > 0.7
+					&& (B.bArrived || B.Answer.Remaining < W.Answer.Remaining);
+			};
+			W.Answer.bWants = W.Answer.Velocity.Length2() > 0.2 * W.Size.Speed && std::none_of(Walkers.begin(), Walkers.end(), Waits);
+		}
+		return {W.Answer.bWants ? W.Answer.Velocity : Vec{}};
+	}
+
 	/** What the game and path following ask for now. */
 	Wish Follow(Walker& W, double Dt)
 	{
-		if (!W.bWantsToMove || W.bArrived) { W.bMoving = false; W.AskAt = 0; return {}; }
+		if (!W.bWantsToMove || W.bArrived) { W.bMoving = false; W.AskAt = 0; W.Answer = {}; return {}; }
+		if (W.Mind == Brain::Mover) { return FollowMover(W, Dt); }
 		if (W.Mind == Brain::Straight)
 		{
 			return {(W.Goal - W.Feet).Unit2() * W.Size.Speed, true};
@@ -736,13 +970,15 @@ struct Crowd
 				continue;
 			}
 			const Wish Desired = Follow(W, Dt);
-			if (W.bHelped && (Time >= W.NextHelp || W.Helper.IsRecovering())) { Help(I, Desired.V.Unit2() * W.Size.Speed); }
+			if (W.bHelped && (Time >= W.NextHelp || W.Helper.IsRecovering())) { Help(I, W.Mind == Brain::Mover ? Desired.V : Desired.V.Unit2() * W.Size.Speed); }
 
+			W.Owed += Dt;
+			if (W.Owed < MoveEvery - 1e-9 && !(bFullRateWhileFreed && W.Helper.IsRecovering())) { continue; }
 			const double Step = W.Order.StepHeight > 0 ? W.Order.StepHeight : W.Size.StepHeight;
 			using Kind = Command::Kind;
 			const Wish Want = W.Order.What == Kind::Steer ? Wish{W.Order.Velocity, W.Mind == Brain::Straight} : W.Order.What == Kind::Follow ? Desired : Wish{};
 			if (W.Order.What == Kind::Launch) { W.Velocity = W.Order.Velocity; W.bGrounded = false; W.Order.What = Kind::Fly; }
-			for (double Left = std::min(Dt, 0.4); Left > 1e-9; Left -= 0.05)
+			for (double Left = std::min(std::exchange(W.Owed, 0), 0.4); Left > 1e-9; Left -= 0.05)
 			{
 				if (W.Order.What == Kind::Fly && !W.bGrounded) { W.Velocity.X = W.Order.Velocity.X; W.Velocity.Y = W.Order.Velocity.Y; }
 				MoveOne(I, Want, W.Order.bThroughCharacters, Step, std::min(Left, 0.05));
@@ -769,6 +1005,13 @@ struct Crowd
 			S.PathId = W.PathId;
 			S.Target = W.Path[W.Index] + Ride();
 		}
+		if (W.Mind == Brain::Mover)
+		{
+			S.bHasPath = S.bHasGoal = W.Answer.bWants;
+			S.Remaining = W.Answer.Remaining;
+			S.PathId = 1;
+			S.Target = W.Answer.Next + Ride();
+		}
 		return S;
 	}
 
@@ -779,6 +1022,18 @@ struct Crowd
 		View Around;
 		Around.All = this;
 		Around.Self = I;
+		if (W.Mind == Brain::Mover)
+		{
+			// As the component does it: only for a slow one, and once a second.
+			const bool bGetsOn = W.Helper.IsWatching() && W.Velocity.Length2() > 0.5 * W.Size.Speed;
+			if (bGetsOn || !W.Answer.bWants) { W.Path.clear(); }
+			else if (Time >= W.NextRoute && Around.MayLookNow())
+			{
+				W.NextRoute = Time + 1;
+				Around.Count(budget::Route);
+				if (!Map.FindRoute(W.Answer.Next, W.Goal, W.Path)) { W.Path.clear(); }
+			}
+		}
 		W.Order = W.Helper.Update(Observe(W, Desired), W.Size, Around, Places);
 		MaxQueries = std::max(MaxQueries, Around.Queries);
 		++W.Motions[static_cast<std::size_t>(W.Helper.GetMotion())];
@@ -799,6 +1054,7 @@ struct Crowd
 			W.Order.What = Command::Kind::Hold;
 		}
 		if (W.Order.bRepath && W.bMoving) { Repath(W); }
+		W.bLent = W.Order.What != Command::Kind::Follow || W.Helper.IsRecovering();
 	}
 
 	/** Independent of the code under test, and denser. */
@@ -838,10 +1094,12 @@ inline SweepHit View::Sweep(const Vec& WorldFrom, const Vec& WorldTo, double Rad
 {
 	Count(1);
 	const Vec From = WorldFrom - All->Ride(), Way = WorldTo - WorldFrom;
-	for (std::size_t I = 0; I < All->Map.Boxes.size(); ++I)
+	SweepHit Inside;
+	All->Map.VisitBoxes(From, Radius, [&](std::size_t I)
 	{
-		if (All->Map.Boxes[I].Distance(From) < All->Map.Boxes[I].Reach(From.Z, Radius, Height) - 0.01) { return {true, true, 0, {}, I + 1}; }
-	}
+		if (!Inside.bHit && All->Map.Boxes[I].Distance(From) < All->Map.Boxes[I].Reach(From.Z, Radius, Height) - 0.01) { Inside = {true, true, 0, {}, I + 1}; }
+	});
+	if (Inside.bHit) { return Inside; }
 	Vec Normal;
 	int Hit;
 	const double T = All->SweepAll(Self, From, Way, Radius, Height, bCharacters, Normal, Hit);
@@ -874,7 +1132,9 @@ inline int View::FindNeighbours(const Vec& WorldFeet, double Reach, Neighbour* F
 		Found[Num].Radius = W.Size.Radius;
 		Found[Num].QueueDepth = W.bHelped ? W.Helper.QueueDepth() : 0;
 		Found[Num].DistanceLeft = W.bHelped ? W.Helper.DistanceLeft() : -1;
-		Found[Num++].bParked = (!W.bWantsToMove || W.bArrived) && (W.Goal - Me.Goal).Length() > 300 && (W.Feet - Me.Goal).Length() > 300;
+		const bool bStands = Me.Mind == Brain::Mover ? W.Velocity.Length2() < 5 && (!W.bHelped || W.Helper.GetMotion() == Motion::Standing)
+			: (!W.bWantsToMove || W.bArrived) && (W.Goal - Me.Goal).Length() > 300;
+		Found[Num++].bParked = bStands && (W.Feet - Me.Goal).Length() > 300;
 	}
 	return Num;
 }
@@ -896,6 +1156,17 @@ inline void View::PathAhead(double Distance, std::vector<Vec>& Points)
 {
 	const Walker& W = All->Walkers[Self];
 	Points = {W.Feet + All->Ride()};
+	if (W.Mind == Brain::Mover)
+	{
+		if (!W.Answer.bWants) { return; }
+		Points.push_back(W.Answer.Next + All->Ride());
+		for (std::size_t I = 1; I < W.Path.size() && Distance > 0; ++I)
+		{
+			Points.push_back(W.Path[I] + All->Ride());
+			Distance -= (Points.back() - Points[Points.size() - 2]).Length2();
+		}
+		return;
+	}
 	for (std::size_t I = W.Index; W.bMoving && I < W.Path.size() && Distance > 0; ++I)
 	{
 		const Vec P = W.Path[I] + All->Ride();

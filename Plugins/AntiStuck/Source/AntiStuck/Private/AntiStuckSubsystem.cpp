@@ -33,10 +33,10 @@ void UAntiStuckSubsystem::Spend(int32 Sweeps)
 	Spent = GetSpent() + Sweeps;
 }
 
-bool UAntiStuckSubsystem::IsFirstOf(const UClass* Class)
+bool UAntiStuckSubsystem::IsFirstOf(const UClass* Class, const TCHAR* Message)
 {
 	bool bKnown = false;
-	KnownClasses.Add(Class->GetFName(), &bKnown);
+	Told.Add(Class->GetName() + Message, &bKnown);
 	return !bKnown;
 }
 

@@ -10,6 +10,8 @@ Reusable Unreal Engine 5.9 plugins, written so an agent can add one to a game wi
    it. It refuses unverified plugins and never discards edits unless you pass a flag that says so.
 4. Rebuild the game.
 
+For a round-based zombies game, `docs/zombies-game.md` says how the plugins go together.
+
 ## Commands
 
 Every command prints one JSON object. Exit codes: 0 ok, 1 failed, 2 could not run.

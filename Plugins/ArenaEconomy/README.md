@@ -18,7 +18,8 @@ Not yet run in Unreal: see `python reuse.py list`.
    `StartRound` when a round begins.
 
 The door now costs 750 points and disappears for everyone, also for players who join later. For enemies to walk through it,
-the project setting *Navigation Mesh > Runtime Generation* must be `Dynamic`.
+the project setting *Navigation Mesh > Runtime Generation* must be `Dynamic`. With HordeNav there is a cheaper way that also
+opens the spawn points behind it: *A door* in `docs/zombies-game.md` of the repository of this plugin.
 
 ```cpp
 #include "ArenaEconomyComponent.h"      // add "ArenaEconomy" to the module dependencies in Build.cs

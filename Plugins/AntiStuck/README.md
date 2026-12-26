@@ -18,8 +18,25 @@ AntiStuck = CreateDefaultSubobject<UAntiStuckComponent>(TEXT("AntiStuck"));
 ```
 
 Nothing else has to change, however the AI asks for its moves: `AI MoveTo`, behavior trees, StateTree,
-`MoveToActor` on a timer or every frame, a Detour crowd, RVO avoidance (off while it frees itself), or
-`AddMovementInput` straight towards the player.
+`MoveToActor` on a timer or every frame, a Detour crowd, RVO avoidance (off while it frees itself),
+`AddMovementInput` straight towards the player, or HordeNav's **Horde Nav Agent** on the same character.
+
+**A mover of your own.** Code that moves characters by itself, with `RequestDirectMove` or by setting their
+velocity, tells nobody where it wants them to go. AntiStuck then warns once per class and does not help. Give
+one component of the character these two functions, in C++ or Blueprint. They are found by their names:
+
+```cpp
+/** False while it is meant to stand: it waits, attacks or has nowhere to go. Velocity in cm/s, Next is the
+ *  floor point it heads for, Remaining the way left in cm, negative when it answers false because it has no way. */
+UFUNCTION(BlueprintPure)
+bool GetWantedMove(FVector& OutVelocity, FVector& OutNext, float& OutRemaining) const;
+/** While true, leave the character alone and go on answering GetWantedMove. */
+UFUNCTION(BlueprintCallable)
+void SetMovedByOthers(bool bOthers);
+```
+
+With `AActor* GetTarget() const` as well (`BlueprintPure`), it also finds detours and may relocate, because it
+knows the goal.
 
 **Root motion.** Many zombie packs walk by root motion, and nothing can steer them. They are left alone,
 `IsMovedByRootMotion()` turns true, and the log warns once per class. To get help: in the Animation
@@ -104,8 +121,9 @@ character movement. On clients the component does not tick, and its events and g
 - Log category `LogAntiStuck`: `BP_Zombie_C_3 at ...: stuck, cause LowObstacle, action None`, then
   `acts`, then `free` or `gave up`.
 - Events `OnStuck`, `OnRecoveryStarted`, `OnFreed`, `OnGaveUp`; `GetMotion()` for what it sees now.
-- Nothing in the log although it is stuck? Look for the root motion warning, then at `IsPaused()`. The
-  component must be on the server's character, which must be possessed by an AI controller.
+- Nothing in the log although it is stuck? Look for a warning about root motion or about a mover that says
+  nothing, then at `IsPaused()`. The component must be on the server's character, which must be possessed by an
+  AI controller unless HordeNav or another mover steers it.
 - `python3 reuse.py core-test AntiStuck` prints arrivals with and without help, in a simulation of the
   movement component. `Reuse.AntiStuck.*` are the tests inside Unreal.
 
@@ -117,7 +135,7 @@ costs no more.
 ## Limits
 
 - Only `ACharacter` with `UCharacterMovementComponent`, upright, gravity along -Z.
-- Without path following, a goal is only known when it walks straight towards a player's pawn. Then it is
+- Without path following or a mover, a goal is only known when it walks straight towards a player's pawn. Then it is
   led along the navmesh until the way is free. Otherwise there are no detours, and relocation
   only leads back to the navmesh.
 - Player-controlled characters are never touched.

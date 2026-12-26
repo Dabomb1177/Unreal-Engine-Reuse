@@ -57,9 +57,11 @@ Doctor->StartRun();
   opens. If the maps need the game's own mode, set `TravelOptions` to nothing or to `game=/Script/MyGame.MyMode`.
 - What the map itself does still happens: a spawner placed on it, or its level blueprint. Pawns do not get in
   the walkers' way, but a game that ends and restarts the map does. After three restarts the map is given up.
-- Walkers are the real `Character Class` with its own capsule, collision and movement settings. A plain
-  `AIController` moves them, so no behaviour tree of the game's controller runs. The Event Graph of the
-  character does run, without the controller it may expect.
+- Walkers are plain engine characters with a plain `AIController` that walk by `MoveToLocation`. Only the body
+  comes from the defaults of the `Character Class`: capsule, collision, step height, slope, speed, acceleration,
+  friction, gravity and perching, and the navigation filter of its AI controller. None of its components, Event
+  Graph or animations run. So a Horde Nav Agent does not stop the walkers, Anti Stuck does not free them where
+  players will find enemies stuck, and what the game sets on an enemy only after it was spawned is not seen.
 - Actors that count as open have no collision during the run.
 
 ## Files
@@ -159,8 +161,8 @@ the plugin. Unless it is asked to run it does nothing. Shipping builds ignore `-
 ## Is it working?
 
 - The log has a line `LogMapDoctor: ... passed with N findings`, or `failed`, and one line for each finding.
-- `walkers[]` is not empty and most of them `arrived`. If all are stuck at their start, the character does not
-  move without its own AI, for example because it only moves by root motion.
+- `walkers[]` is not empty and most of them `arrived`. If all are stuck at their start, look at the capsule and
+  the collision in the defaults of the `Character Class`.
 - Put an invisible Blocking Volume across a door, with `Can Ever Affect Navigation` off, and run again: it has
   to be found as `invisible-wall`.
 

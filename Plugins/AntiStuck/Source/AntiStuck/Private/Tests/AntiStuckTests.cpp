@@ -1,6 +1,7 @@
 #include "AntiStuckComponent.h"
 
 #include "AntiStuckSubsystem.h"
+#include "AntiStuckTestMover.h"
 #include "Components/BoxComponent.h"
 #include "Components/CapsuleComponent.h"
 #include "Engine/Engine.h"
@@ -56,10 +57,25 @@ struct FLedgeWorld
 		return Component;
 	}
 
-	/** Walks towards the ledge for one frame. */
-	void Step()
+	template <class T>
+	T* AddPart()
 	{
-		Character->AddMovementInput(FVector(1, 0, 0));
+		T* Component = NewObject<T>(Character);
+		Component->RegisterComponent();
+		return Component;
+	}
+
+	/** Walks towards the ledge for one frame. */
+	void Step(const UAntiStuckTestMover* Mover = nullptr)
+	{
+		if (Mover)
+		{
+			Mover->Move();
+		}
+		else
+		{
+			Character->AddMovementInput(FVector(1, 0, 0));
+		}
 		++GFrameCounter; // Timers and the search budget count frames.
 		World->Tick(LEVELTICK_All, 1.f / 60);
 	}
@@ -142,6 +158,67 @@ bool FAntiStuckPauseTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("it no longer controls the character"), Component->IsRecovering());
 	TestEqual(TEXT("the step height is the character's own again"), Movement->MaxStepHeight, 45.f);
 	TestTrue(TEXT("avoidance is on again"), Movement->bUseRVOAvoidance);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAntiStuckMoverTest, "Reuse.AntiStuck.HelpsWhoeverIsMovedByAnotherComponent",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FAntiStuckMoverTest::RunTest(const FString& Parameters)
+{
+	FLedgeWorld Test;
+	UAntiStuckComponent* Component = Test.AddHelp();
+	const UAntiStuckTestStranger* Stranger = Test.AddPart<UAntiStuckTestStranger>();
+	UAntiStuckTestMover* Mover = Test.AddPart<UAntiStuckTestMover>(); // Later than the component that has to notice it.
+	bool bLentWhileActing = true;
+	for (int32 I = 0; I < 600 && Test.FeetHeight() < 55; ++I)
+	{
+		Test.Step(Mover);
+		bLentWhileActing &= Mover->bLent == Component->IsRecovering();
+	}
+	TestTrue(TEXT("it gets onto the ledge"), Test.FeetHeight() >= 55);
+	TestTrue(TEXT("the mover knows when it must not interfere"), bLentWhileActing && Mover->TimesTold >= 2);
+	for (int32 I = 0; I < 60; ++I)
+	{
+		Test.Step(Mover);
+	}
+	TestFalse(TEXT("the mover has its character back"), Mover->bLent);
+	TestEqual(TEXT("a function with other parameters is left alone"), Stranger->TimesTold, 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAntiStuckMoverWaitsTest, "Reuse.AntiStuck.WaitsAndLetsGoWithTheMover",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FAntiStuckMoverWaitsTest::RunTest(const FString& Parameters)
+{
+	FLedgeWorld Test;
+	UAntiStuckTestMover* Mover = Test.AddPart<UAntiStuckTestMover>();
+	UAntiStuckComponent* Component = Test.AddHelp();
+	for (int32 I = 0; I < 120; ++I)
+	{
+		Test.Step(Mover);
+	}
+	Mover->bWaits = true;
+	Mover->bLent = false;
+	Component->SetPaused(true); // Forget what happened so far.
+	Component->SetPaused(false);
+	const int32 Told = Mover->TimesTold;
+	for (int32 I = 0; I < 300; ++I)
+	{
+		Test.Step(Mover);
+	}
+	TestTrue(TEXT("whoever is to wait is not stuck"), Component->GetMotion() == EAntiStuckMotion::Standing);
+	TestEqual(TEXT("nothing is taken from the mover"), Mover->TimesTold, Told);
+
+	Mover->bWaits = false;
+	for (int32 I = 0; I < 480 && !Mover->bLent; ++I)
+	{
+		Test.Step(Mover);
+	}
+	TestTrue(TEXT("it is being freed"), Mover->bLent);
+	Component->DestroyComponent();
+	TestFalse(TEXT("the mover gets it back when the help is removed"), Mover->bLent);
 	return true;
 }
 

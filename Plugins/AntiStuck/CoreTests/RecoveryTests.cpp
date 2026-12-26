@@ -84,7 +84,8 @@ TEST(ItWorksWhateverTheAIDoes)
 	const auto Helped = [](Builder B, Habit H) { return RunAll(B, 12, true, 1 / 30.0, 0.1, {}, H).Share(); };
 	for (const Mind& M : {Mind{"new request 4 times a second", [](Walker& W, int) { W.Mind = Brain::Timer; }},
 		Mind{"new request every frame", [](Walker& W, int) { W.Mind = Brain::EveryFrame; }},
-		Mind{"straight to the player", [](Walker& W, int) { W.Mind = Brain::Straight; }}})
+		Mind{"straight to the player", [](Walker& W, int) { W.Mind = Brain::Straight; }},
+		Mind{"moved by a horde simulation", [](Walker& W, int) { W.Mind = Brain::Mover; }}})
 	{
 		double Least = 1;
 		for (const Builder B : {Railing, LowWall, Stairs, StairsDown, HighStep, WrongGap, Clutter})
@@ -99,6 +100,36 @@ TEST(ItWorksWhateverTheAIDoes)
 	const Habit Straight = [](Walker& W, int) { W.Mind = Brain::Straight; };
 	EXPECT(Naive(Building, Straight) == 0);
 	EXPECT(Helped(Building, Straight) >= 0.98);
+}
+
+/** CrowdBudget and others let characters that matter less move ten times a second. */
+TEST(ItWorksWhenMovementTicksRarely)
+{
+	int Arrived[2] = {}, Actions[2] = {}, Num = 0;
+	double Seconds[2] = {};
+	for (const Builder B : {Railing, LowWall, Stairs, StairsDown, HighStep, WrongGap})
+	{
+		for (int Seed = 0; Seed < 16 / Thinning; ++Seed, ++Num)
+		{
+			for (const bool bFull : {false, true})
+			{
+				Trial T;
+				Random R(static_cast<std::uint64_t>(Seed));
+				B(T, R, true);
+				T.World.Config.bMayRelocate = false;
+				T.World.MoveEvery = 0.1;
+				T.World.bFullRateWhileFreed = bFull;
+				T.World.Run(T.Seconds, 1 / 60.0);
+				Arrived[bFull] += T.World.Arrived();
+				Actions[bFull] += ActionsOf(T.World.Walkers[0]);
+				Seconds[bFull] += T.World.Walkers[0].bArrived ? T.World.Walkers[0].ArrivedAt : T.Seconds;
+			}
+		}
+	}
+	std::printf("moving 10 times a second: %d of %d arrive in %.1f s with %d actions, and %d in %.1f s with %d when at full rate while being freed\n",
+		Arrived[0], Num, Seconds[0] / Num, Actions[0], Arrived[1], Seconds[1] / Num, Actions[1]);
+	EXPECT_EQ(Arrived[1], Num);
+	EXPECT(Seconds[1] < Seconds[0] && Actions[1] < Actions[0]);
 }
 
 TEST(ItWorksForOtherBodies)

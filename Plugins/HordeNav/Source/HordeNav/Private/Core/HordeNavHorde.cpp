@@ -27,6 +27,8 @@ constexpr float SpareWidth = 10;
 /** Seconds a goal may be too high, as in a jump, and still count as in reach. */
 constexpr double JumpTime = 2;
 constexpr float BodyHeight = 150;
+/** An agent may be this much further from its goal than the first ring of places and still be in reach. */
+constexpr float ReachSlack = 25;
 
 struct Turn
 {
@@ -422,6 +424,16 @@ bool Horde::SetGoal(Id Handle, bool bEnabled, float Appeal)
 	return G != nullptr;
 }
 
+bool Horde::SetSolid(Id Handle, bool bSolid)
+{
+	Goal* G = Goals.Find(Handle);
+	if (G)
+	{
+		G->bSolid = bSolid;
+	}
+	return G != nullptr;
+}
+
 bool Horde::RemoveGoal(Id Handle)
 {
 	const std::int32_t Slot = Goals.SlotOf(Handle);
@@ -564,7 +576,7 @@ bool Horde::Overlaps(Id Handle) const
 	};
 	for (std::int32_t I = 0; I < Goals.SlotCount(); ++I)
 	{
-		if (Goals.InUse(I) && Touches(Goals[I].Position, Goals[I].Radius))
+		if (Goals.InUse(I) && Goals[I].bSolid && Touches(Goals[I].Position, Goals[I].Radius))
 		{
 			return true;
 		}
@@ -637,14 +649,20 @@ Vec2 Horde::Velocity(Id Handle) const
 bool Horde::WantedMove(Id Handle, Vec2& OutVelocity, Vec3& OutNext, float& OutRemaining) const
 {
 	const Agent* A = Agents.Find(Handle);
-	if (!A || A->bHeld || (A->State != AgentState::Travelling && A->State != AgentState::Engaging) || Time < A->BackUntil
-		|| A->Wish.Dot((A->Aim.Flat() - A->Position.Flat()).Unit()) <= Waits * A->MaxSpeed)
+	OutRemaining = !A || (A->State == AgentState::NoRoute && !A->bHeld) ? -1 : A->Remaining;
+	if (!A || A->bHeld || (A->State != AgentState::Travelling && A->State != AgentState::Engaging))
 	{
 		return false;
 	}
-	OutVelocity = A->Wish;
+	const Vec2 Ahead = (A->Aim.Flat() - A->Position.Flat()).Unit() * A->MaxSpeed;
+	const bool bWaits = Time < A->BackUntil || A->Wish.Dot(Ahead) <= Waits * A->MaxSpeed * A->MaxSpeed;
+	if (bWaits && !A->bLent)
+	{
+		return false;
+	}
+	// Whoever moves it now decides about waiting, and only needs to know where to.
+	OutVelocity = bWaits ? Ahead : A->Wish;
 	OutNext = A->Aim;
-	OutRemaining = A->Remaining;
 	return true;
 }
 
@@ -975,7 +993,7 @@ void Horde::Look(std::int32_t Index)
 	A.bEngaged = Distance < Config.EngageDistance && std::fabs(A.Position.Z - G.Anchor.Z) < Now.Map->Config().FloorHeight && Cost < LastResort
 		&& (Sees(A, G.Anchor, Now.Map->WallDistance(G.Anchor, A.Radius + Config.WallMargin + 1))
 			|| (Distance < FirstRing(G) && !Now.Map->Blocked(A.Inside, G.Anchor))
-			|| (G.bOnTop && Now.Map->WallsBetween(A.Inside, G.Centre) == 1));
+			|| IsBeside(A.Inside, G));
 	if (!A.bEngaged)
 	{
 		A.Place = NoIndex;
@@ -1161,18 +1179,34 @@ void Horde::ArrangePlaces(std::int32_t GoalSlot)
 	{
 		G.PlacesAt = G.Centre;
 		G.bOnTop = bOnTop;
-		G.bTight = true;
+		std::int32_t First = 0;
 		for (Place& P : G.Places)
 		{
-			const Vec3 At{G.Centre.X + P.Offset.X, G.Centre.Y + P.Offset.Y, G.Centre.Z};
-			const float Room = std::max(Map.Config().Inset, 35.f);
-			// What it stands on is a hole in the surface. All sides of that are as good as the one nearest to it.
-			P.bUsable = Map.WallDistance(At, Room + 1) > Room && (!Map.Blocked(G.Anchor, At) || (bOnTop && Map.WallsBetween(At, G.Centre) == 1));
-			G.bTight = G.bTight && !(P.bUsable && P.Ring == 0);
+			const float Room = std::max(Map.Config().Inset, 35.f), Away = FirstRing(G) + float(P.Ring) * Config.PlaceSpacing;
+			// Beside something wide, such as a car, there is only room a little further out.
+			for (const float Further : {0.f, 0.4f, 0.8f})
+			{
+				P.Offset = P.Offset.Unit() * (Away + Further * ReachSlack);
+				const Vec3 At{G.Centre.X + P.Offset.X, G.Centre.Y + P.Offset.Y, G.Centre.Z};
+				P.bUsable = Map.WallDistance(At, Room + 1) > Room && (!Map.Blocked(G.Anchor, At) || IsBeside(At, G));
+				if (P.bUsable || !bOnTop || P.Ring > 0)
+				{
+					break;
+				}
+			}
+			First += P.bUsable && P.Ring == 0;
 		}
+		// With one or two places left at the sides of a car, more get to it by pushing.
+		G.bTight = First < (bOnTop ? 3 : 1);
 		for (Place& P : G.Places)
 		{
 			P.bUsable = P.bUsable && !G.bTight;
+		}
+		G.bLong = false;
+		for (int I = 0; bOnTop && I < 12 && !G.bLong; ++I)
+		{
+			const Vec2 Round = Rotate({FirstRing(G) + Config.PlaceSpacing, 0}, {std::cos(float(I) * 0.5235988f), std::sin(float(I) * 0.5235988f)});
+			G.bLong = Map.WallDistance({G.Centre.X + Round.X, G.Centre.Y + Round.Y, G.Centre.Z}, 36) < 35;
 		}
 	}
 	for (Place& P : G.Places)
@@ -1207,7 +1241,8 @@ void Horde::ArrangePlaces(std::int32_t GoalSlot)
 			const Place& P = G.Places[K];
 			const float Score = (G.Centre.Flat() + P.Offset - A.Position.Flat()).Length() + 4 * Config.PlaceSpacing * float(P.Ring)
 				- (std::int32_t(K) == Had ? 0.7f * Config.PlaceSpacing : 0.f);
-			if (P.bUsable && P.Owner == NoIndex && Score < Best)
+			const Vec2 At = G.Centre.Flat() + P.Offset;
+			if (P.bUsable && P.Owner == NoIndex && Score < Best && !(G.bLong && Map.Blocked(A.Inside, {At.X, At.Y, G.Centre.Z})))
 			{
 				Best = Score;
 				A.Place = std::int32_t(K);
@@ -1218,6 +1253,13 @@ void Horde::ArrangePlaces(std::int32_t GoalSlot)
 			G.Places[A.Place].Owner = I;
 		}
 	}
+}
+
+/** Whether nothing is between P and a goal but what the goal stands on, a hole in the surface, and that ends within reach of the goal. */
+bool Horde::IsBeside(Vec3 P, const Goal& G) const
+{
+	const Vec3 Near = Mix(G.Centre, P, std::min(1.f, (FirstRing(G) + ReachSlack) / std::max(FlatDistance(P, G.Centre), 1.f)));
+	return G.bOnTop && Now.Map->WallsBetween(P, G.Centre) == 1 && Now.Map->WallsBetween(P, Near) == 0;
 }
 
 /** The agent's place, or a point on the way round the goal when its place is on the far side. */
@@ -1259,7 +1301,7 @@ bool Horde::FindLanding(const Agent& A, Vec3 Wanted, std::int32_t Cell, Vec3& Fo
 		const auto Hits = [&](Vec3 Other, float Radius) { return FlatDistance(P, Other) < A.Radius + Radius + Config.AgentGap && std::fabs(P.Z - Other.Z) < BodyHeight; };
 		for (std::int32_t I = 0; I < Goals.SlotCount(); ++I)
 		{
-			if (Goals.InUse(I) && Hits(Goals[I].Position, Goals[I].Radius))
+			if (Goals.InUse(I) && Goals[I].bSolid && Hits(Goals[I].Position, Goals[I].Radius))
 			{
 				return false;
 			}
@@ -1364,7 +1406,7 @@ void Horde::TryCrossing(std::int32_t Index)
 		{
 			for (std::int32_t I = 0; I < Goals.SlotCount(); ++I)
 			{
-				if (Goals.InUse(I) && FlatDistance(Goals[I].Position, Way.To) < Goals[I].Radius + A.Radius && std::fabs(Goals[I].Position.Z - Way.To.Z) < BodyHeight)
+				if (Goals.InUse(I) && Goals[I].bSolid && FlatDistance(Goals[I].Position, Way.To) < Goals[I].Radius + A.Radius && std::fabs(Goals[I].Position.Z - Way.To.Z) < BodyHeight)
 				{
 					return true;
 				}
@@ -1502,13 +1544,15 @@ Vec2 Horde::Steer(std::int32_t Index, float Dt)
 	if (A.bEngaged || A.bAtEnd)
 	{
 		const Goal& G = Goals[A.Goal];
-		const float Enough = FirstRing(G) + (A.State == AgentState::InReach ? 60.f : 25.f);
+		const float Enough = FirstRing(G) + (A.State == AgentState::InReach ? 60.f : ReachSlack);
 		if (A.bEngaged)
 		{
 			const Vec2 To = PlaceTarget(A);
 			A.Aim = {To.X, To.Y, A.Position.Z};
 			const bool bInFront = A.Place == NoIndex || G.Places[A.Place].Ring == 0;
-			A.State = !bInFront || FlatDistance(A.Position, G.Centre) >= Enough ? AgentState::Engaging
+			// Under the middle of something wide nobody gets that close, however long they push.
+			const float Near = G.bOnTop && G.bTight ? FirstRing(G) + 60 : Enough;
+			A.State = !bInFront || FlatDistance(A.Position, G.Centre) >= Near ? AgentState::Engaging
 				: CanReach(A, G, Enough) ? AgentState::InReach : AgentState::OutOfReach;
 		}
 		else
@@ -1635,7 +1679,7 @@ Vec2 Horde::Steer(std::int32_t Index, float Dt)
 		const Goal& G = Goals[I];
 		const Vec2 D = G.Position.Flat() - P;
 		const float Near = A.Radius + G.Radius, LengthSq = D.LengthSq();
-		if (Goals.InUse(I) && G.Radius > 0 && LengthSq < (Near + Reach) * (Near + Reach) && std::fabs(G.Position.Z - A.Position.Z) < BodyHeight)
+		if (Goals.InUse(I) && G.bSolid && G.Radius > 0 && LengthSq < (Near + Reach) * (Near + Reach) && std::fabs(G.Position.Z - A.Position.Z) < BodyHeight)
 		{
 			const float Length = std::sqrt(LengthSq);
 			BodyLimits.push_back({Length > 0.1f ? D * (1 / Length) : Vec2{1, 0}, (Length - Near - Config.AgentGap) / SettleTime});

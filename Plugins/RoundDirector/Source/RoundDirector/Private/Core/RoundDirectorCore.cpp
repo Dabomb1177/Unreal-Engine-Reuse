@@ -671,7 +671,7 @@ void Director::Tick(double DeltaSeconds, WorldQuery& Query)
 		return;
 	}
 
-	WatchEnemies(Query);
+	WatchEnemies(Dt, Query);
 	AdvancePlayers(Dt);
 	SpawnDue(Dt, Query);
 	CheckStarved(Dt);
@@ -841,6 +841,46 @@ bool Director::ReportEnemyActivity(EnemyId Id)
 	return Index >= 0;
 }
 
+bool Director::SetStandReason(EnemyId Id, StandReason Reason)
+{
+	const int Index = FindEnemy(Id);
+	if (Index >= 0)
+	{
+		Enemies[Index].Stands = Reason;
+	}
+	return Index >= 0;
+}
+
+StandReason ReasonFrom(const EnemySigns& Signs)
+{
+	if (Signs.bBeingFreed)
+	{
+		return StandReason::BeingFreed;
+	}
+	if (Signs.bSteered && !Signs.bWantsToMove)
+	{
+		return Signs.Remaining < 0 ? StandReason::Unknown : StandReason::Waits;
+	}
+	if (Signs.bGivenUp)
+	{
+		return StandReason::GivenUp;
+	}
+	// In a jam it is asked to move every now and then and hardly gets anywhere. Who frees it can tell that from being stuck.
+	return Signs.bQueued ? StandReason::Waits : Signs.bSteered && Signs.bWatched ? StandReason::BeingFreed : StandReason::Unknown;
+}
+
+double Director::Hurry(StandReason Reason) const
+{
+	const double Patience = Rules.Watch.SeenPatience;
+	switch (Reason)
+	{
+	case StandReason::Waits: return 1 / (4 * Patience); // Not for ever, or a mistake of others could hold up the round.
+	case StandReason::BeingFreed: return 1 / Patience;
+	case StandReason::GivenUp: return Patience;
+	default: return 1;
+	}
+}
+
 bool Director::EnemyLost(EnemyId Id)
 {
 	const int Index = FindEnemy(Id);
@@ -898,7 +938,7 @@ bool Director::EnemyKilled(EnemyId Id, PlayerId Killer, const Vec3& Position, Wo
 	return true;
 }
 
-void Director::WatchEnemies(WorldQuery& Query)
+void Director::WatchEnemies(double Dt, WorldQuery& Query)
 {
 	Viewers.clear();
 	for (Player& P : Players)
@@ -959,6 +999,13 @@ void Director::WatchEnemies(WorldQuery& Query)
 				Target = Closest;
 				Foe.Target = Closest->Id;
 			}
+			if (Foe.Stands != StandReason::Unknown)
+			{
+				const double Shift = Dt * (1 - Hurry(Foe.Stands));
+				Foe.AnchorAt = std::min(Now, std::max(Foe.AnchorAt, Foe.ActiveAt) + Shift);
+				Foe.ActiveAt = Shift < 0 ? std::min(Foe.ActiveAt, Foe.AnchorAt) : Foe.ActiveAt;
+				Foe.EngagedAt = std::min(Now, Foe.EngagedAt + std::max(Shift, 0.0));
+			}
 			if (IsHopeless(Foe, Closest ? Gap : FarAway, Query))
 			{
 				Requeue(i, true);
@@ -973,10 +1020,21 @@ void Director::WatchEnemies(WorldQuery& Query)
 	}
 }
 
+double Director::StillSeconds(const Enemy& Foe) const
+{
+	return Rules.Archetypes[Foe.Archetype].bStandsStill ? 0 : Now - std::max(Foe.AnchorAt, Foe.ActiveAt);
+}
+
+double Director::GetStillSeconds(EnemyId Id) const
+{
+	const int Index = FindEnemy(Id);
+	return Index < 0 || Enemies[Index].bPending ? 0 : StillSeconds(Enemies[Index]);
+}
+
 bool Director::IsHopeless(Enemy& Foe, double Gap, WorldQuery& Query) const
 {
 	const WatchTuning& Watch = Rules.Watch;
-	const double Still = Rules.Archetypes[Foe.Archetype].bStandsStill ? 0 : Now - std::max(Foe.AnchorAt, Foe.ActiveAt);
+	const double Still = StillSeconds(Foe);
 	if (Now - Foe.WindowAt >= ProgressSeconds)
 	{
 		// Close is not enough. One that fell through the floor follows the players from below for ever.

@@ -1,6 +1,7 @@
 #include "RoundDirectorComponent.h"
 
 #include "AIController.h"
+#include "Components/BoxComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
@@ -9,7 +10,9 @@
 #include "GameFramework/GameStateBase.h"
 #include "GameFramework/PlayerState.h"
 #include "Misc/AutomationTest.h"
+#include "RoundDirectorSigns.h"
 #include "RoundDirectorSubsystem.h"
+#include "RoundDirectorTestParts.h"
 #include "RoundDirectorTuning.h"
 #include "RoundSpawnPoint.h"
 
@@ -170,6 +173,33 @@ bool FRoundDirectorClientTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRoundDirectorSightTest, "Reuse.RoundDirector.NobodyAppearsWhereOnlyTheHeadShows",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FRoundDirectorSightTest::RunTest(const FString& Parameters)
+{
+	/** How many enemies come in time while the player looks at the spawn points, over a wall. */
+	const auto CountBehind = [](float Height)
+	{
+		FRoundDirectorTestGame Game;
+		Game.Player->SetActorRotation(FRotator(0., 180., 0.));
+		Game.Player->GetController()->SetControlRotation(FRotator(0., 180., 0.));
+		AActor* Wall = Game.World->SpawnActor<AActor>();
+		UBoxComponent* Box = NewObject<UBoxComponent>(Wall);
+		Wall->SetRootComponent(Box);
+		Box->SetBoxExtent(FVector(10., 6000., Height / 2.));
+		Box->SetCollisionProfileName(TEXT("BlockAll"));
+		Box->RegisterComponent();
+		Wall->SetActorLocation(FVector(-1600., 0., Height / 2.));
+		Game.Director->StartMatch();
+		Game.Run(10.f); // After VisibleAfterSeconds, 15 by default, they would come in view.
+		return Game.Director->GetLivingEnemies().Num();
+	};
+	TestTrue(TEXT("behind a high wall they come"), CountBehind(400.f) > 0);
+	TestEqual(TEXT("but not where their heads would show"), CountBehind(161.f), 0);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRoundDirectorZoneTest, "Reuse.RoundDirector.DoorsOpenSpawnPoints",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
 
@@ -189,6 +219,38 @@ bool FRoundDirectorZoneTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("the door opens"), Game.Director->SetZoneOpen(TEXT("Roof"), true));
 	Game.Run(6.f);
 	TestTrue(TEXT("now enemies come"), Game.Director->GetLivingEnemies().Num() > 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRoundDirectorSignsTest, "Reuse.RoundDirector.AsksOthersWhyAnEnemyStands",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FRoundDirectorSignsTest::RunTest(const FString& Parameters)
+{
+	using reuse::rounddirector::ReasonFrom;
+	using reuse::rounddirector::StandReason;
+	FRoundDirectorTestGame Game;
+	AActor* Enemy = Game.World->SpawnActor<AActor>();
+	const auto Reason = [Enemy] { return ReasonFrom(RoundDirectorSigns::Read(*Enemy)); };
+	URoundDirectorTestStranger* Stranger = NewObject<URoundDirectorTestStranger>(Enemy);
+	Stranger->RegisterComponent();
+	TestTrue(TEXT("nobody knows"), Reason() == StandReason::Unknown);
+	URoundDirectorTestMover* Mover = NewObject<URoundDirectorTestMover>(Enemy);
+	Mover->RegisterComponent();
+	TestTrue(TEXT("it waits"), Reason() == StandReason::Waits);
+	Mover->Remaining = -1.f;
+	TestTrue(TEXT("it has no way"), Reason() == StandReason::Unknown);
+	Mover->bWants = true;
+	TestTrue(TEXT("it should walk and does not"), Reason() == StandReason::Unknown);
+	URoundDirectorTestRescuer* Rescuer = NewObject<URoundDirectorTestRescuer>(Enemy);
+	Rescuer->RegisterComponent();
+	TestTrue(TEXT("somebody looks after it"), Reason() == StandReason::BeingFreed);
+	Rescuer->bRecovering = true;
+	TestTrue(TEXT("it is being freed"), Reason() == StandReason::BeingFreed);
+	Rescuer->bRecovering = false;
+	Rescuer->bGivenUp = true;
+	TestTrue(TEXT("nobody can free it"), Reason() == StandReason::GivenUp);
+	TestFalse(TEXT("a function with other parameters is not called"), Stranger->bCalled);
 	return true;
 }
 

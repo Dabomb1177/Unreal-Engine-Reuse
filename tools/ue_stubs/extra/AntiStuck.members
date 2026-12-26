@@ -10,3 +10,4 @@ UCharacterMovementComponent: float GetWalkableFloorZ() const; uint8 bRunPhysicsW
 ACharacter: virtual UPrimitiveComponent* GetMovementBase() const; bool HasAnyRootMotion() const; class UAnimMontage* GetCurrentMontage() const;
 UPathFollowingComponent: UObject* GetCurrentCustomLinkOb() const;
 FNavigationPath: void Invalidate(); bool WillRecalculateOnInvalidation() const; TSharedPtr<const struct FNavigationQueryFilter> GetFilter() const;
+AActor: const TSet<UActorComponent*>& GetComponents() const;

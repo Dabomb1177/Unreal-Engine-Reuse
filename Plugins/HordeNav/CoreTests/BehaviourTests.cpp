@@ -458,6 +458,17 @@ TEST(WantedMoveTellsStuckFromWaiting)
 		EXPECT(S.H.WantedMove(Agent, Velocity, Next, Remaining));
 	}
 	EXPECT(S.H.GoalOf(Agent) == S.Players[0]);
+	// Not even with somebody right in front of it: whoever moves it knows what to do about that.
+	S.AddWalker({S.Walkers[0].P.X + 72, S.Walkers[0].P.Y, 0});
+	S.H.HoldAgent(S.Walkers.back().Handle, true);
+	for (int I = 0; I < 30; ++I)
+	{
+		S.Tick();
+		S.Walkers[0].V = {};
+		EXPECT(S.H.WantedMove(Agent, Velocity, Next, Remaining) && Velocity.Length() > 50 && Velocity.X > 0);
+	}
+	S.H.RemoveAgent(S.Walkers.back().Handle);
+	S.Walkers.pop_back();
 	S.H.LendAgent(Agent, false);
 	RunFor(S, 9);
 	EXPECT(S.H.State(Agent) == AgentState::InReach || S.H.State(Agent) == AgentState::Engaging);
@@ -490,8 +501,23 @@ TEST(WantedMoveTellsStuckFromWaiting)
 	Q.H.RemoveAgent(Plug);
 	RunFor(Q, 0.5);
 	EXPECT(!Q.H.WantedMove(Q.Walkers[0].Handle, Velocity, Next, Remaining));
+	EXPECT(Remaining >= 0); // It waits, that is all.
 	EXPECT(!Q.H.WantedMove(0, Velocity, Next, Remaining));
+	EXPECT(Remaining < 0);
 	EXPECT(!Q.H.LendAgent(0, true));
+
+	// Shut in, there is nothing to wait for.
+	Sim N(TwoDoors(false));
+	N.AddPlayer({2200, 180, 0});
+	N.AddWalker({400, 600, 0});
+	const Id Door = N.H.AddGate({{1200, 100, 0}, {1200, 260, 0}, 220, true, 0});
+	RunFor(N, 1);
+	EXPECT(N.H.WantedMove(N.Walkers[0].Handle, Velocity, Next, Remaining) && Remaining > 500);
+	N.H.UpdateGate(Door, false);
+	RunFor(N, 1);
+	EXPECT(!N.H.WantedMove(N.Walkers[0].Handle, Velocity, Next, Remaining) && Remaining < 0);
+	N.H.HoldAgent(N.Walkers[0].Handle, true);
+	EXPECT(!N.H.WantedMove(N.Walkers[0].Handle, Velocity, Next, Remaining) && Remaining >= 0);
 
 	// Whoever moves it now is not to be surprised by a jump through a window.
 	Sim W(WindowHouse());

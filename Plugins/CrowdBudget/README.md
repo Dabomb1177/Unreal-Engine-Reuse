@@ -112,9 +112,11 @@ Movement=(BudgetMs=3,UpdateMs=0.05)
   rate. On a dedicated server animation is not managed, so its settings decide as before. Hits timed by a
   state machine instead of a montage need `bGameplayCritical` or `ExcludedChannels` = Animation.
 - **Bone hit boxes**: a pose can be up to 0.4 s old for a character that nobody sees well. If the server
-  tests hits against bones of distant characters, exclude Animation there or lower the last levels.
+  tests hits against bones of distant characters, exclude Animation there or lower the last levels. That
+  concerns HitRewind on a listen server, where only what the host sees counts for animation.
 - **Physics**: while any body of the mesh simulates, animation and movement are given back to the engine.
-- **Falling, or standing on something movable**: movement at full rate.
+- **Falling, or standing on something movable**: movement at full rate. The same while a component of the character
+  that has a function `IsRecovering()` returns true there. That is how AntiStuck says that it is freeing it.
 - **Behavior trees and state trees** keep their own schedule, but never tick more often than their level allows.
   An event that wakes one is handled at its next permitted tick, so up to one interval later.
 - **Ticks**: only the tick interval of the AI controller, its brain component and the movement component is

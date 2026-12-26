@@ -138,6 +138,10 @@ private:
 	FCrowdBudgetTickRate Movement;
 	bool bTurnsWithController = false;
 
+	/** A component that frees the character when it is stuck, like AntiStuck. It is known by a function with that name. */
+	TWeakObjectPtr<UActorComponent> Rescuer;
+	UFunction* IsRecovering = nullptr; // valid as long as Rescuer is
+
 	TArray<FManagedMesh> Meshes; // the one that animates comes first
 	bool bShadows = true; // may be changed
 	bool bPoseHeld = false;

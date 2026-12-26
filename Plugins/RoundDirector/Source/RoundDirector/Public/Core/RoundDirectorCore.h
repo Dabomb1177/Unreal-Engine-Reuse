@@ -48,6 +48,34 @@ enum class PlayerCondition : std::uint8_t
 	Spectating
 };
 
+/** Why an enemy stands still, as far as others know. */
+enum class StandReason : std::uint8_t
+{
+	Unknown,
+	/** It is meant to: in a queue, in an attack, or held. */
+	Waits,
+	/** Something frees it, or looks after it and sees no reason to. */
+	BeingFreed,
+	/** It is stuck, and what could have freed it has given up. */
+	GivenUp
+};
+
+/** What a host can learn about an enemy from whatever steers it and whoever frees it. */
+struct EnemySigns
+{
+	/** Something steers it and says whether it wants it to move now, and how far its way still is. Negative: no way. */
+	bool bSteered = false;
+	bool bWantsToMove = false;
+	double Remaining = 0;
+	/** It stands behind others that wait or move. */
+	bool bQueued = false;
+	/** Something is there that would free it, and does so now. */
+	bool bWatched = false;
+	bool bBeingFreed = false;
+	bool bGivenUp = false;
+};
+StandReason ReasonFrom(const EnemySigns& Signs);
+
 struct PlayerView
 {
 	Vec3 Position;
@@ -146,6 +174,8 @@ public:
 	bool SetEnemyPosition(EnemyId Id, const Vec3& Position);
 	/** The enemy hurt a player, was hurt by one, or is busy on purpose. */
 	bool ReportEnemyActivity(EnemyId Id);
+	/** Holds until the next call. One that waits or is being freed gets more time, one that was given up gets less. */
+	bool SetStandReason(EnemyId Id, StandReason Reason);
 	bool EnemyKilled(EnemyId Id, PlayerId Killer, const Vec3& Position, WorldQuery& Query);
 	/** It vanished without being killed. */
 	bool EnemyLost(EnemyId Id);
@@ -171,6 +201,8 @@ public:
 	int GetFighting() const { return Fighting; }
 	int GetConcurrentLimit() const;
 	int GetOwed(int Archetype) const { return Kinds[Archetype].Owed; }
+	/** How much of the time it may stand still an enemy has used up. 0 for an unknown one. */
+	double GetStillSeconds(EnemyId Id) const;
 
 	struct PlayerReport
 	{
@@ -240,6 +272,8 @@ private:
 		double WindowAt = 0;
 		double WindowDistance = 0;
 		double CheckAt = 0;
+		/** Not saved: the host says it again. */
+		StandReason Stands = StandReason::Unknown;
 		/** It has fought nobody for long, and no path leads to the players near it. */
 		bool bCutOff = false;
 	};
@@ -326,7 +360,10 @@ private:
 	void OweAgain(const Enemy& Foe);
 	void Requeue(int Index, bool bEmit);
 	void RejectSpawn(int Index);
-	void WatchEnemies(WorldQuery& Query);
+	void WatchEnemies(double DeltaSeconds, WorldQuery& Query);
+	/** How fast the time an enemy may stand still runs out. */
+	double Hurry(StandReason Reason) const;
+	double StillSeconds(const Enemy& Foe) const;
 	bool IsHopeless(Enemy& Foe, double PlayerDistance, WorldQuery& Query) const;
 	bool HasWayToAnyoneNear(const Enemy& Foe, WorldQuery& Query) const;
 	void AdvancePlayers(double DeltaSeconds);

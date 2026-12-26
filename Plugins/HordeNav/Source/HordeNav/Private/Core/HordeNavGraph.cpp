@@ -1193,17 +1193,20 @@ std::int32_t Graph::Locate(Vec3 P, float MaxDistance, float MaxDown) const
 		std::sort(Found, Found + Count, [](const Candidate& A, const Candidate& B) { return A.Score != B.Score ? A.Score < B.Score : A.Cell < B.Cell; });
 		for (std::int32_t I = 0; I < std::min(Count, 16); ++I)
 		{
-			if (!Blocked(P, Positions[Found[I].Cell]))
+			// Walls as far below as that would not count.
+			const Vec3 Q = Positions[Found[I].Cell];
+			if (std::fabs(Q.Z - P.Z) < Settings.FloorHeight && !Blocked(P, Q))
 			{
 				return Found[I].Cell;
 			}
 		}
-		// P is outside the surface, if only by a rounding error. Take the cell it has the shortest way in to.
+		// P is outside the surface, if only by a rounding error, or high above. Take the cell it has the shortest way in to.
 		std::int32_t Best = Found[0].Cell;
 		float Least = 1e30f;
 		for (std::int32_t I = 0; I < std::min(Count, 16); ++I)
 		{
-			const float Off = (PullInside(P, Found[I].Cell).Flat() - P.Flat()).LengthSq();
+			const float Dz = Positions[Found[I].Cell].Z - P.Z;
+			const float Off = (PullInside(P, Found[I].Cell).Flat() - P.Flat()).LengthSq() + Dz * Dz;
 			if (Off < Least)
 			{
 				Least = Off;

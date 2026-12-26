@@ -28,3 +28,11 @@ struct FWorldDelegates { static TStubMulticast<UWorld*, ELevelTick, float> OnWor
 #define bUseControllerRotationYaw bAlwaysRelevant                                                // uint32 APawn::bUseControllerRotationYaw : 1
 #define IsTickFunctionRegistered() IsTickFunctionEnabled()                                       // bool FTickFunction::IsTickFunctionRegistered() const
 #define SetComponentTickIntervalAndCooldown(Seconds) SetComponentTickInterval(Seconds)           // void UActorComponent::SetComponentTickIntervalAndCooldown(float)
+
+// Reflection, to call a function of a component by its name.
+enum EPropertyFlags : uint64 { CPF_Parm = 0x80, CPF_OutParm = 0x100, CPF_ReturnParm = 0x400 };
+class FProperty { public: bool HasAnyPropertyFlags(uint64 FlagsToCheck) const; template <class T> const T* ContainerPtrToValuePtr(const void*, int32 = 0) const; };
+class FBoolProperty : public FProperty { public: bool GetPropertyValue(const void*) const; };
+class UFunction : public UStruct { public: uint8 NumParms; uint16 ParmsSize; };
+template <class T> const T* CastField(const FProperty*);
+template <class T> class TFieldIterator { public: explicit TFieldIterator(const UStruct*); explicit operator bool() const; TFieldIterator& operator++(); T* operator*() const; T* operator->() const; };

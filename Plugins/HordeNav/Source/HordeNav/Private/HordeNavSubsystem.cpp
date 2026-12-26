@@ -2,6 +2,7 @@
 
 #include "Async/Async.h"
 #include "CollisionQueryParams.h"
+#include "Components/PrimitiveComponent.h"
 #include "DrawDebugHelpers.h"
 #include "Engine/Level.h"
 #include "Engine/World.h"
@@ -228,6 +229,10 @@ void UHordeNavSubsystem::SyncTargets()
 			continue;
 		}
 		Horde.MoveGoal(Targets[I].Handle, ToCore(Pawn ? Pawn->GetNavAgentLocation() : Actor->GetActorLocation()));
+		// Nobody walks into someone they are after. But where the game lets pawns pass a downed player, no horde should stop.
+		const UPrimitiveComponent* Body = Cast<UPrimitiveComponent>(Actor->GetRootComponent());
+		Horde.SetSolid(Targets[I].Handle, Targets[I].bEnabled || !Body || (Body->GetCollisionEnabled() != ECollisionEnabled::NoCollision
+			&& Body->GetCollisionResponseToChannel(ECC_Pawn) == ECR_Block));
 	}
 }
 

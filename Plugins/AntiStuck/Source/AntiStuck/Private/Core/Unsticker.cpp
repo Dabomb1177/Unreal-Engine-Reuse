@@ -14,6 +14,8 @@ constexpr double FirstPatience = 5;
 constexpr double LongestPatience = 60;
 /** Coming back to a place more often than this in a short time, it is going round in circles. */
 constexpr int MostReturns = 3;
+/** In cm/s. Whoever moves faster than this is walking. */
+constexpr double SlowestWalk = 20;
 
 bool IsTrouble(Motion State)
 {
@@ -43,7 +45,7 @@ void Unsticker::Reset()
 	Found.reset();
 	Search.reset();
 	bInFlight = false;
-	IdleTime = 0;
+	IdleTime = Unasked = 0;
 }
 
 int Unsticker::QueueDepth() const
@@ -597,6 +599,9 @@ Command Unsticker::Update(const Sample& Now, const Body& Size, World& Around, Pl
 	Contact Touch;
 	const bool bWants = Now.Desired.Length2() >= 1;
 	IdleTime = bWants ? 0 : IdleTime + Dt;
+	const double Drift = (Now.Feet - UnaskedFrom - Now.Carried).Length2();
+	Unasked = !bWants && Now.bGrounded && Dt > 0 && Drift > SlowestWalk * Dt && Drift < 5 * std::max(Size.Speed, 200.0) * Dt ? Unasked + Dt : 0;
+	UnaskedFrom = Now.Feet;
 	bHasWalked |= bWants && Now.bHasPath;
 	if (!Now.bGrounded || !Watch.WantsContact() || IsRecovering())
 	{

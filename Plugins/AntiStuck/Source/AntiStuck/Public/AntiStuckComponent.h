@@ -1,5 +1,6 @@
 #pragma once
 
+#include "AntiStuckMover.h"
 #include "Components/ActorComponent.h"
 #include "Core/Unsticker.h"
 #include "CoreMinimal.h"
@@ -40,7 +41,7 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FAntiStuckEvent, UAntiStuckCompon
 
 /**
  * Add it to an AI character that walks by its movement component: with path following, a crowd
- * simulation, or AddMovementInput. It notices when the character is stuck, finds out why, and frees
+ * simulation, HordeNav, or AddMovementInput. It notices when the character is stuck, finds out why, and frees
  * it. Works on the server only and needs no replication, because it moves the character through its
  * normal movement component. Characters that walk by root motion are left alone.
  */
@@ -118,6 +119,10 @@ public:
 	UFUNCTION(BlueprintPure, Category = "AntiStuck")
 	bool HasGivenUp() const { return Rescue.HasGivenUp(); }
 
+	/** True while it stands behind others that wait or move, as in front of a door. It will go on by itself. */
+	UFUNCTION(BlueprintPure, Category = "AntiStuck")
+	bool IsQueued() const { return GetMotion() == EAntiStuckMotion::Queued; }
+
 	UFUNCTION(BlueprintPure, Category = "AntiStuck")
 	EAntiStuckMotion GetMotion() const { return static_cast<EAntiStuckMotion>(Rescue.GetMotion()); }
 
@@ -145,11 +150,19 @@ private:
 	/** Notes how long animations have been playing, and says so once when root motion makes it walk. */
 	void WatchAnimation(float DeltaTime);
 	void FindController();
+	/** Looks for something that moves the character by its own rules, like HordeNav. */
+	void FindMover();
 	reuse::antistuck::Sample Observe(AntiStuck::FSurroundings& Around);
 	/** Where its path leads from here, and in which direction it is asked to walk. */
 	FVector FollowPath(AntiStuck::FSurroundings& Around, const FVector& Feet);
 	/** A crowd simulation keeps only the end of the path, and steers by itself. */
 	FVector FollowCrowd(AntiStuck::FSurroundings& Around, const FVector& Feet, const FVector& End);
+	/** The same for Mover. It says where the character should go next, and perhaps for whom. */
+	void FollowMover(AntiStuck::FSurroundings& Around, const FVector& Next);
+	/** It is not slow, and nothing was wrong a moment ago. */
+	bool IsGettingOn(double Speed) const;
+	/** Finds the way from one point to another about once a second, for when nobody else knows it. */
+	void FindCrowdRoute(AntiStuck::FSurroundings& Around, const FVector& From, const FVector& End);
 	/** The input that the game gives it, on the ground plane. */
 	FVector GetInput() const;
 	FVector TakeCarried(const FVector& Feet);
@@ -178,11 +191,12 @@ private:
 
 	TWeakObjectPtr<AController> Controller;
 	TWeakObjectPtr<UPathFollowingComponent> PathFollowing;
+	FAntiStuckMover Mover;
 	TWeakObjectPtr<UPrimitiveComponent> LastBase;
 	FTransform LastBaseTransform;
 	FVector LastFeet = FVector::ZeroVector;
 
-	/** For a character in a crowd simulation that is slow: its way, asked for once a second. */
+	/** For a character in a crowd simulation, or with a Mover, that is slow: its way, asked for once a second. */
 	TArray<FVector> CrowdRoute;
 	double NextCrowdRoute = 0;
 

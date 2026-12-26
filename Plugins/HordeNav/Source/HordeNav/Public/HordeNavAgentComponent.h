@@ -56,7 +56,7 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "HordeNav")
 	void SetHeld(bool bHold);
 
-	/** Server. What the horde asks of this character now. False while it is held, crossing, in reach, waiting or without a route. Velocity in cm/s; Next is the point on the floor to head for; Remaining is the way left in centimetres. */
+	/** Server. What the horde asks of this character now. False while it is held, crossing, in reach, waiting or without a route. Velocity in cm/s; Next is the point on the floor to head for; Remaining is the way left in centimetres, negative without a route or when it is not in the horde. */
 	UFUNCTION(BlueprintPure, Category = "Horde Nav")
 	bool GetWantedMove(FVector& OutVelocity, FVector& OutNext, float& OutRemaining) const;
 

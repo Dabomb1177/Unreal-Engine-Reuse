@@ -13,8 +13,32 @@
 #include "GameFramework/DamageType.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PawnMovementComponent.h"
+#include "UObject/UnrealType.h"
 
 using namespace reuse::crowdbudget;
+
+namespace
+{
+/** The function of this name, if it takes nothing and returns a bool. */
+UFunction* FindQuestion(const UActorComponent& Component, const TCHAR* Name)
+{
+	UFunction* Function = Component.FindFunction(Name);
+	if (!Function || Function->NumParms != 1)
+	{
+		return nullptr;
+	}
+	const FProperty* Only = *TFieldIterator<FProperty>(Function);
+	return CastField<FBoolProperty>(Only) && Only->HasAnyPropertyFlags(CPF_OutParm) ? Function : nullptr;
+}
+
+bool Ask(UActorComponent& Component, UFunction& Question)
+{
+	uint8 Answer[16] = {};
+	Component.ProcessEvent(&Question, Answer);
+	const FBoolProperty* Result = CastField<FBoolProperty>(*TFieldIterator<FProperty>(&Question));
+	return Result->GetPropertyValue(Result->ContainerPtrToValuePtr<uint8>(Answer));
+}
+}
 
 UCrowdBudgetComponent::UCrowdBudgetComponent()
 {
@@ -82,6 +106,17 @@ void UCrowdBudgetComponent::Start(UCrowdBudgetSubsystem& NewSubsystem)
 		const FManagedMesh Each{Mesh, bCasts, bCasts, Lod, Lod};
 		const bool bMain = Character && Mesh == Character->GetMesh();
 		Meshes.Insert(Each, bMain ? 0 : Meshes.Num());
+	}
+	Rescuer = nullptr;
+	TArray<UActorComponent*> Components;
+	GetOwner()->GetComponents(Components);
+	for (UActorComponent* Each : Components)
+	{
+		if (UFunction* Question = FindQuestion(*Each, TEXT("IsRecovering")))
+		{
+			Rescuer = Each;
+			IsRecovering = Question;
+		}
 	}
 	Subsystem = &NewSubsystem;
 	Id = NewSubsystem.Register(this);
@@ -228,7 +263,10 @@ CharacterInput UCrowdBudgetComponent::Describe()
 		Out.BestLevelChannels |= 1 << static_cast<uint8>(ECrowdBudgetChannel::Animation);
 	}
 	const UPrimitiveComponent* Base = Character ? Character->GetMovementBase() : nullptr;
-	if (bRootMotion || (Mover && Mover->IsFalling()) || (Base && Base->Mobility == EComponentMobility::Movable))
+	// Whoever steers it around an obstacle decides anew in every frame, and would overshoot between slow steps.
+	UActorComponent* Help = Rescuer.Get();
+	const bool bBeingFreed = bServer && Help && Ask(*Help, *IsRecovering);
+	if (bRootMotion || bBeingFreed || (Mover && Mover->IsFalling()) || (Base && Base->Mobility == EComponentMobility::Movable))
 	{
 		Out.BestLevelChannels |= 1 << static_cast<uint8>(ECrowdBudgetChannel::Movement);
 	}

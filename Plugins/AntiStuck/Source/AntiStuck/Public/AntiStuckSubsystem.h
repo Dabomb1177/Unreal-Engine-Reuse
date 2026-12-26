@@ -30,8 +30,8 @@ public:
 	int32 GetSpent();
 	void Spend(int32 Sweeps);
 	void NoteChange() { bChanged = true; }
-	/** True the first time it is called for this class. */
-	bool IsFirstOf(const UClass* Class);
+	/** True the first time it is called for this class and message. */
+	bool IsFirstOf(const UClass* Class, const TCHAR* Message);
 
 	reuse::antistuck::PlaceMemory Places;
 
@@ -48,5 +48,5 @@ private:
 	uint64 SpentFrame = 0;
 	int32 Spent = 0;
 	bool bChanged = false;
-	TSet<FName> KnownClasses;
+	TSet<FString> Told;
 };

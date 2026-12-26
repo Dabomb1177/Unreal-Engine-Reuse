@@ -226,6 +226,75 @@ TEST(NobodyIsSafeOnACrate)
 	EXPECT(Horde().SafeFor(5) == 0);
 }
 
+/** The far side of something large, such as a staircase whose railing the player stands on, is not next to the player. Everybody walks round it. */
+TEST(NobodyWaitsBehindSomethingLarge)
+{
+	for (const float Height : {120.f, 300.f})
+	{
+		// Two containers side by side, with a corner between them.
+		Level L;
+		L.Box(0, 0, 3000, 2000);
+		L.Flat(0, 0, 3000, 925);
+		L.Flat(0, 925, 1050, 1075);
+		L.Flat(1600, 925, 3000, 1075);
+		L.Flat(0, 1075, 1050, 1300);
+		L.Flat(1300, 1075, 3000, 1300);
+		L.Flat(0, 1300, 3000, 2000);
+		L.Box(1050, 925, 1600, 1075);
+		L.Box(1050, 1075, 1300, 1300);
+		for (Level::Solid& W : L.Walls)
+		{
+			W.High = Height;
+		}
+		Sim S(L);
+		S.AddPlayer({1110, 1000, Height});
+		for (const Vec3 P : {Vec3{1336, 1111, 0}, Vec3{1450, 1130, 0}, Vec3{1380, 1250, 0}, Vec3{1680, 1000, 0}, Vec3{1500, 860, 0}})
+		{
+			S.AddWalker(P);
+		}
+		RunFor(S, 12);
+		for (const Sim::Walker& W : S.Walkers)
+		{
+			EXPECT((W.P.Flat() - S.PlayerAt[0].Flat()).Length() < 330 && (W.P.Y < 1000 || W.P.X < 1050));
+		}
+		EXPECT(Count(S, Height < 150 ? AgentState::InReach : AgentState::OutOfReach) >= 1);
+	}
+}
+
+/** Cars are 180 cm wide and trucks 250. In the middle of the roof is where players stand. */
+TEST(NobodyIsSafeOnACar)
+{
+	struct Case
+	{
+		float Width, Height;
+		int Least;
+	};
+	for (const Case& C : {Case{150, 140, 2}, {180, 140, 2}, {200, 140, 0}, {220, 140, 0}, {250, 140, 0}, {300, 140, 0}, {180, 250, 0}, {250, 250, 0}})
+	{
+		Level L;
+		const float X0 = 1200, X1 = 1650, Y0 = 1000 - C.Width / 2, Y1 = 1000 + C.Width / 2;
+		L.Box(0, 0, 3000, 2000);
+		L.Flat(0, 0, 3000, Y0);
+		L.Flat(0, Y0, X0, Y1);
+		L.Flat(X1, Y0, 3000, Y1);
+		L.Flat(0, Y1, 3000, 2000);
+		L.Box(X0, Y0, X1, Y1);
+		for (Level::Solid& W : L.Walls)
+		{
+			W.High = C.Height;
+		}
+		Sim S(L);
+		S.AddPlayer({1425, 1000, C.Height});
+		S.AddCrowd(12, 100, 100, 1000, 300);
+		RunFor(S, 14);
+		const int In = Count(S, AgentState::InReach), Below = Count(S, AgentState::OutOfReach);
+		std::printf("     %.0f wide, %.0f high: %d in reach, %d out of reach, safe for %.1f s\n", C.Width, C.Height, In, Below, S.H.SafeFor(S.Players[0]));
+		// Either they attack, or the game is told that nobody can.
+		EXPECT(C.Least > 0 ? In >= C.Least : In > 0 || S.H.SafeFor(S.Players[0]) > 3);
+		EXPECT(C.Height < 150 || In == 0);
+	}
+}
+
 /** With real stairs to the top nobody waits below, though that is much nearer. */
 TEST(StairsBeatWaitingBelow)
 {
@@ -254,6 +323,36 @@ TEST(StairsBeatWaitingBelow)
 	EXPECT(S.Run(25));
 	EXPECT_EQ(Count(S, AgentState::OutOfReach), 0);
 	S.Print("platform with stairs");
+}
+
+/** Balanced on the railing of a staircase, the steps are next to the player and the floor is far below. */
+TEST(NobodyIsSafeOnARailing)
+{
+	for (const float X : {1700.f, 1900.f, 2100.f, 2250.f})
+	{
+		for (const float Y : {795.f, 1005.f})
+		{
+			Level L;
+			L.Box(0, 0, 3000, 2000);
+			L.Flat(0, 0, 3000, 800);
+			L.Flat(0, 800, 1000, 1000);
+			L.Flat(2400, 800, 3000, 1000);
+			L.Flat(0, 1000, 3000, 2000);
+			L.Flat(1000, 800, 1600, 1000, 300);
+			L.RampX(1600, 800, 2400, 1000, 300, 0);
+			for (const float Side : {800.f, 1000.f})
+			{
+				L.Wall(1000, Side, 2400, Side, 0, 290);
+			}
+			L.Wall(1000, 800, 1000, 1000, 0, 290);
+			Sim S(L);
+			S.AddPlayer({X, Y, 300 * (2400 - X) / 800 + 95});
+			S.AddCrowd(6, 200, 300, 800, 700);
+			RunFor(S, 14);
+			EXPECT(Count(S, AgentState::InReach) >= 2);
+			EXPECT_EQ(Count(S, AgentState::OutOfReach), 0);
+		}
+	}
 }
 
 TEST(JumpingChangesNothing)
@@ -327,6 +426,27 @@ TEST(PlayersAreNeverWalkedInto)
 	std::printf("     to one in the way %.1f cm\n", T.LeastToPlayer);
 	EXPECT(T.LeastToPlayer > 0);
 	EXPECT(Count(T, AgentState::InReach) >= 3);
+}
+
+/** Whoever goes down in a doorway must not be a cork in it. */
+TEST(DownedPlayersDoNotHoldUpTheHorde)
+{
+	Level L;
+	L.Room(0, 0, 2400, 1000);
+	L.WallY(0, 1000, 1200, {{445, 555}});
+	Sim S(L);
+	S.AddPlayer({2100, 500, 0});
+	S.AddPlayer({1200, 520, 0});
+	S.H.SetGoal(S.Players[1], false, 0);
+	S.AddCrowd(12, 300, 300, 700, 700);
+	const auto Through = [&] { return std::count_if(S.Walkers.begin(), S.Walkers.end(), [](const Sim::Walker& W) { return W.P.X > 1240; }); };
+	RunFor(S, 6);
+	EXPECT_EQ(Through(), 0); // Solid, nobody gets past.
+	EXPECT(S.H.SetSolid(S.Players[1], false));
+	EXPECT(!S.H.SetSolid(0, false));
+	S.bBodies = false;
+	RunFor(S, 9);
+	EXPECT_EQ(Through(), 12);
 }
 
 namespace

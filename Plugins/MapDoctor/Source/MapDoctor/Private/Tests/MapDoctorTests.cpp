@@ -9,6 +9,7 @@
 #include "EngineUtils.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/Character.h"
+#include "GameFramework/CharacterMovementComponent.h"
 #include "HAL/FileManager.h"
 #include "MapDoctorConvert.h"
 #include "MapDoctorFiles.h"
@@ -16,6 +17,7 @@
 #include "MapDoctorProbe.h"
 #include "MapDoctorSettings.h"
 #include "MapDoctorSubsystem.h"
+#include "MapDoctorTestEnemy.h"
 #include "MapDoctorWalkers.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/Paths.h"
@@ -237,7 +239,7 @@ bool FMapDoctorWalkersTest::RunTest(const FString& Parameters)
 {
 	FMapDoctorTestWorld Test;
 	Test.AddBlock(FVector(0, 0, -20), FVector(2000, 600, 0));
-	UClass& Class = *ACharacter::StaticClass();
+	UClass& Class = *AMapDoctorTestEnemy::StaticClass();
 	reuse::mapdoctor::Survey Survey;
 	Survey.Character = MapDoctor::ReadBody(*Class.GetDefaultObject<ACharacter>());
 	Survey.Routes.push_back({-1, {100, 300, 0}, {1900, 300, 0}, 1800});
@@ -249,6 +251,15 @@ bool FMapDoctorWalkersTest::RunTest(const FString& Parameters)
 	{
 		++Found;
 		TestTrue(TEXT("a plain controller moves it"), It->GetController() && It->GetController()->GetClass() == AAIController::StaticClass());
+		TestNull(TEXT("components of the enemy that move it are left out"), It->FindComponentByClass<UBoxComponent>());
+		const UCapsuleComponent& Capsule = *It->GetCapsuleComponent();
+		TestEqual(TEXT("radius"), Capsule.GetScaledCapsuleRadius(), 50.f, 0.01f);
+		TestEqual(TEXT("half height"), Capsule.GetScaledCapsuleHalfHeight(), 110.f, 0.01f);
+		TestTrue(TEXT("collision"), Capsule.GetCollisionObjectType() == ECC_Vehicle && Capsule.GetCollisionResponseToChannel(ECC_Camera) == ECR_Overlap);
+		TestTrue(TEXT("walkers do not block each other"), Capsule.GetCollisionResponseToChannel(ECC_Vehicle) == ECR_Ignore);
+		TestEqual(TEXT("step height"), It->GetCharacterMovement()->MaxStepHeight, 30.f);
+		TestEqual(TEXT("slope"), It->GetCharacterMovement()->GetWalkableFloorAngle(), 35.f, 0.1f);
+		TestEqual(TEXT("speed"), It->GetCharacterMovement()->MaxWalkSpeed, 210.f);
 	}
 	TestEqual(TEXT("walkers in the world"), Found, 1);
 	bool bDone = false;

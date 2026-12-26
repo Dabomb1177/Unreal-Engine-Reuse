@@ -60,12 +60,13 @@ TEST(WalkingAroundAtAnyTickRate)
 		Crowd World;
 		Honest(World.Map, R, 5);
 		World.HelpEvery = std::array{0.0, 0.1, 0.2, 0.5}[static_cast<std::size_t>(Seed % 4)];
+		World.MoveEvery = Seed % 3 ? 0 : 0.1;
 		const double Usual = std::array{1 / 120.0, 1 / 60.0, 1 / 30.0, 1 / 10.0, 1 / 3.0}[static_cast<std::size_t>(Seed % 5)];
 		Body Size;
 		Size.Speed = R.In(40, 700);
 		const Vec Start = Somewhere(World.Map, R);
 		World.Add(Start, Start, true, Size).Acceptance = std::max(45.0, Size.Speed * Usual); // Or it would overshoot for ever.
-		World.Walkers[0].Mind = static_cast<Brain>(Seed / 2 % 3);
+		World.Walkers[0].Mind = std::array{Brain::Tree, Brain::Timer, Brain::EveryFrame, Brain::Mover}[static_cast<std::size_t>(Seed / 2 % 4)];
 		World.Walkers[0].Acceleration = Seed % 7 ? 2048 : 300;
 		while (World.Time < 40)
 		{
@@ -123,7 +124,7 @@ TEST(WaitingAroundAPlayer)
 		{
 			Walker& W = World.Add({-560 + 80.0 * (I % 14), (I < 14 ? -350 : 350) + R.In(-20, 20), 0}, Player, true);
 			W.Acceptance = 105;
-			W.Mind = static_cast<Brain>(Seed % 4);
+			W.Mind = static_cast<Brain>(Seed % 5);
 		}
 		World.Run(30);
 		ExpectCalm(World, "waiting around a player", Seed);
@@ -166,7 +167,7 @@ TEST(ChasingAPlayerWhoRunsInCircles)
 		{
 			Walker& W = World.Add({-550 + 78.0 * I, R.In(-350, -300), 0}, {}, true);
 			W.Acceptance = 60;
-			W.Mind = static_cast<Brain>(Seed % 4);
+			W.Mind = static_cast<Brain>(Seed % 5);
 		}
 		while (World.Time < 30)
 		{
@@ -221,6 +222,41 @@ TEST(BeingThrownPushedAndHeld)
 		}
 		ExpectCalm(World, "thrown, pushed and held", Seed);
 	}
+}
+
+TEST(OnlyWalkingUnaskedForLongIsReported)
+{
+	Crowd World;
+	World.Map.BuildNav();
+	Walker& W = World.Add({-500, 0, 0}, {-500, 0, 0}, true);
+	W.bWantsToMove = false;
+	const auto Go = [&](double Seconds, const Vec& Velocity, double Dt)
+	{
+		double Most = 0;
+		for (double T = 0; T < Seconds; T += Dt)
+		{
+			World.Time += Dt;
+			W.Feet = W.Feet + Velocity * Dt;
+			World.Help(0, {});
+			Most = std::max(Most, W.Helper.MovedUnasked());
+		}
+		return Most;
+	};
+	for (const double Dt : {1 / 60.0, 0.1})
+	{
+		EXPECT(Go(6, {150, 0, 0}, Dt) > 5); // Something nobody told it about makes it walk.
+		EXPECT(Go(6, {}, Dt) < 0.2);
+		for (int I = 0; I < 5; ++I) { EXPECT(Go(0.6, {400, 0, 0}, Dt) < 1 && Go(0.3, {}, Dt) < 1); } // It is pushed about.
+		World.Drift = {200, 0, 0};
+		EXPECT(Go(6, {}, Dt) < 0.2); // It stands on a platform.
+		World.Drift = {};
+		W.LastSeen = World.Time;
+		W.Helper.Reset();
+	}
+	W.bWantsToMove = true;
+	W.Goal = {500, 0, 0};
+	World.Run(10);
+	EXPECT(W.Helper.MovedUnasked() == 0);
 }
 
 TEST(FarSlowerThanItsNominalSpeed)

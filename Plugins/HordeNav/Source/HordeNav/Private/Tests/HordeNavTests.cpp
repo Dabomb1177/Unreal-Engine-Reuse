@@ -268,6 +268,9 @@ bool FHordeNavOthersTest::RunTest(const FString& Parameters)
 	Test.Agent->SetHeld(true);
 	Controller->MoveToLocation(FVector(0, 0, 90), 5.f, false, false);
 	TestTrue(TEXT("held, it obeys Move To"), Test.Until(5, [&] { return X() < 200; }));
+	TestTrue(TEXT("and is meant to stand"), !Test.Agent->GetWantedMove(Velocity, Next, Remaining) && Remaining >= 0);
+	Test.Agent->SetInHorde(false);
+	TestTrue(TEXT("outside the horde nobody knows a way"), !Test.Agent->GetWantedMove(Velocity, Next, Remaining) && Remaining < 0);
 	return true;
 }
 
@@ -311,6 +314,27 @@ bool FHordeNavHeightTest::RunTest(const FString& Parameters)
 	Place->SetWorldLocation(FVector(300, 0, 100));
 	TestTrue(TEXT("on a crate it is in reach"), Test.Until(3, [&] { return Test.Agent->GetState() == EHordeNavState::InReach; }));
 	TestTrue(TEXT("and the time starts again"), Test.Horde->GetSecondsOutOfReach(Target) == 0.f);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FHordeNavDownedTest, "Reuse.HordeNav.DownedPlayersAreNoObstacleOncePawnsPassThem",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FHordeNavDownedTest::RunTest(const FString& Parameters)
+{
+	FHordeNavTestWorld Test;
+	Test.Horde->SetSurface({Test.Square(-1000, 1000, 40)}, {}, 35); // a corridor
+	Test.Horde->AddTarget(Test.AddRoot<USceneComponent>(FVector(900, 0, 0))->GetOwner());
+	UBoxComponent* Body = Test.AddRoot<UBoxComponent>(FVector(0, 0, 40));
+	Body->SetBoxExtent(FVector(35, 35, 40));
+	Body->SetCollisionProfileName(TEXT("BlockAll"));
+	Test.Horde->AddTarget(Body->GetOwner());
+	Test.Horde->SetTargetEnabled(Body->GetOwner(), false);
+	Test.AddZombie(FVector(-800, 0, 0));
+	const auto IsPast = [&] { return Test.Zombie->GetActorLocation().X > 100; };
+	TestFalse(TEXT("nobody walks into a solid body"), Test.Until(6, IsPast));
+	Body->SetCollisionResponseToChannel(ECC_Pawn, ECR_Ignore);
+	TestTrue(TEXT("over one that lets pawns pass they do"), Test.Until(5, IsPast));
 	return true;
 }
 

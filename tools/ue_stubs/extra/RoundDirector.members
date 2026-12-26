@@ -1,0 +1,1 @@
+AActor: const TSet<UActorComponent*>& GetComponents() const;

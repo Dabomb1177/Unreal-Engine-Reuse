@@ -1,9 +1,7 @@
 #include "MapDoctorWalkers.h"
 
 #include "AIController.h"
-#include "BrainComponent.h"
 #include "Components/CapsuleComponent.h"
-#include "Components/SkeletalMeshComponent.h"
 #include "Engine/World.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
@@ -18,8 +16,36 @@ namespace
 constexpr double ArrivalDistance = 100;
 constexpr double StuckRadius = 50;
 constexpr double StuckSeconds = 6;
-/** Many enemies play an animation before they set off. */
-constexpr double LongestEntrance = 10;
+
+/** Everything about a character class that decides where it can walk. */
+void TakeBody(ACharacter& Walker, const ACharacter& From, const reuse::mapdoctor::Body& Body)
+{
+	UCapsuleComponent& Capsule = *Walker.GetCapsuleComponent();
+	const UCapsuleComponent& FromCapsule = *From.GetCapsuleComponent();
+	Capsule.SetCapsuleSize(static_cast<float>(Body.Radius), static_cast<float>(Body.Height / 2));
+	Capsule.SetCollisionEnabled(FromCapsule.GetCollisionEnabled());
+	Capsule.SetCollisionObjectType(FromCapsule.GetCollisionObjectType());
+	Capsule.SetCollisionResponseToChannels(FromCapsule.GetCollisionResponseToChannels());
+	// Walkers do not block each other, nor what else walks about.
+	Capsule.SetCollisionResponseToChannel(ECC_Pawn, ECR_Ignore);
+	if (Capsule.GetCollisionObjectType() != ECC_WorldStatic && Capsule.GetCollisionObjectType() != ECC_WorldDynamic)
+	{
+		Capsule.SetCollisionResponseToChannel(Capsule.GetCollisionObjectType(), ECR_Ignore);
+	}
+
+	UCharacterMovementComponent& Movement = *Walker.GetCharacterMovement();
+	const UCharacterMovementComponent& FromMovement = *From.GetCharacterMovement();
+	Movement.MaxStepHeight = FromMovement.MaxStepHeight;
+	Movement.SetWalkableFloorAngle(FromMovement.GetWalkableFloorAngle());
+	Movement.MaxWalkSpeed = static_cast<float>(Body.Speed);
+	Movement.MaxAcceleration = FromMovement.MaxAcceleration;
+	Movement.GroundFriction = FromMovement.GroundFriction;
+	Movement.BrakingDecelerationWalking = FromMovement.BrakingDecelerationWalking;
+	Movement.GravityScale = FromMovement.GravityScale;
+	Movement.PerchRadiusThreshold = FromMovement.PerchRadiusThreshold;
+	Movement.PerchAdditionalHeight = FromMovement.PerchAdditionalHeight;
+	Movement.bUseFlatBaseForFloorChecks = FromMovement.bUseFlatBaseForFloorChecks;
+}
 }
 
 int32 FMapDoctorWalkers::Start(UWorld& World, UClass& CharacterClass, const reuse::mapdoctor::Survey& Survey, const std::vector<reuse::mapdoctor::NavPoly>& Nav)
@@ -28,7 +54,8 @@ int32 FMapDoctorWalkers::Start(UWorld& World, UClass& CharacterClass, const reus
 	Results.clear();
 	Links.Reset();
 	Body = Survey.Character;
-	const AAIController* Own = Cast<AAIController>(CharacterClass.GetDefaultObject<ACharacter>()->AIControllerClass.GetDefaultObject());
+	const ACharacter& Model = *CharacterClass.GetDefaultObject<ACharacter>();
+	const AAIController* Own = Cast<AAIController>(Model.AIControllerClass.GetDefaultObject());
 	Filter = Own ? Own->GetDefaultNavigationFilterClass() : nullptr;
 	for (const reuse::mapdoctor::NavPoly& Poly : Nav)
 	{
@@ -43,49 +70,23 @@ int32 FMapDoctorWalkers::Start(UWorld& World, UClass& CharacterClass, const reus
 		const reuse::mapdoctor::Route& Route = Survey.Routes[Index];
 		const FVector Feet = MapDoctor::ToUnreal(Route.From), Goal = MapDoctor::ToUnreal(Route.To);
 		const FTransform Place(FRotator(0, (Goal - Feet).Rotation().Yaw, 0), Feet + FVector(0, 0, Body.Height / 2 + 2));
-		ACharacter* Character = World.SpawnActorDeferred<ACharacter>(&CharacterClass, Place, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+		// Not one of the game's own. Whatever is on it would move it elsewhere, hold it, or free it where players will
+		// find enemies stuck: a behaviour, a horde simulation, AntiStuck. The body is all that counts here.
+		ACharacter* Character = World.SpawnActorDeferred<ACharacter>(ACharacter::StaticClass(), Place, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
 		if (!Character)
 		{
 			continue;
 		}
-		// Only the body is the game's own. Its behaviour would attack, wander or wait, so a plain controller moves
-		// it, also if the character asks for its controller itself.
-		Character->AutoPossessAI = EAutoPossessAI::Disabled;
-		Character->AIControllerClass = AAIController::StaticClass();
+		TakeBody(*Character, Model, Body);
 		Character->FinishSpawning(Place);
-		if (!IsValid(Character))
-		{
-			continue;
-		}
 		if (!Character->GetController())
 		{
 			Character->SpawnDefaultController();
 		}
-		if (UBrainComponent* Brain = Character->FindComponentByClass<UBrainComponent>())
-		{
-			Brain->StopLogic(TEXT("Map Doctor"));
-		}
 		Character->SetCanBeDamaged(false);
-		UCapsuleComponent* Capsule = Character->GetCapsuleComponent();
-		Capsule->SetCollisionResponseToChannel(ECC_Pawn, ECR_Ignore);
-		if (Capsule->GetCollisionObjectType() != ECC_WorldStatic && Capsule->GetCollisionObjectType() != ECC_WorldDynamic)
-		{
-			Capsule->SetCollisionResponseToChannel(Capsule->GetCollisionObjectType(), ECR_Ignore);
-		}
-		if (Character->GetMesh())
-		{
-			// Without this, root motion stands still where nothing is rendered.
-			Character->GetMesh()->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
-		}
-		UCharacterMovementComponent* Movement = Character->GetCharacterMovement();
-		Movement->SetAvoidanceEnabled(false);
-		if (Movement->MaxWalkSpeed <= 0)
-		{
-			Movement->MaxWalkSpeed = static_cast<float>(Body.Speed);
-		}
 		AAIController* Controller = Cast<AAIController>(Character->GetController());
 		const double Now = World.GetTimeSeconds();
-		Walking.Add({Character, Controller, Index, Feet, Feet, Goal, Now, Now, false, false,
+		Walking.Add({Character, Controller, Index, Feet, Goal, Now, Now, false,
 			reuse::mapdoctor::WalkerWatch(StuckRadius, StuckSeconds, 20 + 3 * Route.Length / Body.Speed)});
 	}
 	return Walking.Num();
@@ -126,11 +127,6 @@ bool FMapDoctorWalkers::Update(UWorld& World)
 			}
 		}
 		CrossLink(*Character, *Controller);
-		One.bSetOff |= FVector::Dist2D(One.Feet, One.Origin) > StuckRadius || Now - One.Start > LongestEntrance;
-		if (!One.bSetOff)
-		{
-			continue;
-		}
 		switch (One.Watch.Update(Now, MapDoctor::ToCore(One.Feet)))
 		{
 		case WalkerWatch::State::Stuck:

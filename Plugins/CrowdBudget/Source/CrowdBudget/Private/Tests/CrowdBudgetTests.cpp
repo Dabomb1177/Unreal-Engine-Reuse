@@ -2,6 +2,7 @@
 #include "Components/SkeletalMeshComponent.h"
 #include "CrowdBudgetComponent.h"
 #include "CrowdBudgetSubsystem.h"
+#include "CrowdBudgetTestRescuer.h"
 #include "Engine/Engine.h"
 #include "Engine/EngineBaseTypes.h"
 #include "Engine/World.h"
@@ -72,6 +73,8 @@ struct FFlyer
 		Movement = Cast<UFloatingPawnMovement>(Pawn->GetMovementComponent());
 		Movement->Deceleration = 0;
 		Movement->Velocity = FVector(100, 0, 0);
+		Rescuer = NewObject<UCrowdBudgetTestRescuer>(Pawn);
+		Rescuer->RegisterComponent();
 		Budget = AddBudget(Pawn);
 	}
 
@@ -79,6 +82,7 @@ struct FFlyer
 
 	ADefaultPawn* Pawn = nullptr;
 	UFloatingPawnMovement* Movement = nullptr;
+	UCrowdBudgetTestRescuer* Rescuer = nullptr;
 	UCrowdBudgetComponent* Budget = nullptr;
 };
 }
@@ -169,6 +173,25 @@ bool FCrowdBudgetCriticalTest::RunTest(const FString& Parameters)
 		Moves += Flyer.X() != Before;
 	}
 	TestTrue(TEXT("and really do"), Moves >= 14); // in case the engine still finishes a wait of 0.1 s
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCrowdBudgetRescueTest, "Reuse.CrowdBudget.WhoeverIsBeingFreedMovesInEveryFrame",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FCrowdBudgetRescueTest::RunTest(const FString& Parameters)
+{
+	FScopedTestWorld Test;
+	const FFlyer Flyer(Test);
+	Flyer.Budget->SetChannelOverride(ECrowdBudgetChannel::Movement, 2);
+	Test.Tick(2);
+	TestEqual(TEXT("the override is used"), Flyer.Budget->GetChannelLevel(ECrowdBudgetChannel::Movement), 2);
+	Flyer.Rescuer->bRecovering = true;
+	Test.Tick(1);
+	TestEqual(TEXT("it moves in every frame while it is being freed"), Flyer.Budget->GetChannelLevel(ECrowdBudgetChannel::Movement), 0);
+	Flyer.Rescuer->DestroyComponent();
+	Test.Tick(300);
+	TestEqual(TEXT("and no longer than that"), Flyer.Budget->GetChannelLevel(ECrowdBudgetChannel::Movement), 2);
 	return true;
 }
 

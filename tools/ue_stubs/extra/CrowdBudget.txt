@@ -4,3 +4,4 @@ GameFramework/DefaultPawn.h ADefaultPawn
 GameFramework/FloatingPawnMovement.h UFloatingPawnMovement
 GameFramework/PawnMovementComponent.h UPawnMovementComponent
 GameFramework/WorldSettings.h AWorldSettings
+UObject/UnrealType.h FProperty FBoolProperty TFieldIterator

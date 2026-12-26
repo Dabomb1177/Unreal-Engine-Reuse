@@ -581,6 +581,78 @@ TEST(StuckEnemiesAreReplacedOutOfSight)
 	EXPECT_NEAR(Close.Seconds - Before, 45, 1);
 }
 
+/** Others know why an enemy stands still: whatever steers it, and whoever frees it. */
+TEST(AnEnemyThatWaitsOrIsBeingFreedGetsMoreTime)
+{
+	Tuning T;
+	T.Budget = {1, 0, 1, 1, 1, 0};
+	/** Reason says why it stands still, for each second. Speed is how fast it moves away from the player. */
+	const auto SecondsUntilReplaced = [&](bool bSeen, double X, double Speed, const std::function<StandReason(double)>& Reason)
+	{
+		SoloMatch M(T);
+		M.D.Points().Add(PointAt(1, 3000));
+		while (M.Count(EventType::SpawnEnemy) == 0 && M.Seconds < 10) M.Run(0.1);
+		M.World.Sight = [&](PlayerId, const Vec3&) { return bSeen; };
+		double Seconds = 0;
+		for (; Seconds < 900 && M.Count(EventType::RemoveEnemy) == 0; Seconds += 0.1)
+		{
+			M.D.SetEnemyPosition(1, {X + Speed * Seconds, 0, 0});
+			M.D.SetStandReason(1, Reason(Seconds));
+			M.Run(0.1);
+		}
+		return Seconds;
+	};
+	const auto Always = [](StandReason Which) { return [Which](double) { return Which; }; };
+	for (const double X : {600.0, 3000.0}) // Close to the player, and at the end of a long queue.
+	{
+		EXPECT_NEAR(SecondsUntilReplaced(false, X, 0, Always(StandReason::Unknown)), 15, 1);
+		EXPECT(SecondsUntilReplaced(false, X, 0, Always(StandReason::Waits)) >= 170);
+		EXPECT(SecondsUntilReplaced(false, X, 0, Always(StandReason::Waits)) <= 200); // Or a round might never end.
+		EXPECT_NEAR(SecondsUntilReplaced(false, X, 0, Always(StandReason::BeingFreed)), 45, 2);
+		EXPECT_NEAR(SecondsUntilReplaced(false, X, 0, Always(StandReason::GivenUp)), 5, 1);
+	}
+	EXPECT(SecondsUntilReplaced(true, 3000, 0, Always(StandReason::Waits)) <= 600);
+
+	// The queue moves on, and it is asked to walk again. The time it has waited does not count then.
+	const auto Queue = [](double S) { return std::fmod(S, 45) < 40 ? StandReason::Waits : StandReason::Unknown; };
+	EXPECT(SecondsUntilReplaced(false, 3000, 0, Queue) >= 60);
+	// Between two attempts to free it, nobody says anything for a moment.
+	const auto Attempts = [](double S) { return S < 1 || std::fmod(S, 5) > 4 ? StandReason::Unknown : S < 26 ? StandReason::BeingFreed : StandReason::GivenUp; };
+	const double Freed = SecondsUntilReplaced(false, 3000, 0, Attempts);
+	EXPECT(Freed >= 26 && Freed <= 30);
+
+	// Walking the wrong way is no reason for patience, whatever is said about standing still.
+	EXPECT_NEAR(SecondsUntilReplaced(false, 3000, 200, Always(StandReason::Unknown)), 60, 2);
+}
+
+TEST(SignsOfOthersBecomeAReason)
+{
+	EnemySigns Signs;
+	EXPECT(ReasonFrom(Signs) == StandReason::Unknown);
+	Signs.bSteered = true;
+	EXPECT(ReasonFrom(Signs) == StandReason::Waits);
+	Signs.Remaining = -1; // There is no way to anybody.
+	EXPECT(ReasonFrom(Signs) == StandReason::Unknown);
+	Signs.Remaining = 500;
+	Signs.bWantsToMove = true;
+	EXPECT(ReasonFrom(Signs) == StandReason::Unknown);
+	Signs.bWatched = true; // Whoever would free it sees nothing wrong. It has more time to find out.
+	EXPECT(ReasonFrom(Signs) == StandReason::BeingFreed);
+	Signs.bGivenUp = true;
+	EXPECT(ReasonFrom(Signs) == StandReason::GivenUp);
+	Signs.bWantsToMove = false; // Nobody asks it to move any more, so having given up means nothing.
+	EXPECT(ReasonFrom(Signs) == StandReason::Waits);
+	Signs.bBeingFreed = true;
+	EXPECT(ReasonFrom(Signs) == StandReason::BeingFreed);
+	Signs = {};
+	Signs.bWatched = true; // Nothing says that it should move.
+	EXPECT(ReasonFrom(Signs) == StandReason::Unknown);
+	Signs.bQueued = true; // It follows a path, and others are in front of it.
+	EXPECT(ReasonFrom(Signs) == StandReason::Waits);
+	Signs.bGivenUp = true;
+	EXPECT(ReasonFrom(Signs) == StandReason::GivenUp);
+}
+
 /** An enemy that is stuck in plain view is looked at once a second, not at every update. */
 TEST(LookingAtStuckEnemiesIsCheap)
 {

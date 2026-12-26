@@ -9,7 +9,10 @@ class ACharacter;
 class UNavigationQueryFilter;
 class UWorld;
 
-/** Characters that travel the routes of a survey with ordinary pathfinding. Used by UMapDoctorSubsystem. */
+/**
+ * Plain characters with the body of the game's own that travel the routes of a survey with ordinary pathfinding.
+ * Used by UMapDoctorSubsystem.
+ */
 class FMapDoctorWalkers
 {
 public:
@@ -29,9 +32,9 @@ private:
 		TWeakObjectPtr<ACharacter> Character;
 		TWeakObjectPtr<AAIController> Controller;
 		int32 Route = 0;
-		FVector Origin, Feet, Goal;
+		FVector Feet, Goal;
 		double Start = 0, NextTry = 0;
-		bool bSetOff = false, bNoPath = false;
+		bool bNoPath = false;
 		reuse::mapdoctor::WalkerWatch Watch;
 	};
 
