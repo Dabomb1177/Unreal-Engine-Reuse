@@ -1,7 +1,7 @@
 {
 	"name": "TacticalAI",
-	"summary": "Enemies that plan, share what they know, fight as a squad and read cover and flank routes from any map.",
-	"multiplayer": "TODO: say what the server owns, what clients may ask for, and what they see",
-	"tags": [],
+	"summary": "Add one component to an AI character: it sees, hears, plans, takes cover, flanks, suppresses and falls back with its squad on any map with a navmesh, acts only on what it knows, and explains every decision. Presets for soldiers, brutes and stalkers; the game carries out shots and blows through one event.",
+	"multiplayer": "The server owns all knowledge, plans and orders. Clients ask for nothing. Every client sees normal character movement, a small replicated state (fighting, role, verb) that late joiners get as well, and callouts such as 'flanking left' by unreliable multicast.",
+	"tags": ["ai", "enemy", "boss", "squad", "tactics", "cover", "flanking", "suppression", "goap", "planner", "utility ai", "perception", "hearing", "attack tokens", "melee", "shooter", "zombies", "callouts", "adaptive difficulty", "server authority"],
 	"requires": []
 }

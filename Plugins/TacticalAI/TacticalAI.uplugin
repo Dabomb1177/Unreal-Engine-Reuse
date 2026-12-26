@@ -3,7 +3,7 @@
 	"Version": 1,
 	"VersionName": "0.1.0",
 	"FriendlyName": "TacticalAI",
-	"Description": "Enemies that plan, share what they know, fight as a squad and read cover and flank routes from any map.",
+	"Description": "Add one component to an AI character: it sees, hears, plans, takes cover, flanks, suppresses and falls back with its squad on any map with a navmesh, acts only on what it knows, and explains every decision. Presets for soldiers, brutes and stalkers; the game carries out shots and blows through one event.",
 	"Category": "Reuse",
 	"CanContainContent": true,
 	"Modules": [

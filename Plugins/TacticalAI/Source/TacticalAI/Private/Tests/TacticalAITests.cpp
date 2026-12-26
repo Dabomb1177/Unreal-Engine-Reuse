@@ -1,15 +1,19 @@
-#include "TacticalAIComponent.h"
-
 #include "Engine/Engine.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
+#include "GameFramework/Character.h"
+#include "GameFramework/DamageType.h"
 #include "Misc/AutomationTest.h"
+#include "TacticalAIComponent.h"
+#include "TacticalAISubsystem.h"
+#include "TacticalAITestListener.h"
+#include "TacticalArchetype.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
 namespace
 {
-/** An empty game world that lasts for one test. */
+/** An empty game world without a navmesh that lasts for one test. */
 struct FScopedTestWorld
 {
 	FScopedTestWorld()
@@ -26,43 +30,202 @@ struct FScopedTestWorld
 		World->DestroyWorld(false);
 	}
 
+	ACharacter* Spawn(double X)
+	{
+		FActorSpawnParameters Always;
+		Always.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		return World->SpawnActor<ACharacter>(ACharacter::StaticClass(), FVector(X, 0., 0.), FRotator::ZeroRotator, Always);
+	}
+
+	UTacticalAIComponent* Agent(double X, ENetRole Role = ROLE_Authority)
+	{
+		ACharacter* Character = Spawn(X);
+		Character->SetRole(Role);
+		UTacticalAIComponent* Component = NewObject<UTacticalAIComponent>(Character);
+		Component->RegisterComponent();
+		Character->DispatchBeginPlay(); // without a game mode nobody else does
+		return Component;
+	}
+
+	void Run(float Seconds)
+	{
+		for (float Passed = 0.f; Passed < Seconds; Passed += 0.05f)
+		{
+			World->Tick(LEVELTICK_All, 0.05f);
+		}
+	}
+
 	UWorld* World = nullptr;
 };
-
-UTacticalAIComponent* AddComponent(UWorld* World)
-{
-	AActor* Actor = World->SpawnActor<AActor>();
-	UTacticalAIComponent* Component = NewObject<UTacticalAIComponent>(Actor);
-	Component->RegisterComponent();
-	return Component;
-}
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTacticalAIServerSetsValueTest, "Reuse.TacticalAI.ServerSetsValue",
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTacticalAIPresetsWorkTest, "Reuse.TacticalAI.PresetsHaveNoProblems",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
 
-bool FTacticalAIServerSetsValueTest::RunTest(const FString& Parameters)
+bool FTacticalAIPresetsWorkTest::RunTest(const FString& Parameters)
 {
-	FScopedTestWorld Test;
-	UTacticalAIComponent* Component = AddComponent(Test.World);
-
-	TestTrue(TEXT("the component replicates"), Component->GetIsReplicated());
-	TestTrue(TEXT("the server may set the value"), Component->SetValue(5));
-	TestEqual(TEXT("the value changed"), Component->GetValue(), 5);
+	for (const UTacticalArchetype* Each : {GetDefault<UTacticalArchetype>(), static_cast<const UTacticalArchetype*>(GetDefault<UTacticalBrute>()),
+		static_cast<const UTacticalArchetype*>(GetDefault<UTacticalStalker>())})
+	{
+		TMap<FName, int32> Facts;
+		TArray<FString> Problems;
+		Each->ToCore(Facts, Problems);
+		TestEqual(*FString::Printf(TEXT("problems of %s"), *Each->GetName()), Problems.Num(), 0);
+		TestEqual(TEXT("facts of the game"), Facts.Num(), 0);
+	}
+	TestTrue(TEXT("a soldier has a gun"), GetDefault<UTacticalArchetype>()->bHasGun);
+	TestFalse(TEXT("a brute has none"), GetDefault<UTacticalBrute>()->bHasGun);
 	return true;
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTacticalAIClientCannotSetValueTest, "Reuse.TacticalAI.ClientCannotSetValue",
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTacticalAIAssetNamesTest, "Reuse.TacticalAI.AssetsAreReadByName",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
 
-bool FTacticalAIClientCannotSetValueTest::RunTest(const FString& Parameters)
+bool FTacticalAIAssetNamesTest::RunTest(const FString& Parameters)
+{
+	UTacticalArchetype* Asset = NewObject<UTacticalArchetype>(GetTransientPackage(), TEXT("Shielded"));
+	FTacticalAction Raise;
+	Raise.Name = TEXT("RaiseShield");
+	Raise.Needs = {TEXT("TargetKnown"), TEXT("!ShieldBroken")};
+	Raise.Gives = {TEXT("ShieldUp")};
+	FTacticalTerm& Term = Raise.CostTerms.AddDefaulted_GetRef();
+	Term.Input = TEXT("Danger");
+	Term.Weight = 1.f;
+	Asset->Actions.Add(Raise);
+	FTacticalGoal Protect;
+	Protect.Name = TEXT("Protect");
+	Protect.Wants = {TEXT("ShieldUp")};
+	Asset->Goals.Add(Protect);
+
+	TMap<FName, int32> Facts;
+	TArray<FString> Problems;
+	Asset->ToCore(Facts, Problems);
+	TestEqual(TEXT("problems"), Problems.Num(), 0);
+	TestTrue(TEXT("knows both facts of the game"), Facts.Contains(TEXT("ShieldBroken")) && Facts.Contains(TEXT("ShieldUp")) && Facts.Num() == 2);
+
+	Asset->Without.Add(TEXT("Relode"));
+	Asset->Actions[0].CostTerms[0].Input = TEXT("Dangr");
+	Asset->Goals[0].Wants = {TEXT("NothingGivesThis")};
+	Asset->ToCore(Facts, Problems);
+	TestEqual(TEXT("each mistake is reported"), Problems.Num(), 3);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTacticalAISeesAndShootsTest, "Reuse.TacticalAI.SeesATargetAndAsksToFire",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FTacticalAISeesAndShootsTest::RunTest(const FString& Parameters)
 {
 	FScopedTestWorld Test;
-	UTacticalAIComponent* Component = AddComponent(Test.World);
-	Component->GetOwner()->SetRole(ROLE_SimulatedProxy);
+	UTacticalAIComponent* Agent = Test.Agent(0.);
+	UTacticalAISubsystem* Subsystem = UTacticalAISubsystem::Get(Test.World);
+	UTacticalAITestListener* Listener = NewObject<UTacticalAITestListener>();
+	Agent->OnOrder.AddDynamic(Listener, &UTacticalAITestListener::HandleOrder);
+	Agent->OnStateChanged.AddDynamic(Listener, &UTacticalAITestListener::HandleState);
+	Agent->OnCallout.AddDynamic(Listener, &UTacticalAITestListener::HandleCallout);
+	TestTrue(TEXT("joined by itself"), Agent->IsInFight());
+	Test.Run(1.f);
+	TestFalse(TEXT("nothing to do without a target"), Agent->GetOrder().bActive);
 
-	TestFalse(TEXT("a client may not set the value"), Component->SetValue(5));
-	TestEqual(TEXT("the value did not change"), Component->GetValue(), 0);
+	ACharacter* Target = Test.Spawn(900.);
+	TestTrue(TEXT("target added"), Subsystem->AddTarget(Target));
+	Test.Run(3.f);
+	TestTrue(TEXT("may fire"), Agent->GetOrder().bMayFire);
+	TestTrue(TEXT("at the target"), Agent->GetOrder().Target == Target);
+	TestTrue(TEXT("aims at its body"), FVector::Distance(Agent->GetOrder().AimAt, Target->GetActorLocation()) < 100.);
+	TestTrue(TEXT("the state says so"), Agent->GetState().bFighting);
+	TestTrue(TEXT("the game was told"), Listener->Orders > 0 && Listener->States > 0 && Listener->Callouts > 0);
+	TestFalse(TEXT("a late answer is refused"), Agent->FinishAction(Agent->GetOrder().Serial + 1, true));
+
+	TestTrue(TEXT("target removed"), Subsystem->RemoveTarget(Target, false));
+	TestTrue(TEXT("no order names it any more"), [&] { Test.Run(0.2f); return Agent->GetOrder().Target != Target; }());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTacticalAIBehindTest, "Reuse.TacticalAI.OnlyTheHitTellsOfATargetBehind",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FTacticalAIBehindTest::RunTest(const FString& Parameters)
+{
+	FScopedTestWorld Test;
+	UTacticalAIComponent* Agent = Test.Agent(0.);
+	ACharacter* Target = Test.Spawn(-3000.); // agents face +X
+	UTacticalAISubsystem::Get(Test.World)->AddTarget(Target);
+	Test.Run(2.f);
+	TestFalse(TEXT("does not know who is behind it"), Agent->GetOrder().bActive);
+	// What Apply Damage raises. It cannot be used itself, because pawns take none without a game mode.
+	Agent->GetOwner()->OnTakeAnyDamage.Broadcast(Agent->GetOwner(), 20.f, GetDefault<UDamageType>(), nullptr, Target);
+	Test.Run(1.f);
+	TestTrue(TEXT("a hit gives the shooter away"), Agent->Explain().Contains(TEXT("was hit")));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTacticalAINoiseTest, "Reuse.TacticalAI.HearsShotsAndMakeNoise",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FTacticalAINoiseTest::RunTest(const FString& Parameters)
+{
+	FScopedTestWorld Test;
+	UTacticalAISubsystem* Subsystem = UTacticalAISubsystem::Get(Test.World);
+	UTacticalAIComponent* One = Test.Agent(0.);
+	ACharacter* Target = Test.Spawn(-1500.);
+	TestFalse(TEXT("nobody we fight"), Subsystem->ReportNoise(Target, Target->GetActorLocation(), 9000.f));
+	Subsystem->AddTarget(Target);
+	Test.Run(0.5f);
+	TestFalse(TEXT("quiet so far"), One->Explain().Contains(TEXT("learned")));
+	Target->MakeNoise(1.f, Target, Target->GetActorLocation(), 9000.f);
+	Test.Run(0.5f);
+	TestTrue(TEXT("heard Make Noise"), One->Explain().Contains(TEXT("learned")));
+
+	UTacticalAIComponent* Two = Test.Agent(200.);
+	TestTrue(TEXT("shot reported"), Subsystem->ReportShot(Target, Target->GetActorLocation(), FVector(5000., 0., 0.)));
+	Test.Run(0.5f);
+	TestTrue(TEXT("heard the shot"), Two->Explain().Contains(TEXT("learned")));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTacticalAIDeathTest, "Reuse.TacticalAI.LeavesWhenDeadOrDestroyed",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FTacticalAIDeathTest::RunTest(const FString& Parameters)
+{
+	FScopedTestWorld Test;
+	UTacticalAISubsystem* Subsystem = UTacticalAISubsystem::Get(Test.World);
+	UTacticalAIComponent* Dies = Test.Agent(0.);
+	UTacticalAIComponent* Vanishes = Test.Agent(300.);
+	UTacticalAIComponent* Lives = Test.Agent(600.);
+	TestEqual(TEXT("all three joined"), Subsystem->GetAgentCount(), 3);
+	TestFalse(TEXT("nobody joins twice"), Lives->Join());
+	Dies->Status.Health = 0.f;
+	Vanishes->GetOwner()->Destroy();
+	Test.Run(0.2f);
+	TestEqual(TEXT("one is left"), Subsystem->GetAgentCount(), 1);
+	TestFalse(TEXT("the dead one knows"), Dies->IsInFight());
+	Dies->Status.Health = 1.f;
+	TestTrue(TEXT("a character from a pool may return"), Dies->Join());
+
+	// A game that destroys the character while it is told what to do.
+	UTacticalAITestListener* Listener = NewObject<UTacticalAITestListener>();
+	Listener->bDestroys = true;
+	Lives->OnOrder.AddDynamic(Listener, &UTacticalAITestListener::HandleOrder);
+	Subsystem->AddTarget(Test.Spawn(1500.));
+	Test.Run(3.f);
+	TestEqual(TEXT("it is gone and the other one goes on"), Subsystem->GetAgentCount(), 1);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTacticalAIClientTest, "Reuse.TacticalAI.ClientsDecideNothing",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FTacticalAIClientTest::RunTest(const FString& Parameters)
+{
+	FScopedTestWorld Test;
+	UTacticalAIComponent* Agent = Test.Agent(0., ROLE_SimulatedProxy);
+	TestTrue(TEXT("the component replicates"), Agent->GetIsReplicated());
+	TestFalse(TEXT("does not join by itself"), Agent->IsInFight());
+	TestFalse(TEXT("may not join"), Agent->Join());
+	TestFalse(TEXT("may not finish anything"), Agent->FinishAction(0, true));
+	TestFalse(TEXT("may not report hits"), Agent->ReportHit(1.f, nullptr));
 	return true;
 }
 

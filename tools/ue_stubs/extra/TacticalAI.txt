@@ -1,0 +1,2 @@
+# One header a line, then the types that need it.
+Perception/AISense_Hearing.h UAISense_Hearing

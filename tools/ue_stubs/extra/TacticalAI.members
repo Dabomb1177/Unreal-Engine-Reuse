@@ -1,0 +1,6 @@
+// Members the plugin uses that the shared stand-ins lack, one class a line. Parameter names say what they mean.
+FCollisionResponseParams: struct FCollisionResponseContainer { bool SetResponse(ECollisionChannel Channel, ECollisionResponse NewResponse); } CollisionResponse;
+FPathFindingQuery: double CostLimit;
+AActor: void DispatchBeginPlay(bool bFromLevelStreaming = false); using FMakeNoiseDelegateStub = TStubDelegate<void, AActor*, float, class APawn*, const FVector&, float, FName>; static void SetMakeNoiseDelegate(const FMakeNoiseDelegateStub& NewDelegate); static void MakeNoiseImpl(AActor* NoiseMaker, float Loudness, class APawn* NoiseInstigator, const FVector& NoiseLocation, float MaxRange, FName Tag); void MakeNoise(float Loudness = 1.f, class APawn* NoiseInstigator = nullptr, FVector NoiseLocation = FVector(), float MaxRange = 0.f, FName Tag = NAME_None); float GetSimpleCollisionHalfHeight() const;
+ACharacter: virtual void Crouch(bool bClientSimulation = false); virtual void UnCrouch(bool bClientSimulation = false);
+UBrainComponent: virtual bool IsRunning() const;
