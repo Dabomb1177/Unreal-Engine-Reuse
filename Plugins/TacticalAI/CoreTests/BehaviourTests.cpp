@@ -16,59 +16,189 @@ const std::string& ActionOf(const Stage& Scene, AgentId Who)
 bool Contains(const std::string& Text, const char* Part) { return Text.find(Part) != std::string::npos; }
 }
 
-TEST(FlankersStrikeTogether)
+namespace
 {
-	int Assaults = 0;
-	int Together = 0;
-	for (std::uint64_t Seed = 0; Seed < (Sanitized ? 4 : 24); ++Seed)
+enum class Trouble { None, Killed, Blocked, Slow, OutOfEarshot, LeaderKilled };
+
+struct Raid
+{
+	double Decided = Never;   // on going around the enemy
+	double Launched = Never;  // the signal
+	bool bUnheard = false;    // the first flanker was too far away to hear it
+	double LongestWait = 0.0; // of any member, for the signal
+	double LongestPromise = 0.0; // how long a flanker would wait for it at most
+	std::vector<double> Strikes; // when each flanker who was alive and able at the signal could shoot
+	bool bAllStruck = true;
+};
+
+/** Five soldiers against four enemies who stay behind cover. Something may happen to the first flanker. */
+Raid RaidWith(Trouble What, Style Look, std::uint64_t Seed)
+{
+	Raid Result;
+	Stage Scene(Arena::Generate(Look, Seed));
+	Random Dice(Seed);
+	Archetype Soldier = Archetype::Soldier();
+	Soldier.bRadio = What != Trouble::OutOfEarshot;
+	Soldier.VoiceRange = What == Trouble::OutOfEarshot ? 900.0 : Soldier.VoiceRange;
+	for (int Try = 0; Try < 300 && Scene.Inputs.size() < 5; ++Try)
 	{
-		// Three enemies who stay behind cover, and a squad that knows it.
-		Stage Scene(Arena::Generate(300 + Seed));
-		Random Dice(Seed);
-		Archetype Soldier = Archetype::Soldier();
-		Soldier.bRadio = true;
-		int Placed = 0;
-		for (int Y = 9; Placed < 5; ++Y)
+		const int X = 1 + Dice.Below(4), Y = Scene.Ground.Height / 2 - 6 + Dice.Below(12);
+		if (Scene.Ground.IsFree(X, Y)) { Scene.Add(X, Y, {1.0, 0.0, 0.0}, Soldier); }
+	}
+	const TacticalMap& Map = Scene.Side.Map();
+	Vec3 Den;
+	for (int Slot = 0; Slot < Map.All().Slots() && Den == Vec3{} && Scene.Inputs.size() == 5; ++Slot)
+	{
+		const MapNode& Node = *Map.All().At(Slot);
+		Den = Node.Position.X > 18 * Cell && Node.Position.X < 28 * Cell && Node.Position.Z < 100.0
+			&& Map.CoverFrom(Node, Scene.Inputs[0].second.Position) > 0.7 ? Node.Position : Den;
+	}
+	if (Den == Vec3{}) { return Result; }
+	for (EnemyId Foe = 0; Foe < 4; ++Foe)
+	{
+		Scene.Side.SetEnemy(Foe, {Map.Find(Map.Nearest(Den + Vec3{0.0, 300.0 * (Foe - 1), 0.0}, 600.0))->Position, {}, 180.0});
+	}
+	Scene.Side.SetExpectedEnemies(4);
+	const auto Start = Scene.Inputs;
+	AgentId Victim = NoId;
+	double Struck = 0.0; // when the victim was given its task
+	std::array<double, 5> Waits{};
+	std::array<double, 5> Strikes{};
+	std::array<bool, 5> bFlanks{};
+	for (int Step = 0; Step < (Result.Decided == Never ? 150 : 600) && (Result.Launched == Never || Scene.Time - Result.Launched < (Result.bUnheard ? 20.0 : 8.0)); ++Step)
+	{
+		if (Step % 40 == 0) { Scene.Side.ReportNoise(Step / 40 % 4, Den, 6000.0); }
+		const auto Before = Scene.Inputs;
+		Scene.Run(0.1, true);
+		AgentId Leader = NoId;
+		for (const auto& [Id, Input] : Scene.Inputs) { Leader = Scene.Side.View(Id).bLeader ? Id : Leader; }
+		const bool bGo = CountOf(Scene.Side.TakeCallouts(), CalloutKind::Go) > 0 && Result.Launched == Never && Result.Decided != Never;
+		Result.Launched = bGo ? Scene.Time : Result.Launched;
+		const bool bAssault = Leader != NoId && Scene.Side.View(Leader).SquadTactic == Tactic::Assault;
+		if (Result.Launched == Never) { Result.Decided = !bAssault ? Never : Result.Decided == Never ? Scene.Time : Result.Decided; }
+		for (std::size_t I = 0; I < 5; ++I)
 		{
-			if (Scene.Ground.IsFree(3, Y)) { Scene.Add(3, Y, {1.0, 0.0, 0.0}, Soldier); ++Placed; }
-		}
-		NodeId Behind = NoId;
-		const TacticalMap& Map = Scene.Side.Map();
-		for (int Slot = 0; Slot < Map.All().Slots() && Behind == NoId; ++Slot)
-		{
-			const MapNode& Node = *Map.All().At(Slot);
-			Behind = Node.Position.X > 20 * Cell && Node.Position.X < 26 * Cell && Node.Position.Y > 8 * Cell && Node.Position.Y < 20 * Cell
-				&& Map.CoverFrom(Node, Arena::At(3, 13)) > 0.7 ? Map.All().IdAt(Slot) : NoId;
-		}
-		if (Behind == NoId) { continue; }
-		const Vec3 Den = Map.Find(Behind)->Position;
-		for (EnemyId Foe = 0; Foe < 3; ++Foe)
-		{
-			Scene.Side.SetEnemy(Foe, {Map.Find(Map.Nearest(Den + Vec3{0.0, 300.0 * (Foe - 1), 0.0}, 600.0))->Position, {}, 180.0});
-		}
-		std::vector<double> Arrivals;
-		std::vector<AgentId> Arrived;
-		for (int Step = 0; Step < 500 && Scene.Side.View(Scene.Inputs[0].first).SquadTactic != Tactic::Push; ++Step)
-		{
-			if (Step % 40 == 0) { Scene.Side.ReportNoise(Step / 40 % 3, Den, 6000.0); }
-			Scene.Run(0.1, true);
-			for (const auto& [Id, Input] : Scene.Inputs)
+			const AgentId Id = Scene.Inputs[I].first;
+			const AgentView Now = Scene.Side.View(Id);
+			if (!Now.Task) { continue; }
+			const bool bFlanker = Now.Task->Task == Role::Flank;
+			if (bFlanker && Victim == NoId && Id != Leader) { Victim = Id; Struck = Scene.Time; }
+			bFlanks[I] = bFlanks[I] || (bGo && bFlanker && !(Id == Victim && What == Trouble::Blocked));
+			const bool bOnFlank = (Now.Facts >> int(Fact::OnFlank)) & 1;
+			if (Result.Launched != Never && !(Strikes[I] > 0.0) && (Now.Current->bMayFire || bOnFlank)) { Strikes[I] = Scene.Time; }
+			const bool bWaits = ActionOf(Scene, Id) == "Flank" && !Now.Current->bMove && Now.Task->GoAt > Scene.Time;
+			Waits[I] = bWaits ? Waits[I] + 0.1 : 0.0;
+			Result.LongestPromise = std::max(Result.LongestPromise, Now.Task->GoAt - Scene.Time);
+			Result.LongestWait = std::max(Result.LongestWait, Waits[I]);
+			if (Id == Victim && What == Trouble::OutOfEarshot && Waits[I] > 0.45 && Result.Launched == Never)
 			{
-				const AgentView View = Scene.Side.View(Id);
-				if (View.Task->Task == Role::Flank && (View.Facts >> int(Fact::OnFlank)) & 1 && std::find(Arrived.begin(), Arrived.end(), Id) == Arrived.end())
-				{
-					Arrived.push_back(Id);
-					Arrivals.push_back(Scene.Time);
-				}
+				// The others go back to where they came from and stay there.
+				bool bFar = true;
+				for (std::size_t J = 0; J < 5; ++J) { bFar &= J == I || Distance(Start[J].second.Position, Scene.Inputs[I].second.Position) > Soldier.VoiceRange; }
+				Result.bUnheard |= bFar;
+			}
+			if (Result.bUnheard && Id != Victim)
+			{
+				Scene.Inputs[I].second.Position = Start[I].second.Position;
+				Scene.Side.SetAgent(Id, Scene.Inputs[I].second);
+			}
+			if (Id == Victim && Scene.Time - Struck > 1.0 && (What == Trouble::Blocked || What == Trouble::Slow))
+			{
+				Vec3& Position = Scene.Inputs[I].second.Position;
+				Position = Before[I].second.Position + (Position - Before[I].second.Position) * (What == Trouble::Slow ? 0.35 : 0.0);
+				Scene.Side.SetAgent(Id, Scene.Inputs[I].second);
 			}
 		}
-		if (Arrivals.size() < 2) { continue; }
-		++Assaults;
-		Together += Arrivals[1] - Arrivals[0] < 2.5;
+		if (Victim != NoId && Scene.Time - Struck > 1.0 && Result.Launched == Never)
+		{
+			if (What == Trouble::Killed) { Scene.Side.RemoveAgent(Victim, true); }
+			if (What == Trouble::LeaderKilled && Victim >= 0) { Scene.Side.RemoveAgent(Leader, true); Struck = Infinite; }
+		}
 	}
-	std::printf("%d of %d flank attacks arrived together\n", Together, Assaults);
-	EXPECT(Assaults >= (Sanitized ? 1 : 6));
-	EXPECT(Together >= 0.7 * Assaults);
+	for (std::size_t I = 0; I < 5; ++I)
+	{
+		if (bFlanks[I] && Scene.Side.GetOrder(Scene.Inputs[I].first))
+		{
+			Result.bAllStruck &= Strikes[I] > 0.0;
+			if (Strikes[I] > 0.0) { Result.Strikes.push_back(Strikes[I]); }
+		}
+	}
+	std::sort(Result.Strikes.begin(), Result.Strikes.end());
+	return Result;
+}
+}
+
+TEST(FlankersStrikeTogether)
+{
+	std::vector<Raid> Raids(Sanitized ? 24 : 120);
+	ForEachInParallel(int(Raids.size()), [&](int I) { Raids[std::size_t(I)] = RaidWith(Trouble::None, Style(I % int(Style::Count)), 720000 + std::uint64_t(I)); });
+	int Pairs = 0;
+	int Together = 0;
+	for (const Raid& Each : Raids)
+	{
+		Pairs += Each.Strikes.size() >= 2;
+		Together += Each.Strikes.size() >= 2 && Each.Strikes.back() - Each.Strikes.front() < 2.5;
+	}
+	std::printf("%d of %d flank attacks struck together\n", Together, Pairs);
+	EXPECT(Pairs >= (Sanitized ? 1 : 20));
+	EXPECT(Together >= 0.7 * Pairs);
+}
+
+TEST(NobodyWaitsForeverForThoseWhoDoNotCome)
+{
+	const Trouble Kinds[] = {Trouble::Killed, Trouble::Blocked, Trouble::Slow, Trouble::OutOfEarshot, Trouble::LeaderKilled};
+	std::vector<Raid> Raids(Sanitized ? 20 : 180);
+	ForEachInParallel(int(Raids.size()), [&](int I) { Raids[std::size_t(I)] = RaidWith(Kinds[I % 5], Style(I / 5 % int(Style::Count)), 730000 + std::uint64_t(I / 5)); });
+	for (std::size_t Kind = 0; Kind < 5; ++Kind)
+	{
+		int Launched = 0;
+		int Unheard = 0;
+		double LongestDelay = 0.0;
+		double LongestWait = 0.0;
+		double LongestPromise = 0.0;
+		for (std::size_t I = Kind; I < Raids.size(); I += 5)
+		{
+			const Raid& Each = Raids[I];
+			LongestWait = std::max(LongestWait, Each.LongestWait);
+			LongestPromise = std::max(LongestPromise, Each.LongestPromise);
+			Unheard += Each.bUnheard;
+			if (Each.Launched == Never) { continue; }
+			++Launched;
+			LongestDelay = std::max(LongestDelay, Each.Launched - Each.Decided);
+		}
+		constexpr const char* Names[] = {"killed", "blocked", "slow", "out of earshot", "leader killed"};
+		std::printf("flanker %s: %d attacks launched (%d signals not heard), %.1f s after the decision or sooner; longest wait %.1f s\n",
+			Names[Kind], Launched, Unheard, LongestDelay, LongestWait);
+		EXPECT(Launched >= (Sanitized ? 0 : 4));
+		EXPECT(LongestDelay < 16.0);
+		EXPECT(LongestWait < 17.0 && LongestPromise < 17.0);
+		if (Kinds[Kind] == Trouble::OutOfEarshot && !Sanitized) { EXPECT(Unheard >= 2 && LongestWait > 5.0); }
+	}
+}
+
+TEST(TheLastEnemyStandingIsRushed)
+{
+	// Four came and three have fallen before everyone's eyes: there is nobody left to be careful about.
+	Stage Scene({
+		"##############################",
+		"#............................#",
+		"#............................#",
+		"#............................#",
+		"#...................#........#",
+		"#...................#........#",
+		"#............................#",
+		"#............................#",
+		"#............................#",
+		"##############################"});
+	for (int I = 0; I < 5; ++I) { Scene.Add(3, 2 + I); }
+	Scene.Side.SetExpectedEnemies(4);
+	for (EnemyId Foe = 0; Foe < 4; ++Foe) { Scene.Enemy(Foe, 16, 2 + Foe); }
+	Scene.Run(3.0);
+	EXPECT(Scene.Side.View(Scene.Inputs[0].first).SquadTactic != Tactic::Push);
+	for (EnemyId Foe = 0; Foe < 3; ++Foe) { Scene.Side.RemoveEnemy(Foe, true); }
+	Scene.Enemy(3, 21, 4);
+	Scene.Run(3.0);
+	EXPECT_EQ(int(Scene.Side.View(Scene.Inputs[0].first).SquadTactic), int(Tactic::Push));
 }
 
 TEST(OnlySoManyBrutesStrikeAtOnceAndEveryoneGetsATurn)
@@ -139,6 +269,52 @@ TEST(FailedActionsLeadToOtherPlansAndLateAnswersAreIgnored)
 	Scene.Run(0.1);
 	EXPECT(Scene.Side.GetOrder(Me)->Do != Verb::Reload);
 	EXPECT(Contains(Scene.Side.Explain(Me), "could not do Reload"));
+}
+
+TEST(AGoalThatCannotBeReachedInterruptsNothing)
+{
+	Archetype Dreamer = Archetype::Soldier();
+	const int Key = FirstCustomFact, Open = FirstCustomFact + 1;
+	Dreamer.Rules.Actions.push_back({"Unlock", Condition().With(Key), Condition().With(Open), 1.0, {}, Spot::Here, Verb::Custom, 0.0, 5.0, 1.0});
+	Dreamer.Rules.Goals.push_back({"Dream", Condition().With(Open), 5.0, {}, {}, 0.0});
+	EXPECT(Dreamer.Rules.Problems().empty());
+	Stage Scene(std::vector<std::string>(5, std::string(24, '.')));
+	const AgentId Me = Scene.Add(3, 2, {1.0, 0.0, 0.0}, Dreamer);
+	Scene.Enemy(0, 12, 2);
+	Scene.Inputs[0].second.Ammo = 0.0;
+	Scene.Side.SetAgent(Me, Scene.Inputs[0].second);
+	for (int I = 0; I < 100 && Scene.Side.GetOrder(Me)->Do != Verb::Reload; ++I) { Scene.Run(0.1, true); }
+	const Order Begun = *Scene.Side.GetOrder(Me);
+	EXPECT(Begun.Do == Verb::Reload);
+	for (int I = 0; I < 25; ++I)
+	{
+		Scene.Run(0.1);
+		EXPECT_EQ(Scene.Side.GetOrder(Me)->Serial, Begun.Serial); // the game would reload once more
+	}
+	EXPECT(Scene.Side.FinishAction(Me, Begun.Serial, true));
+	// As soon as it can be reached, it counts.
+	Scene.Side.SetFact(Me, Key, true);
+	Scene.Run(2.0);
+	EXPECT(ActionOf(Scene, Me) == "Unlock");
+}
+
+TEST(AGameThatNeverAnswersIsNoticed)
+{
+	for (const bool bAnswers : {false, true})
+	{
+		Stage Scene(std::vector<std::string>(5, std::string(24, '.')));
+		const AgentId Me = Scene.Add(3, 2, {1.0, 0.0, 0.0}, Archetype::Brute());
+		Scene.Enemy(0, 4, 2);
+		int Most = 0;
+		for (int I = 0; I < 400; ++I)
+		{
+			Scene.Run(0.1);
+			const Order& Now = *Scene.Side.GetOrder(Me);
+			if (bAnswers && Now.Do == Verb::Melee && I % 10 == 0) { Scene.Side.FinishAction(Me, Now.Serial, I % 20 == 0); }
+			Most = std::max(Most, Scene.Side.View(Me).Unanswered);
+		}
+		EXPECT(bAnswers ? Most == 0 : Most >= 3);
+	}
 }
 
 TEST(TheGameCanAddItsOwnActionsAndGoals)
@@ -255,6 +431,76 @@ TEST(UnknownGroundIsNoExcuse)
 	}
 }
 
+TEST(WhoeverIsBeingFreedKeepsItsPlan)
+{
+	for (const bool bHelped : {false, true})
+	{
+		Stage Scene({"....................", "....................", "...................."});
+		const AgentId Brute = Scene.Add(1, 1, {1.0, 0.0, 0.0}, Archetype::Brute());
+		Scene.Enemy(0, 18, 1);
+		Scene.Run(2.0);
+		const Order Before = *Scene.Side.GetOrder(Brute);
+		EXPECT(Before.bMove);
+		Scene.Inputs[0].second.bMovedByOthers = bHelped;
+		Scene.Side.SetAgent(Brute, Scene.Inputs[0].second);
+		int Without = 0;
+		for (int I = 0; I < 80; ++I)
+		{
+			Scene.Run(0.1); // caught on something, it does not come any closer
+			Without += !Scene.Side.GetOrder(Brute)->bMove || Scene.Side.GetOrder(Brute)->Serial != Before.Serial;
+		}
+		EXPECT((Without > 0) == !bHelped); // on its own it tries something else
+		// Once it is free and left alone, being stuck counts again.
+		Scene.Inputs[0].second.bMovedByOthers = false;
+		Scene.Side.SetAgent(Brute, Scene.Inputs[0].second);
+		const std::uint32_t Serial = Scene.Side.GetOrder(Brute)->Serial;
+		Scene.Run(8.0);
+		EXPECT(Scene.Side.GetOrder(Brute)->Serial != Serial);
+	}
+}
+
+TEST(TheWayThatIsLeftIsKnownUnlessTheMapKnowsNone)
+{
+	Stage Scene({"....................", ".........#..........", ".........#..........", ".........#.........."});
+	const AgentId Brute = Scene.Add(1, 3, {1.0, 0.0, 0.0}, Archetype::Brute());
+	Scene.Enemy(0, 18, 3);
+	Evidence Alarm;
+	Alarm.Enemy = 0;
+	Alarm.Position = Arena::At(18, 3);
+	Scene.Side.Tell(Brute, Alarm);
+	double Last = Infinite;
+	int Walked = 0;
+	Vec3 End;
+	for (int I = 0; I < 100; ++I)
+	{
+		Scene.Run(0.1, true);
+		const Order& Now = *Scene.Side.GetOrder(Brute);
+		if (!Now.bMove)
+		{
+			EXPECT_EQ(Now.WayLeft, 0.0);
+			continue;
+		}
+		if (Now.WayLeft >= 0.0)
+		{
+			EXPECT(Now.WayLeft >= Distance(Scene.Inputs[0].second.Position, Now.FinalDestination) - 50.0); // never shorter than the straight line
+			const bool bSame = Now.FinalDestination == End;
+			EXPECT(!bSame || Now.WayLeft <= Last + 1.0); // also when the next corner is a new one
+			Walked += bSame && Now.WayLeft < Last - 20.0;
+			Last = Now.WayLeft;
+			End = Now.FinalDestination;
+		}
+	}
+	EXPECT(Walked > 10);
+
+	Stage Unknown({"....................", "...................."});
+	Unknown.Side.Map() = TacticalMap();
+	const AgentId Lost = Unknown.Add(1, 1, {1.0, 0.0, 0.0}, Archetype::Brute());
+	Unknown.Enemy(0, 18, 1);
+	Unknown.Run(2.0);
+	EXPECT(Unknown.Side.GetOrder(Lost)->bMove);
+	EXPECT(Unknown.Side.GetOrder(Lost)->WayLeft < 0.0);
+}
+
 TEST(HabitsOutliveThePlayersBody)
 {
 	Stage Scene(std::vector<std::string>(9, std::string(30, '.')));
@@ -298,7 +544,7 @@ TEST(NonsenseFromTheGameDoesNoHarm)
 		const auto Point = [&] { return Dice.Below(4) ? Arena::At(Dice.Below(24), Dice.Below(20)) : Vec3{Number(), Number(), Number()}; };
 		const auto Input = [&]
 		{
-			return AgentInput{Point(), Point(), Dice.Below(3) ? Dice.Unit() : Number(), Dice.Below(3) ? Dice.Unit() : Number(), Dice.Below(2) == 0, Dice.Below(5) - 1, Dice.Below(9) == 0};
+			return AgentInput{Point(), Point(), Number(), Dice.Below(3) ? Dice.Unit() : Number(), Dice.Below(3) ? Dice.Unit() : Number(), Dice.Below(2) == 0, Dice.Below(5) - 1, Dice.Below(9) == 0, Dice.Below(9) == 0};
 		};
 		Archetype Odd = Archetype::Soldier();
 		Odd.BestRange = Number();
@@ -320,7 +566,7 @@ TEST(NonsenseFromTheGameDoesNoHarm)
 			{
 			case 0: Ids.push_back(Side.AddAgent(Kinds[Dice.Below(6)], Dice.Below(4) - 1, Input())); break;
 			case 1: Side.RemoveAgent(Dice.Below(3) ? NoId : Who, Dice.Below(2) == 0); break;
-			case 2: Side.SetEnemy(Foe, {Point(), Point(), Number()}); break;
+			case 2: Side.SetEnemy(Foe, {Point(), Point(), Number(), Dice.Below(4) == 0}); break;
 			case 3: Side.RemoveEnemy(Dice.Below(3) ? NoId : Foe, Dice.Below(2) == 0); break;
 			case 4: Side.ReportNoise(Foe, Point(), Number()); break;
 			case 5: Side.ReportHit(Who, Foe, Number()); break;

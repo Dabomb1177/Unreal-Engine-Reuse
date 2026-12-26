@@ -84,7 +84,7 @@ struct SquadView
 	double Shelter = 0.0;        // 0 to 1: how well the target is covered against the squad
 	double Coming = 0.5;         // 0 to 1: whether enemies have been closing in lately
 	double Patience = 1.0;       // 0 to 1: falls while waiting for enemies who do not show up
-	double SinceGo = 0.0;        // seconds since the flankers of the present assault were let loose
+	double SinceGo = 0.0;        // seconds since the flankers of the present assault were let loose; 0 before that
 	double Enemies = 1.0;        // how many there probably are, including some nobody has seen yet
 	int Losses = 0;              // members lost so far
 	double Camping = 0.0;        // habits of the target, -1 to 1

@@ -22,7 +22,7 @@ work before the next one.
 | 6 | CrowdBudget | zombie: `UCrowdBudgetComponent` | `CrowdBudget.Summary live` shows zombies at several levels in a late round |
 | 7 | QuestGraph | nothing: `Content/Quests/<MapName>.quest` | `QuestGraph.Show` shows the steps |
 | 8 | MapDoctor | Project Settings > Game > Map Doctor: `CharacterClass`, `SpawnPointClass=/Script/RoundDirector.RoundSpawnPoint`, `OpenTag` | a run with `-MapDoctor=<Map>` passes. Run it again after every change to a map |
-| 9 | TacticalAI | a boss, **instead of** HordeNav and with `bStandsStill` on its archetype | it takes cover |
+| 9 | TacticalAI | a boss, **instead of** HordeNav | it takes cover |
 
 ## The zombie
 

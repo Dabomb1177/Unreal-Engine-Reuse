@@ -5,17 +5,20 @@
 #include "GameFramework/Actor.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
+#include "GameFramework/PlayerState.h"
+#include "GameFramework/SpectatorPawn.h"
 #include "HAL/IConsoleManager.h"
 #include "NavigationData.h"
 #include "NavigationSystem.h"
 #include "Perception/AISense_Hearing.h"
 #include "TacticalAIComponent.h"
+#include "TacticalAILog.h"
 #include "TacticalAISettings.h"
 #include "TacticalArchetype.h"
 
 namespace core = reuse::tacticalai;
 
-DEFINE_LOG_CATEGORY_STATIC(LogTacticalAI, Log, All);
+DEFINE_LOG_CATEGORY(LogTacticalAI);
 
 static_assert(int32(ETacticalCallout::NewLeader) + 1 == int32(core::CalloutKind::Count));
 
@@ -56,7 +59,14 @@ public:
 		Responses.CollisionResponse.SetResponse(ECC_Pawn, ECR_Ignore);
 		Responses.CollisionResponse.SetResponse(ECC_PhysicsBody, ECR_Ignore);
 	}
-	void Ignore(const AActor* Actor) { Params.AddIgnoredActor(Actor); }
+	/** Also what it carries: a rifle in front of the eyes must not blind anybody. */
+	void Ignore(const AActor& Actor)
+	{
+		Params.AddIgnoredActor(&Actor);
+		TArray<AActor*> Carried;
+		Actor.GetAttachedActors(Carried);
+		Params.AddIgnoredActors(Carried);
+	}
 	virtual bool IsClear(const core::Vec3& From, const core::Vec3& To) override
 	{
 		return !World.LineTraceTestByChannel(ToUnreal(From), ToUnreal(To), Channel, Params, Responses);
@@ -184,7 +194,14 @@ void UTacticalAISubsystem::Tick(float DeltaTime)
 	FSightQuery Sight(*GetWorld(), Settings->SightChannel.GetValue());
 	for (const FTarget& Each : Targets)
 	{
-		Sight.Ignore(Each.Actor.Get());
+		if (const AActor* Actor = Each.Actor.Get())
+		{
+			Sight.Ignore(*Actor);
+		}
+	}
+	for (const TPair<int32, TObjectPtr<UTacticalAIComponent>>& Each : Agents)
+	{
+		Sight.Ignore(*Each.Value->GetOwner());
 	}
 	Fight.Step(Now, Sight);
 	GiveOrders();
@@ -228,10 +245,11 @@ int32 UTacticalAISubsystem::KindOf(const UTacticalArchetype& Archetype)
 
 static core::AgentInput InputOf(const UTacticalAIComponent& Agent)
 {
-	const AActor& Body = *Agent.GetOwner();
+	const APawn& Body = *Agent.GetOwner<APawn>();
 	core::AgentInput Input;
 	Input.Position = ToCore(FeetOf(Body));
 	Input.Facing = ToCore(Body.GetActorForwardVector());
+	Input.EyeHeight = Body.GetPawnViewLocation().Z - Input.Position.Z; // lower while it ducks
 	Input.Health = Agent.Status.Health;
 	Input.Ammo = Agent.Status.Ammo;
 	Input.bHasReserve = Agent.Status.bHasReserve;
@@ -292,12 +310,19 @@ void UTacticalAISubsystem::UpdateAgents()
 		{
 			continue;
 		}
-		if (Agent->Status.Health <= 0.f)
+		if (Agent->Status.Health <= 0.f || Agent->HasLostController())
 		{
+			UE_LOG(LogTacticalAI, Log, TEXT("%s counts as dead: it has no health or no controller any more."), *Agent->GetOwner()->GetName());
 			Agent->Leave(true);
 			continue;
 		}
-		const core::AgentInput Input = InputOf(*Agent);
+		if (Agent->GetOwner<APawn>()->IsPlayerControlled())
+		{
+			Agent->Leave(false); // a player has taken over, and is a target from now on
+			continue;
+		}
+		core::AgentInput Input = InputOf(*Agent);
+		Input.bMovedByOthers = Agent->bMovedByOthers;
 		Fight.SetAgent(Agent->AgentId, Input);
 		Around.push_back(Input.Position);
 	}
@@ -352,6 +377,8 @@ void UTacticalAISubsystem::GiveOrders()
 		State.bFighting = From->bActive;
 		State.Role = ETacticalRole(View.Task->Task);
 		State.Verb = Order.Verb;
+		Agent->WayLeft = float(From->WayLeft);
+		Agent->CheckAnswers(Order, View.Unanswered);
 		Agent->Follow(Order, State, LookAt);
 	}
 }
@@ -409,6 +436,12 @@ bool UTacticalAISubsystem::AddTarget(AActor* Target)
 	{
 		return false;
 	}
+	const UTacticalAIComponent* Agent = Target->FindComponentByClass<UTacticalAIComponent>();
+	if (Agent && Agent->IsInFight())
+	{
+		UE_LOG(LogTacticalAI, Error, TEXT("%s is an agent and cannot be a target: all agents of a world are on the same side."), *Target->GetName());
+		return false;
+	}
 	Ignored.Remove(Target);
 	const APawn* Pawn = Cast<APawn>(Target);
 	const APlayerController* Player = Pawn ? Pawn->GetController<APlayerController>() : nullptr;
@@ -439,6 +472,25 @@ bool UTacticalAISubsystem::RemoveTarget(AActor* Target, bool bDied)
 	return true;
 }
 
+bool UTacticalAISubsystem::SetTargetHidden(AActor* Target, bool bHidden)
+{
+	if (!Target || !IsServer())
+	{
+		return false;
+	}
+	const auto IsIt = [Target](const FTarget& Each) { return Each.Actor == Target; };
+	if (!Targets.ContainsByPredicate(IsIt))
+	{
+		UpdateTargets(GetWorld()->GetTimeSeconds()); // a player who has only just got this pawn
+	}
+	FTarget* Found = Targets.FindByPredicate(IsIt);
+	if (Found)
+	{
+		Found->bHidden = bHidden;
+	}
+	return Found != nullptr;
+}
+
 void UTacticalAISubsystem::UpdateTargets(double Now)
 {
 	const UTacticalAISettings* Settings = GetDefault<UTacticalAISettings>();
@@ -447,13 +499,16 @@ void UTacticalAISubsystem::UpdateTargets(double Now)
 	{
 		Each.bPresent = !Each.bAutomatic;
 	}
+	int32 Expected = 0; // agents know how many players there are, but not how they are
 	if (Settings->bPlayersAreTargets)
 	{
 		for (FConstPlayerControllerIterator It = GetWorld()->GetPlayerControllerIterator(); It; ++It)
 		{
 			const APlayerController* Player = It->Get();
 			APawn* Pawn = Player ? Player->GetPawn() : nullptr;
-			if (!Pawn || Ignored.Contains(Pawn))
+			const APlayerState* About = Player ? Player->PlayerState.Get() : nullptr;
+			Expected += Player && !(About && About->IsOnlyASpectator());
+			if (!Pawn || Pawn->IsA<ASpectatorPawn>() || Ignored.Contains(Pawn))
 			{
 				continue;
 			}
@@ -461,6 +516,7 @@ void UTacticalAISubsystem::UpdateTargets(double Now)
 			FTarget* Target = Targets.FindByPredicate([&](const FTarget& Each) { return Each.Id == Id || Each.Actor == Pawn; });
 			Target = Target ? Target : &Targets.AddDefaulted_GetRef();
 			Target->Id = Target->Id < 0 ? Id : Target->Id;
+			Target->bHidden &= Target->Actor == Pawn; // a new body is not cloaked
 			Target->Actor = Pawn;
 			Target->bAutomatic = true;
 			Target->bPresent = true;
@@ -472,7 +528,7 @@ void UTacticalAISubsystem::UpdateTargets(double Now)
 		const AActor* Actor = Target.Actor.Get();
 		if (!Actor || !Target.bPresent)
 		{
-			Fight.RemoveEnemy(Target.Id, !Actor); // whose body is gone has died; whoever only left it has not
+			Fight.RemoveEnemy(Target.Id, true); // agents who see it know, the others go on looking
 			Targets.RemoveAt(I);
 			continue;
 		}
@@ -480,6 +536,8 @@ void UTacticalAISubsystem::UpdateTargets(double Now)
 		Input.Position = ToCore(FeetOf(*Actor));
 		Input.Velocity = ToCore(Actor->GetVelocity());
 		Input.Height = HeightOf(*Actor);
+		Input.bHidden = Target.bHidden || Actor->IsHidden();
+		Expected += !Target.bAutomatic;
 		Fight.SetEnemy(Target.Id, Input);
 		const double StepRange = Settings->StepNoise * Actor->GetVelocity().Size();
 		if (StepRange > 50. && Now >= Target.NextStep)
@@ -488,6 +546,7 @@ void UTacticalAISubsystem::UpdateTargets(double Now)
 			Fight.ReportNoise(Target.Id, Input.Position, StepRange);
 		}
 	}
+	Fight.SetExpectedEnemies(Expected);
 }
 
 bool UTacticalAISubsystem::ReportNoise(AActor* Maker, FVector Location, float Range)
@@ -529,7 +588,10 @@ bool UTacticalAISubsystem::MarkChanged(FVector Location, float Radius)
 	return true;
 }
 
-/** Replaces the handler of the engine for the whole process, and does what that does as well. */
+/**
+ * Replaces the handler of the engine for the whole process, and does what that does as well. It stays when the world
+ * ends, because the engine does not tell which one was there before. Without the setting it adds nothing of its own.
+ */
 void UTacticalAISubsystem::HandleMakeNoise(AActor* Maker, float Loudness, APawn* Pawn, const FVector& Location, float MaxRange, FName Tag)
 {
 	AActor* Source = Pawn ? Pawn : Maker;
@@ -542,7 +604,8 @@ void UTacticalAISubsystem::HandleMakeNoise(AActor* Maker, float Loudness, APawn*
 		AActor::MakeNoiseImpl(Maker, Loudness, Pawn, Location, MaxRange, Tag);
 	}
 	UAISense_Hearing::ReportNoiseEvent(Source, Location, Loudness, Source, MaxRange, Tag);
-	if (UTacticalAISubsystem* Subsystem = Get(Source))
+	UTacticalAISubsystem* Subsystem = GetDefault<UTacticalAISettings>()->bHearMakeNoise ? Get(Source) : nullptr;
+	if (Subsystem)
 	{
 		Subsystem->ReportNoise(Source, Location, Loudness * (MaxRange > 0.f ? MaxRange : GetDefault<UTacticalAISettings>()->MakeNoiseRange));
 	}
@@ -575,7 +638,7 @@ void UTacticalAISubsystem::DrawDebug() const
 	for (const TPair<int32, TObjectPtr<UTacticalAIComponent>>& Each : Agents)
 	{
 		const core::AgentView View = Fight.View(Each.Key);
-		const FTacticalOrder& Order = Each.Value->GetOrder();
+		const FTacticalOrder& Order = Each.Value->Order;
 		const FVector Head = Each.Value->GetOwner()->GetActorLocation() + FVector(0., 0., 100.);
 		const FColor Color = View.bLeader ? FColor::Yellow : FColor::White;
 		DrawDebugString(World, Head, FString::Printf(TEXT("%s: %s\n%s, %s\nmorale %.1f"), *Order.Goal.ToString(), *Order.Action.ToString(),

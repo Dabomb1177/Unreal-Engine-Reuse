@@ -46,6 +46,7 @@ TEST(SoundFollowsTheWayAroundWallsAndIsVague)
 	Scene.Run(1.0);
 	EXPECT(!Scene.Mind(InHall, 0));
 	Scene.Side.ReportNoise(0, Arena::At(7, 2), 1000.0);
+	Scene.Run(0.05);
 	REQUIRE(Scene.Mind(InHall, 0));
 	EXPECT(!Scene.Mind(NextDoor, 0));
 	const Belief Heard = *Scene.Mind(InHall, 0);
@@ -54,6 +55,7 @@ TEST(SoundFollowsTheWayAroundWallsAndIsVague)
 	EXPECT(Distance(Heard.Position, Arena::At(7, 2)) < 450.0);
 	Scene.Run(0.5);
 	Scene.Side.ReportNoise(0, Arena::At(7, 2), 2500.0); // loud enough to come through the wall
+	Scene.Run(0.05);
 	EXPECT(Scene.Mind(NextDoor, 0));
 	Scene.Side.ReportNoise(5, Arena::At(7, 2), 2500.0); // nobody by that number
 	Scene.Side.ReportNoise(0, {std::nan(""), 0.0, 0.0}, 2500.0);
@@ -74,8 +76,9 @@ const std::vector<std::string> Corner{
 
 TEST(AMessengerKilledInTimeTellsNobody)
 {
-	for (const bool bDies : {false, true})
+	for (const int Fate : {0, 1, 2}) // lives, dies, is knocked down
 	{
+		const bool bDies = Fate == 1;
 		Stage Scene(Corner);
 		const AgentId Scout = Scene.Add(4, 1);
 		const AgentId Friend = Scene.Add(1, 5, {-1.0, 0.0, 0.0}); // around the corner, looking away
@@ -85,8 +88,14 @@ TEST(AMessengerKilledInTimeTellsNobody)
 		Scene.Run(0.3); // the voice takes 0.8 s
 		EXPECT(!Scene.Mind(Friend, 0));
 		if (bDies) { Scene.Side.RemoveAgent(Scout, true); }
+		if (Fate == 2)
+		{
+			Scene.Inputs[0].second.bDowned = true;
+			Scene.Side.SetAgent(Scout, Scene.Inputs[0].second);
+		}
 		Scene.Run(1.2);
-		if (bDies)
+		if (Fate == 2) { EXPECT(!Scene.Mind(Friend, 0)); }
+		else if (bDies)
 		{
 			EXPECT(!Scene.Mind(Friend, 0));
 			EXPECT_EQ(CountOf(Scene.Side.TakeCallouts(), CalloutKind::ManDown), 1); // but they do notice that
@@ -120,6 +129,105 @@ TEST(NewsTravelsAsFarAsVoicesCarryAndIsPassedOn)
 	EXPECT(!Hears(false, false)); // 15 m is too far
 	EXPECT(Hears(true, false));
 	EXPECT(Hears(false, true));
+}
+
+TEST(NobodyLooksOverTheCoverTheyDuckBehind)
+{
+	std::vector<std::string> Rows(9, std::string(20, '.'));
+	Rows[4][3] = 'o';
+	Stage Scene(Rows);
+	const AgentId Me = Scene.Add(2, 4);
+	Scene.Inputs[0].second.EyeHeight = 70.0;
+	Scene.Side.SetAgent(Me, Scene.Inputs[0].second);
+	Scene.Enemy(0, 9, 4);
+	EXPECT(Scene.TimeToSee(Me, 0, 3.0) >= 3.0);
+	Scene.Inputs[0].second.EyeHeight = 150.0;
+	Scene.Side.SetAgent(Me, Scene.Inputs[0].second);
+	EXPECT(Scene.TimeToSee(Me, 0, 3.0) < 1.0);
+	Scene.Inputs[0].second.EyeHeight = 70.0;
+	Scene.Side.SetAgent(Me, Scene.Inputs[0].second);
+	Scene.Run(0.5);
+	EXPECT(Scene.Mind(Me, 0) && !Scene.Sees(Me, 0));
+}
+
+TEST(WhoeverDucksCannotTellThatThePlaceBeyondTheCoverIsEmpty)
+{
+	std::vector<std::string> Rows(9, std::string(20, '.'));
+	Rows[4][3] = 'o';
+	double Left[2]{};
+	for (const bool bDucks : {false, true})
+	{
+		Stage Scene(Rows);
+		const AgentId Me = Scene.Add(2, 4);
+		Scene.Enemy(0, 9, 4);
+		Scene.TimeToSee(Me, 0, 3.0);
+		REQUIRE(Scene.Sees(Me, 0));
+		Scene.Inputs[0].second.EyeHeight = bDucks ? 70.0 : 150.0;
+		Scene.Side.SetAgent(Me, Scene.Inputs[0].second);
+		Scene.Side.SetEnemy(0, {Arena::At(18, 8), {}, 180.0, true});
+		Scene.Run(2.0);
+		Left[bDucks] = Scene.Mind(Me, 0) ? Scene.Mind(Me, 0)->Confidence : 0.0;
+	}
+	EXPECT(Left[0] < 0.5);
+	EXPECT(Left[1] > 0.8);
+}
+
+TEST(SmallCreaturesAreNotDucking)
+{
+	Stage Scene(std::vector<std::string>(9, std::string(20, '.')));
+	AgentInput Small;
+	Small.Position = Arena::At(2, 4);
+	Small.EyeHeight = 60.0;
+	const AgentId Me = Scene.Side.AddAgent(Scene.Side.AddArchetype(Archetype::Stalker()), 0, Small);
+	Scene.Enemy(0, 9, 4);
+	Scene.TimeToSee(Me, 0, 3.0);
+	REQUIRE(Scene.Sees(Me, 0));
+	Scene.Side.SetEnemy(0, {Arena::At(18, 8), {}, 180.0, true});
+	Scene.Run(2.0);
+	EXPECT(!Scene.Mind(Me, 0) || Scene.Mind(Me, 0)->Confidence < 0.5); // it sees that nobody is there any more
+}
+
+TEST(TheCloakedAreRememberedWhereTheyWereAndCanBeHeard)
+{
+	Stage Scene(std::vector<std::string>(9, std::string(30, '.')));
+	Archetype Soldier = Archetype::Soldier();
+	Soldier.HintEvery = 1.0;
+	Soldier.HintError = 0.0;
+	const AgentId Me = Scene.Add(2, 4, {1.0, 0.0, 0.0}, Soldier);
+	Scene.Side.SetEnemy(0, {Arena::At(8, 4), {}, 180.0, true});
+	Scene.Run(3.0);
+	EXPECT(!Scene.Mind(Me, 0)); // neither seen nor hinted at
+	Scene.Enemy(0, 8, 4);
+	EXPECT(Scene.TimeToSee(Me, 0, 2.0) < 1.0);
+	Scene.Side.SetEnemy(0, {Arena::At(8, 4), {}, 180.0, true});
+	Scene.Run(0.5);
+	EXPECT(Scene.Mind(Me, 0) && !Scene.Sees(Me, 0));
+	Scene.Side.SetEnemy(0, {Arena::At(28, 1), {}, 180.0, true});
+	Scene.Run(0.5);
+	EXPECT(Distance(Scene.Mind(Me, 0)->Position, Arena::At(8, 4)) < 700.0); // no idea that it has gone over there
+	Scene.Side.ReportNoise(0, Arena::At(28, 1), 9000.0);
+	Scene.Run(0.1);
+	EXPECT(Distance(Scene.Mind(Me, 0)->Position, Arena::At(28, 1)) < 900.0);
+	EXPECT(!Scene.Sees(Me, 0));
+}
+
+TEST(OldNewsOfADeathDoesNotHideAPlayerWhoIsBack)
+{
+	Stage Scene(std::vector<std::string>(9, std::string(30, '.')));
+	Scene.Add(2, 3);
+	const AgentId Friend = Scene.Add(2, 5);
+	Scene.Enemy(0, 9, 4);
+	Scene.Run(2.0);
+	REQUIRE(Scene.Sees(Scene.Inputs[0].first, 0) && Scene.Sees(Friend, 0));
+	Scene.Side.RemoveEnemy(0, true);
+	EXPECT(!Scene.Mind(Friend, 0));
+	Scene.Enemy(0, 7, 4); // up again while the others are still being told
+	EXPECT(Scene.TimeToSee(Friend, 0, 1.0) < 0.75);
+	for (int Step = 0; Step < 20; ++Step)
+	{
+		Scene.Run(0.05);
+		EXPECT(Scene.Sees(Friend, 0));
+	}
 }
 
 TEST(LosingTheLeaderCostsTime)

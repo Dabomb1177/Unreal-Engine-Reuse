@@ -14,7 +14,7 @@ class TACTICALAI_API UTacticalAISettings : public UDeveloperSettings
 public:
 	virtual FName GetCategoryName() const override { return TEXT("Game"); }
 
-	/** The pawn of every player is a target. Off: only what RegisterTarget names. */
+	/** The pawn of every player is a target. Off: only what AddTarget names. */
 	UPROPERTY(Config, EditAnywhere, Category = "Senses")
 	bool bPlayersAreTargets = true;
 
@@ -26,9 +26,13 @@ public:
 	UPROPERTY(Config, EditAnywhere, Category = "Senses", meta = (ClampMin = "0"))
 	float StepNoise = 2.5f;
 
-	/** Hears the Make Noise calls of targets. They still reach AI Perception and Pawn Sensing. */
+	/**
+	 * Hears the Make Noise calls of targets. For that it replaces the one handler that the engine has for them, in all
+	 * worlds of the process and until it ends. AI Perception and Pawn Sensing still get them, but another plugin that
+	 * does the same does not. Off: call ReportNoise.
+	 */
 	UPROPERTY(Config, EditAnywhere, Category = "Senses")
-	bool bHearMakeNoise = true;
+	bool bHearMakeNoise = false;
 
 	/** How many cm a Make Noise call of loudness 1 carries when it has no range of its own. */
 	UPROPERTY(Config, EditAnywhere, Category = "Senses", meta = (ClampMin = "0"))
@@ -66,6 +70,7 @@ public:
 	UPROPERTY(Config, EditAnywhere, Category = "Cost", meta = (ClampMin = "1"))
 	int32 NavQueriesPerStep = 150;
 
+	/** How many agents may think in one step. The others wait for the next one. */
 	UPROPERTY(Config, EditAnywhere, Category = "Cost", meta = (ClampMin = "1"))
 	int32 DecisionsPerStep = 8;
 

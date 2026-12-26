@@ -52,13 +52,13 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Tactical AI")
 	bool bPauseBehaviorTree = true;
 
-	/** Damage, as Apply Damage counts it, that would kill a healthy agent. */
+	/** Damage, as Apply Damage counts it, that would kill a healthy agent. Says how frightening a hit is; it kills nobody. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Tactical AI", meta = (ClampMin = "0.01"))
 	float HealthPoints = 100.f;
 
 	// ---------------------------------------------------------------- what the game does, on the server
 
-	/** Keep it up to date for better decisions. An agent whose health reaches 0 leaves the fight as dead. */
+	/** Keep it up to date for better decisions. An agent whose health is set to 0 leaves the fight as dead. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Tactical AI")
 	FTacticalStatus Status;
 
@@ -74,7 +74,10 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Tactical AI")
 	bool Join();
 
-	/** bDied: comrades who see it lose heart. Destroying the actor counts as death unless Leave was called before. */
+	/**
+	 * Call it with bDied when the character dies: comrades who see it lose heart. Happens by itself when the actor is
+	 * destroyed, when its controller is gone, or when Status.Health is 0. Without bDied it only stops fighting.
+	 */
 	UFUNCTION(BlueprintCallable, Category = "Tactical AI")
 	bool Leave(bool bDied);
 
@@ -95,11 +98,30 @@ public:
 
 	/** Server only. AimAt and Destination are as new as the last step. */
 	UFUNCTION(BlueprintPure, Category = "Tactical AI")
-	const FTacticalOrder& GetOrder() const { return Order; }
+	const FTacticalOrder& GetOrder() const
+	{
+		bOrderRead = true;
+		return Order;
+	}
 
 	/** Why it does what it does, in words. */
 	UFUNCTION(BlueprintPure, Category = "Tactical AI")
 	FString Explain() const;
+
+	// ---------------------------------------------------------------- others who look after the character, on the server
+	// Plugins such as AntiStuck and RoundDirector find these two by their names.
+
+	/**
+	 * What the agent asks of the character now. True while it walks: Velocity in cm/s, Next is the point on the floor to
+	 * head for, Remaining the way left in cm. False while it holds a position, waits or acts, and then Remaining is 0;
+	 * negative when it cannot get any closer, or when somebody else decides where it goes.
+	 */
+	UFUNCTION(BlueprintPure, Category = "Tactical AI")
+	bool GetWantedMove(FVector& OutVelocity, FVector& OutNext, float& OutRemaining) const;
+
+	/** On while somebody else moves this character for a moment, for instance to free it. The agent keeps its plan. */
+	UFUNCTION(BlueprintCallable, Category = "Tactical AI")
+	void SetMovedByOthers(bool bOthers);
 
 	// ---------------------------------------------------------------- what everybody sees
 
@@ -122,6 +144,10 @@ protected:
 private:
 	friend UTacticalAISubsystem;
 
+	bool HasLostController();
+	void CheckAnswers(const FTacticalOrder& NewOrder, int32 Unanswered);
+	/** Whether path following was asked to go where the order says. */
+	bool IsOnTheWay() const;
 	/** Takes over what the subsystem decided. */
 	void Follow(const FTacticalOrder& NewOrder, const FTacticalState& NewState, const FVector& LookAt);
 	void Move(const FVector& LookAt);
@@ -149,6 +175,16 @@ private:
 	bool bMoving = false;
 	bool bDucking = false;
 	bool bTreePaused = false;
+	bool bMovedByOthers = false;
+	bool bHadController = false;
+	float WayLeft = 0.f;     // see Order::WayLeft of the core
+	float DamageTaken = 0.f; // since it joined
+
+	// To find out whether the game does its part. Each warning comes once.
+	mutable bool bOrderRead = false;
+	bool bWarnedAboutOrders = false;
+	bool bWarnedAboutAnswers = false;
+	bool bWarnedAboutDeath = false;
 	FVector MovingTo = FVector::ZeroVector;
 	double MoveAskedAt = 0.;
 };

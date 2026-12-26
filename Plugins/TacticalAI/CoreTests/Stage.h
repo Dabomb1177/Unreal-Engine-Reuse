@@ -4,6 +4,8 @@
 #include "Arena.h"
 
 #include <algorithm>
+#include <atomic>
+#include <thread>
 
 namespace arena
 {
@@ -59,6 +61,19 @@ struct Stage
 	double Time = 0.0;
 	std::vector<std::pair<AgentId, AgentInput>> Inputs;
 };
+
+/** Independent experiments on several threads. */
+template <class Fn>
+void ForEachInParallel(int Count, Fn&& Do)
+{
+	std::atomic<int> Next{0};
+	const auto Work = [&] { for (int I = Next++; I < Count; I = Next++) { Do(I); } };
+	std::thread Second(Work);
+	std::thread Third(Work);
+	Work();
+	Second.join();
+	Third.join();
+}
 
 inline int CountOf(const std::vector<Callout>& Said, CalloutKind Kind)
 {

@@ -309,6 +309,25 @@ TEST(AFallenBarricadeIsNoticedWithoutBeingReported)
 	EXPECT_EQ(int(Map.Find(Left)->HighCover), 0);
 }
 
+TEST(ReportedChangesAreNoticedWithinAFewUpdatesHoweverManyThereAre)
+{
+	for (const int Doors : {1, 60})
+	{
+		Arena Ground(7, Doors + 2);
+		for (int Y = 0; Y < Ground.Height; ++Y) { Ground.Put(3, Y, 300.0f); }
+		TacticalMap Map = Ground.Read();
+		Tracer Trace(Ground, Plenty);
+		for (int Y = 1; Y <= Doors; ++Y) { EXPECT(Map.Sees(NodeAt(Map, 2, Y), NodeAt(Map, 4, Y), Stance::Stand, Trace) == Seen::Hidden); }
+		for (int Y = 1; Y <= Doors; ++Y)
+		{
+			Ground.Put(3, Y, 0.0f);
+			Map.MarkChanged(Arena::At(3, Y), 0.5 * Cell);
+		}
+		for (int I = 0; I < 5; ++I) { Map.Update(Trace, 24); }
+		for (int Y = 1; Y <= Doors; ++Y) { EXPECT(Map.Sees(NodeAt(Map, 2, Y), NodeAt(Map, 4, Y), Stance::Stand, Trace) == Seen::Visible); }
+	}
+}
+
 TEST(TheMapRefusesNonsense)
 {
 	Arena Ground(4, 4);

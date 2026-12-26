@@ -116,11 +116,14 @@ public:
 	NodeId InColumn(int X, int Y, double Z, double Tolerance) const;
 	int ColumnOf(double Coordinate) const { return int(std::lround(Coordinate / Settings.Spacing)); }
 
-	/** Something that blocks sight moved here: a door, a wall, a barricade. Without this it is noticed after a while. */
+	/** Something that blocks sight moved here: a door, a wall, a barricade. Without this it is noticed after a while,
+	 * with it within a few updates. */
 	void MarkChanged(const Vec3& Center, double Radius);
 	/** Reads some of what is new or changed. Call it regularly. */
 	void Update(Tracer& Trace, int MaxNodes);
-	int Pending() const { return int(CoverWork.size() + ChokeWork.size() + VantageWork.size()); }
+	/** Nodes visited by all searches so far, which is where the time goes. */
+	std::int64_t NodesWalked() const { return Visits; }
+	int Pending() const { return int(Changes.size() + CoverWork.size() + ChokeWork.size() + VantageWork.size()); }
 
 	/** 0 to 1: how well obstacles right next to the node shield it from something at Position. */
 	double CoverFrom(const MapNode& Node, const Vec3& Position) const;
@@ -173,6 +176,7 @@ public:
 			{
 				continue; // a cheaper way was found after this was queued
 			}
+			++Visits;
 			if (Visit(Item.Slot, Item.Cost))
 			{
 				return;
@@ -196,6 +200,7 @@ private:
 	struct Reached { double Cost; std::int32_t From; };
 	struct HeapItem { double Cost; std::int32_t Slot; };
 	struct SightEntry { std::uint64_t Key = 0; std::uint8_t Answer = 0; };
+	struct Change { Vec3 Center; double Reach; std::size_t Checked; };
 
 	template <class ScoreFn>
 	Place FindPlace(const PlaceQuery& Query, Tracer& Trace, ScoreFn&& Score);
@@ -203,6 +208,7 @@ private:
 	bool Shows(NodeId From, NodeId To, Stance Target, Tracer& Trace, int& Guesses);
 	/** How much of someone who fights from a node the threats get to see: a third over low cover, everything elsewhere. */
 	double Risk(NodeId Where, std::span<const Threat> Threats, Tracer& Trace, int& Guesses);
+	void ForgetChanged();
 	void ReadCover(MapNode& Node, Tracer& Trace);
 	void ReadChoke(NodeId Id);
 	void ReadVantage(NodeId Id, Tracer& Trace);
@@ -221,6 +227,7 @@ private:
 	int ChokesSettled = 0; // nodes not in ChokeWork
 	std::deque<NodeId> VantageWork;
 	std::vector<SightEntry> Sights;
+	std::vector<Change> Changes; // remembered answers near these places are still to be thrown away
 	std::size_t NextForgotten = 0;
 	int NextChecked = 0;
 	std::uint32_t SightVictim = 0;
@@ -228,6 +235,7 @@ private:
 	// Working memory for searches, kept so that they do not allocate.
 	mutable MarkSet<Reached> Costs;
 	mutable std::vector<HeapItem> Heap;
+	mutable std::int64_t Visits = 0;
 	MarkSet<double> Exposure;
 	MarkSet<std::int32_t> Part;
 	std::vector<std::int32_t> Ball;

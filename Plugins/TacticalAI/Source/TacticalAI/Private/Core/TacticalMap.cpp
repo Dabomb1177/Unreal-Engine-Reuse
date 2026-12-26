@@ -13,6 +13,8 @@ constexpr std::size_t SightSets = 1u << 14;
 constexpr int ForgottenPerUpdate = 128; // all of them in 512 updates
 constexpr int CheckedPerUpdate = 2;
 constexpr int MaxNodesPerSearch = 4000;
+constexpr std::size_t MaxChanges = 16;
+constexpr std::size_t ChecksPerChange = 16384; // for each update: done in four of them
 constexpr double GateRadius = 1.6; // in units of spacing: a passage up to three nodes wide
 
 int SlotOf(NodeId Id) { return Pool<MapNode>::SlotOf(Id); }
@@ -291,23 +293,40 @@ void TacticalMap::MarkChanged(const Vec3& Center, double Radius)
 	}
 	const double Reach = std::min(Radius, Settings.SightRange);
 	ForEachWithin(Center, Reach + Settings.CoverReach + Settings.EyeHeight, [&](int Slot) { QueueCover(Slot); });
-	for (SightEntry& Entry : Sights)
+	if (Changes.size() < MaxChanges)
 	{
-		if (Entry.Key)
+		Changes.push_back({Center, Reach + Settings.EyeHeight, 0});
+		return;
+	}
+	Changes.clear(); // half the building came down: start afresh
+	std::fill(Sights.begin(), Sights.end(), SightEntry());
+}
+
+void TacticalMap::ForgetChanged()
+{
+	for (Change& Each : Changes)
+	{
+		for (const std::size_t End = std::min(Sights.size(), Each.Checked + ChecksPerChange); Each.Checked < End; ++Each.Checked)
 		{
-			const MapNode* A = Nodes.Get(NodeId(Entry.Key >> 32));
-			const MapNode* B = Nodes.Get(NodeId((Entry.Key >> 1) & 0x7FFFFFFF));
-			if (!A || !B || DistanceToSegment(Center, Raised(A->Position, Settings.CrouchHeight),
-				Raised(B->Position, Settings.CrouchHeight)) <= Reach + Settings.EyeHeight)
+			SightEntry& Entry = Sights[Each.Checked];
+			if (Entry.Key)
 			{
-				Entry = {};
+				const MapNode* A = Nodes.Get(NodeId(Entry.Key >> 32));
+				const MapNode* B = Nodes.Get(NodeId((Entry.Key >> 1) & 0x7FFFFFFF));
+				if (!A || !B || DistanceToSegment(Each.Center, Raised(A->Position, Settings.CrouchHeight),
+					Raised(B->Position, Settings.CrouchHeight)) <= Each.Reach)
+				{
+					Entry = {};
+				}
 			}
 		}
 	}
+	std::erase_if(Changes, [&](const Change& Each) { return Each.Checked >= Sights.size(); });
 }
 
 void TacticalMap::Update(Tracer& Trace, int MaxNodes)
 {
+	ForgetChanged();
 	for (int I = 0; I < MaxNodes && !ChokeWork.empty(); ++I)
 	{
 		const NodeId Id = ChokeWork.front();

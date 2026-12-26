@@ -123,15 +123,15 @@ TEST(TheTacticFitsTheEnemy)
 	EXPECT_EQ(int(PlanSquad(Rushed, Tactic::None, 0.0).Choice), int(Tactic::Hold));
 
 	SquadView DugIn = Facing(5);
-	DugIn.Enemies = 2;
+	DugIn.Enemies = 3;
 	DugIn.TargetStill = 20.0;
 	DugIn.Shelter = 1.0;
 	DugIn.Coming = 0.0;
 	const SquadPlan Assault = PlanSquad(DugIn, Tactic::Hold, 5.0);
 	EXPECT_EQ(int(Assault.Choice), int(Tactic::Assault));
 	EXPECT(CountOf(Assault, Role::Flank) >= 1);
-	EXPECT(CountOf(Assault, Role::Hold) >= 1); // out of sight until the signal, then all guns at once
-	EXPECT_EQ(CountOf(Assault, Role::Suppress), 0);
+	EXPECT_EQ(CountOf(Assault, Role::Suppress), 1); // keeps their heads down while the others go around
+	EXPECT_EQ(CountOf(Assault, Role::Hold), 0);
 	DugIn.SinceGo = 0.5;
 	const SquadPlan Launched = PlanSquad(DugIn, Tactic::Assault, 5.0);
 	EXPECT_EQ(int(Launched.Choice), int(Tactic::Assault));
@@ -141,6 +141,20 @@ TEST(TheTacticFitsTheEnemy)
 	DugIn.SinceGo = 15.0; // the flankers have struck and it still stands
 	EXPECT_EQ(int(PlanSquad(DugIn, Tactic::Assault, 20.0).Choice), int(Tactic::Push));
 	EXPECT(CountOf(PlanSquad(DugIn, Tactic::Assault, 20.0), Role::Rush) >= 2);
+
+	SquadView Outnumbered = DugIn; // two against five: time spent on getting around them only helps them
+	Outnumbered.Enemies = 2;
+	Outnumbered.SinceGo = 0.0;
+	EXPECT_EQ(int(PlanSquad(Outnumbered, Tactic::Hold, 5.0).Choice), int(Tactic::Push));
+
+	SquadView Loose = DugIn; // whoever is on the way to the side of the enemy when the others push gets there first
+	Loose.SinceGo = 1.0;
+	Loose.Enemies = 2;
+	Loose.Members[2].Current = Loose.Members[3].Current = Role::Flank;
+	Loose.Members[2].CurrentSide = Loose.Members[3].CurrentSide = 1;
+	const SquadPlan Push = PlanSquad(Loose, Tactic::Push, 5.0);
+	EXPECT_EQ(int(Push.Choice), int(Tactic::Push));
+	EXPECT(Push.Assignments[2].Task == Role::Flank && Push.Assignments[3].Task == Role::Flank);
 
 	SquadView Beaten = Facing(2);
 	Beaten.Enemies = 4;

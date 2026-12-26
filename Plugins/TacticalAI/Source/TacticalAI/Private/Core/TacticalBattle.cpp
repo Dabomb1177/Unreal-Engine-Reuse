@@ -9,6 +9,9 @@ constexpr int TracesPerLook = 3;
 constexpr std::size_t MaxDeparted = 32;
 constexpr double WallsDampen = 1.8;      // sound through a wall seems this much farther away
 constexpr double NewsWorthRepeating = 1.5; // seconds by which news must be newer to be told again
+constexpr double LongestDetour = 12.0;   // seconds flankers get to reach their positions before the others attack without them
+constexpr double LongestWait = 2.0;      // seconds the first flanker in position waits for the last
+constexpr double LongestStagger = 4.0;   // seconds one flanker sets off after another so that they arrive together
 
 double Share(double Value, double Fallback) { return Value == Value ? Bound01(Value) : Fallback; }
 
@@ -16,6 +19,7 @@ AgentInput Clean(AgentInput Input)
 {
 	Input.Facing = IsUsable(Input.Facing) ? FlatDirection(Input.Facing) : Vec3{};
 	Input.Facing = Input.Facing == Vec3{} ? Vec3{1.0, 0.0, 0.0} : Input.Facing;
+	Input.EyeHeight = Input.EyeHeight == Input.EyeHeight ? Bound(Input.EyeHeight, 10.0, 1000.0) : AgentInput().EyeHeight;
 	Input.Health = Share(Input.Health, 1.0);
 	Input.Ammo = Share(Input.Ammo, 1.0);
 	return Input;
@@ -37,6 +41,7 @@ Battle::Battle(const BattleSettings& InSettings)
 	Settings.MaxThinksPerStep = std::max(1, Settings.MaxThinksPerStep);
 	Settings.SightTraces = std::max(TracesPerLook, Settings.SightTraces);
 	Settings.MapTraces = std::max(8, Settings.MapTraces);
+	Settings.NodesPerStep = std::max(100, Settings.NodesPerStep);
 	Settings.Knowledge.MaxCells = std::clamp(Settings.Knowledge.MaxCells, 1, 5000);
 	Log.reserve(LogSize);
 }
@@ -58,10 +63,12 @@ AgentId Battle::AddAgent(int KindIndex, int SquadId, const AgentInput& Input)
 	Added.Kind = KindIndex;
 	Added.Squad = Settings.bCoordinate && SquadId >= 0 ? SquadId : NoId;
 	Added.Input = Clean(Input);
+	Added.Tallest = Added.Input.EyeHeight;
 	Added.ActionBlocked.assign(Kinds[std::size_t(KindIndex)].Rules.Actions.size(), Never);
 	Added.GoalRested.assign(Kinds[std::size_t(KindIndex)].Rules.Goals.size(), Never);
 	// Spread first decisions over the interval so that agents spawned together do not think together forever.
 	Added.NextThink = Time + Settings.ThinkEvery * Dice.Unit();
+	Added.NextHint = Time + Dice.Unit();
 	if (Added.Squad != NoId && !SquadOf(Added))
 	{
 		Squad Group;
@@ -113,6 +120,7 @@ bool Battle::SetAgent(AgentId Who, const AgentInput& Input)
 		return false;
 	}
 	Me->Input = Clean(Input);
+	Me->Tallest = std::max(Me->Tallest, Me->Input.EyeHeight);
 	return true;
 }
 
@@ -171,6 +179,7 @@ bool Battle::RemoveEnemy(EnemyId Foe, bool bDied)
 			Witness->Morale = bDied ? Bound01(Witness->Morale + 0.25) : Witness->Morale;
 			if (bDied)
 			{
+				CountKill(*Witness, Agents.IdAt(Slot));
 				Message News;
 				News.Kind = MessageKind::EnemyDown;
 				News.News.Enemy = Foe;
@@ -220,14 +229,35 @@ void Battle::ReportNoise(EnemyId Foe, const Vec3& Position, double Radius)
 	{
 		return;
 	}
-	if (Time - Maker->NoiseAt < 0.25 && Radius <= Maker->NoiseRadius && Distance(Position, Maker->NoisePosition) < 200.0)
+	const bool bSame = Time - Maker->NoiseAt < 0.25 && Distance(Position, Maker->NoisePosition) < 200.0;
+	if (Radius <= Maker->NoiseRadius && (bSame || Maker->bNoisePending))
 	{
-		return; // automatic fire is one noise
+		return; // automatic fire is one noise, and a footstep is not heard over a shot
 	}
 	Maker->NoiseAt = Time;
 	Maker->NoiseRadius = Radius;
 	Maker->NoisePosition = Position;
+	Maker->bNoisePending = true;
+}
 
+void Battle::Listen(std::int64_t MaxWalked)
+{
+	const std::int64_t Before = Terrain.NodesWalked();
+	for (int I = 0; I < int(Enemies.size()) && Terrain.NodesWalked() - Before < MaxWalked; ++I)
+	{
+		NoiseCursor = NoiseCursor + 1 < int(Enemies.size()) ? NoiseCursor + 1 : 0;
+		Enemy& Maker = Enemies[std::size_t(NoiseCursor)];
+		if (Maker.Id != NoId && std::exchange(Maker.bNoisePending, false))
+		{
+			Hear(Maker);
+		}
+	}
+}
+
+void Battle::Hear(const Enemy& Maker)
+{
+	const Vec3 Position = Maker.NoisePosition;
+	const double Radius = Maker.NoiseRadius;
 	Heard.Begin(Terrain.All().Slots());
 	int Waiting = 0;
 	double Sharpest = 1.0;
@@ -272,10 +302,10 @@ void Battle::ReportNoise(EnemyId Foe, const Vec3& Position, double Radius)
 			continue;
 		}
 		Evidence News;
-		News.Enemy = Foe;
+		News.Enemy = Maker.Id;
 		News.Error = 0.15 * Apparent;
 		News.Position = Blur(Position, News.Error);
-		News.Time = Time;
+		News.Time = Maker.NoiseAt;
 		News.Confidence = 0.45 + 0.4 * (1.0 - Apparent / Reach);
 		News.How = Source::Sound;
 		Tell(Agents.IdAt(Slot), News);
@@ -348,8 +378,8 @@ void Battle::Look(WorldQuery& World)
 	// Every pair of agent and enemy takes its turn whether or not a trace is needed, so that the moment one enemy
 	// is noticed cannot give away anything about another who is hidden.
 	const int Total = Agents.Slots() * int(Enemies.size());
-	const int Looks = std::min(Total, Settings.SightTraces / TracesPerLook);
-	for (int Done = 0, Skipped = 0; Done < Looks && Skipped < Total;)
+	const int Looks = Settings.SightTraces / TracesPerLook;
+	for (int Pair = 0, Done = 0; Pair < Total && Done < Looks; ++Pair)
 	{
 		PairCursor = PairCursor + 1 < Total ? PairCursor + 1 : 0;
 		const int Slot = PairCursor / int(Enemies.size());
@@ -357,7 +387,6 @@ void Battle::Look(WorldQuery& World)
 		Agent* Viewer = Agents.At(Slot);
 		if (!Viewer || Viewer->Input.bDowned || Enemies[std::size_t(EnemySlot)].Id == NoId)
 		{
-			++Skipped;
 			continue;
 		}
 		++Done;
@@ -383,13 +412,13 @@ void Battle::LookAt(Agent& Viewer, AgentId Id, int EnemySlot, WorldQuery& World)
 	Meter.CheckedAt = Time;
 
 	const Archetype& Type = TypeOf(Viewer);
-	const Vec3 Eye = Raised(Viewer.Input.Position, Settings.Map.EyeHeight);
+	const Vec3 Eye = Raised(Viewer.Input.Position, Viewer.Input.EyeHeight);
 	const Vec3 Offset = Target.Truth.Position - Viewer.Input.Position;
 	const double Range = Length(Offset);
 	const double Facing = Dot(FlatDirection(Offset), Viewer.Input.Facing);
 	const double Edge = std::cos(Bound(Type.FieldOfView, 1.0, 360.0) * 0.5 * 0.0174532925);
 	double Shown = 0.0;
-	if (Range <= Type.SightRange && (Facing >= Edge || Range < 200.0))
+	if (!Target.Truth.bHidden && Range <= Type.SightRange && (Facing >= Edge || Range < 200.0))
 	{
 		for (const double Part : {0.9, 0.6, 0.25})
 		{
@@ -495,7 +524,7 @@ void Battle::GiveHints()
 		for (const Enemy& Each : Enemies)
 		{
 			const auto Away = [&](const Enemy& Other) { return Distance(Other.Truth.Position, Me->Input.Position); };
-			Closest = Each.Id != NoId && (!Closest || Away(Each) < Away(*Closest)) ? &Each : Closest;
+			Closest = Each.Id != NoId && !Each.Truth.bHidden && (!Closest || Away(Each) < Away(*Closest)) ? &Each : Closest;
 		}
 		if (Closest)
 		{
@@ -604,10 +633,20 @@ void Battle::DeliverMessages()
 				break;
 			}
 			case MessageKind::EnemyDown:
-				Listener->Mind.Forget(Text.News.Enemy);
+			{
+				const Belief* Known = Listener->Mind.Find(Text.News.Enemy);
+				if (Known && Known->ObservedAt > Text.News.Time)
+				{
+					break; // it is back already, and has been noticed
+				}
+				if (Listener->Mind.Forget(Text.News.Enemy))
+				{
+					CountKill(*Listener, Id);
+				}
 				Listener->Morale = Bound01(Listener->Morale + 0.15);
 				Listener->NextThink = Time;
 				break;
+			}
 			case MessageKind::Duty:
 				Listener->Task = Text.Task;
 				Listener->Task.ConfirmedAt = Time;
@@ -682,6 +721,15 @@ const Battle::Squad* Battle::SquadOf(const Agent& Member) const
 }
 
 Battle::Squad* Battle::SquadOf(const Agent& Member) { return const_cast<Squad*>(std::as_const(*this).SquadOf(Member)); }
+
+/** A squad knows of the kills its leader has seen or been told of. */
+void Battle::CountKill(const Agent& Member, AgentId Id)
+{
+	if (Squad* Group = SquadOf(Member); Group && Group->Leader == Id)
+	{
+		++Group->Kills;
+	}
+}
 
 void Battle::ChooseLeader(Squad& Group)
 {
@@ -779,18 +827,18 @@ void Battle::PlanAmbush(Squad& Group, const SquadView& Situation, Tracer& Trace)
 	}
 }
 
-void Battle::Command(Squad& Group, Tracer& Trace)
+bool Battle::Command(Squad& Group, bool bMayPlan, Tracer& Trace)
 {
 	ChooseLeader(Group);
 	Agent* Leader = Agents.Get(Group.Leader);
 	if (!Leader || Time < Group.LeadsFrom)
 	{
-		return;
+		return false;
 	}
 	SynchroniseAttack(Group);
-	if (Time < Group.NextPlan)
+	if (Time < Group.NextPlan || !bMayPlan)
 	{
-		return;
+		return false;
 	}
 	Group.NextPlan = Time + 1.0;
 
@@ -820,15 +868,20 @@ void Battle::Command(Squad& Group, Tracer& Trace)
 	}
 	Group.Coming = Closing < 0.0 ? 0.97 * Group.Coming : 0.75 * Group.Coming + 0.25 * Closing;
 	Situation.Coming = Group.Coming;
-	// Expect as many enemies as we are until some time after meeting the first one.
-	Group.MetAt = Group.ContactAt - LastContact > 30.0 ? Time : Group.MetAt;
-	const double Unseen = std::max(0.0, double(Situation.Members.size()) - Met);
+	// Reckon with enemies nobody has seen yet until some time after meeting the first one.
+	if (Group.ContactAt - LastContact > 30.0)
+	{
+		Group.MetAt = Time;
+		Group.Kills = 0;
+	}
+	const double Came = Settings.ExpectedEnemies > 0 ? Settings.ExpectedEnemies - Group.Kills : double(Situation.Members.size());
+	const double Unseen = std::max(0.0, Came - Met);
 	Situation.Enemies = Met + Unseen * (Time - Group.ContactAt > 30.0 ? 1.0 : std::exp(-(Time - Group.MetAt) / 15.0));
 	// Waiting for nothing wears patience out in a quarter of a minute; it takes longer to come back.
 	const bool bWaits = Group.Current == Tactic::Hold && Time - Group.ContactAt > 1.0;
 	Group.Patience = Bound01(Group.Patience + (bWaits ? -1.0 / 15.0 : 1.0 / 40.0));
 	Situation.Patience = Group.Patience;
-	Situation.SinceGo = Group.GoneAt == Never ? 0.0 : Time - Group.GoneAt;
+	Situation.SinceGo = Group.GoneAt == Never ? 0.0 : std::max(0.01, Time - Group.GoneAt);
 	if (Target)
 	{
 		Situation.bTargetKnown = true;
@@ -890,7 +943,7 @@ void Battle::Command(Squad& Group, Tracer& Trace)
 		Text.Task.Rally = Group.Rally;
 		if (Given.Task == Role::Flank && Group.GoneAt == Never && Group.Current == Tactic::Assault)
 		{
-			Text.Task.GoAt = Infinite;
+			Text.Task.GoAt = Time + LongestDetour + LongestStagger; // at the signal, or then if none is heard: nobody waits forever
 		}
 		if (Given.Task == Role::Rush && Situation.bTargetKnown)
 		{
@@ -916,6 +969,7 @@ void Battle::Command(Squad& Group, Tracer& Trace)
 			Speak(Group.Leader, Text, CalloutKind::Contact, false);
 		}
 	}
+	return true;
 }
 
 void Battle::Launch(Agent& Flanker, double GoAt)
@@ -946,11 +1000,12 @@ void Battle::SynchroniseAttack(Squad& Group)
 		{
 			++Flankers;
 			Ready += Member.bReady;
-			Longest = std::max(Longest, Member.bReady ? TimeToClose(Member) : 0.0);
+			Longest = std::max(Longest, TimeToClose(Member));
 		}
 	});
-	const double Waited = Time - Group.AttackSince;
-	if (!Flankers || (!bPush && Ready < Flankers && !(Ready > 0 && Waited > 8.0) && Waited < 12.0))
+	Group.ReadyAt = !Ready ? Never : Group.ReadyAt == Never ? Time : Group.ReadyAt;
+	const bool bTooLong = Time - Group.AttackSince > LongestDetour || (Ready > 0 && Time - Group.ReadyAt > LongestWait);
+	if (bPush ? !Flankers : !bTooLong && (!Flankers || Ready < Flankers))
 	{
 		return;
 	}
@@ -969,7 +1024,7 @@ void Battle::SynchroniseAttack(Squad& Group)
 		Message Text;
 		Text.Kind = MessageKind::Go;
 		Text.To = Id;
-		Text.Task.GoAt = Start + Bound(Longest - TimeToClose(Member), 0.0, 3.0); // arrive together, not leave together
+		Text.Task.GoAt = Start + Bound(Longest - TimeToClose(Member), 0.0, LongestStagger); // arrive together, not leave together
 		if (Id == Group.Leader)
 		{
 			Launch(Member, Text.Task.GoAt);
@@ -994,7 +1049,9 @@ void Battle::Step(double Now, WorldQuery& World)
 	LastTraces = 0;
 	Tracer Trace(World, Settings.MapTraces);
 
+	const std::int64_t Before = Terrain.NodesWalked();
 	Look(World);
+	Listen(Settings.NodesPerStep / 2);
 	GiveHints();
 	DeliverMessages();
 	WatchHabits(Elapsed);
@@ -1008,9 +1065,16 @@ void Battle::Step(double Now, WorldQuery& World)
 			Me->Morale = Me->Morale < Calm ? std::min(Calm, Me->Morale + 0.03 * Elapsed) : Me->Morale;
 		}
 	}
-	for (Squad& Group : Squads)
+	// Squads take turns at planning, because those that were created together would otherwise always plan together.
+	int MayPlan = 1 + int(Squads.size()) / 16;
+	for (std::size_t I = 0, First = SquadCursor; I < Squads.size(); ++I)
 	{
-		Command(Group, Trace);
+		const std::size_t Next = (First + I) % Squads.size();
+		if (Command(Squads[Next], MayPlan > 0, Trace))
+		{
+			--MayPlan;
+			SquadCursor = Next + 1;
+		}
 	}
 	std::erase_if(Squads, [&](const Squad& Group)
 	{
@@ -1022,6 +1086,10 @@ void Battle::Step(double Now, WorldQuery& World)
 	int Thinks = 0;
 	for (int I = 0; I < Agents.Slots() && Thinks < Settings.MaxThinksPerStep; ++I)
 	{
+		if (Thinks && Terrain.NodesWalked() - Before >= Settings.NodesPerStep)
+		{
+			break;
+		}
 		ThinkCursor = ThinkCursor + 1 < Agents.Slots() ? ThinkCursor + 1 : 0;
 		Agent* Me = Agents.At(ThinkCursor);
 		if (Me && Me->NextThink <= Time)
@@ -1038,8 +1106,10 @@ void Battle::Step(double Now, WorldQuery& World)
 			Drive(*Me, Agents.IdAt(Slot));
 		}
 	}
-	Terrain.Update(Trace, 24); // decisions first, then whatever is left reads the map
+	// Decisions first, then whatever is left reads the map.
+	Terrain.Update(Trace, Terrain.NodesWalked() - Before < Settings.NodesPerStep / 2 ? 24 : 6);
 	LastTraces += Trace.Used();
+	LastNodes = int(Terrain.NodesWalked() - Before);
 }
 
 const Order* Battle::GetOrder(AgentId Who) const
@@ -1061,7 +1131,7 @@ AgentView Battle::View(AgentId Who) const
 	{
 		const Squad* Group = SquadOf(*Me);
 		Result = {&Me->Mind, &Me->Out, &Me->Task, &Me->Path, Me->Morale, Me->Suppression, Me->Focus, Me->Facts,
-			Group && Group->Leader == Who, Group ? Group->Current : Tactic::None};
+			Group && Group->Leader == Who, Group ? Group->Current : Tactic::None, Me->Unanswered};
 	}
 	return Result;
 }

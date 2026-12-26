@@ -1,10 +1,13 @@
+#include "AIController.h"
 #include "Engine/Engine.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/DamageType.h"
+#include "GameFramework/Pawn.h"
 #include "Misc/AutomationTest.h"
 #include "TacticalAIComponent.h"
+#include "TacticalAISettings.h"
 #include "TacticalAISubsystem.h"
 #include "TacticalAITestListener.h"
 #include "TacticalArchetype.h"
@@ -172,10 +175,24 @@ bool FTacticalAINoiseTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("nobody we fight"), Subsystem->ReportNoise(Target, Target->GetActorLocation(), 9000.f));
 	Subsystem->AddTarget(Target);
 	Test.Run(0.5f);
-	TestFalse(TEXT("quiet so far"), One->Explain().Contains(TEXT("learned")));
 	Target->MakeNoise(1.f, Target, Target->GetActorLocation(), 9000.f);
 	Test.Run(0.5f);
-	TestTrue(TEXT("heard Make Noise"), One->Explain().Contains(TEXT("learned")));
+	TestFalse(TEXT("Make Noise is left alone unless asked for"), One->Explain().Contains(TEXT("learned")));
+
+	UTacticalAISettings* Settings = GetMutableDefault<UTacticalAISettings>();
+	const bool bBefore = Settings->bHearMakeNoise;
+	Settings->bHearMakeNoise = true;
+	{
+		FScopedTestWorld Other;
+		UTacticalAIComponent* Listens = Other.Agent(0.);
+		ACharacter* Loud = Other.Spawn(-1500.);
+		UTacticalAISubsystem::Get(Other.World)->AddTarget(Loud);
+		Other.Run(0.5f);
+		Loud->MakeNoise(1.f, Loud, Loud->GetActorLocation(), 9000.f);
+		Other.Run(0.5f);
+		TestTrue(TEXT("heard Make Noise"), Listens->Explain().Contains(TEXT("learned")));
+	}
+	Settings->bHearMakeNoise = bBefore;
 
 	UTacticalAIComponent* Two = Test.Agent(200.);
 	TestTrue(TEXT("shot reported"), Subsystem->ReportShot(Target, Target->GetActorLocation(), FVector(5000., 0., 0.)));
@@ -211,6 +228,104 @@ bool FTacticalAIDeathTest::RunTest(const FString& Parameters)
 	Subsystem->AddTarget(Test.Spawn(1500.));
 	Test.Run(3.f);
 	TestEqual(TEXT("it is gone and the other one goes on"), Subsystem->GetAgentCount(), 1);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTacticalAIControllerTest, "Reuse.TacticalAI.LosingTheControllerCountsAsDeath",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FTacticalAIControllerTest::RunTest(const FString& Parameters)
+{
+	FScopedTestWorld Test;
+	UTacticalAIComponent* Never = Test.Agent(0.);
+	UTacticalAIComponent* Had = Test.Agent(300.);
+	AAIController* Controller = Test.World->SpawnActor<AAIController>(AAIController::StaticClass(), FVector::ZeroVector, FRotator::ZeroRotator);
+	Controller->Possess(Had->GetOwner<APawn>());
+	Test.Run(0.2f);
+	TestTrue(TEXT("both fight"), Never->IsInFight() && Had->IsInFight());
+	Controller->UnPossess(); // what most games do to the dead
+	Test.Run(0.2f);
+	TestFalse(TEXT("whoever lost it is dead"), Had->IsInFight());
+	TestTrue(TEXT("whoever has none yet is not"), Never->IsInFight());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTacticalAIForgottenTest, "Reuse.TacticalAI.SaysWhatTheGameForgot",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FTacticalAIForgottenTest::RunTest(const FString& Parameters)
+{
+	AddExpectedError(TEXT("nobody listens"));
+	AddExpectedError(TEXT("cannot be a target"));
+	FScopedTestWorld Test;
+	UTacticalAIComponent* Agent = Test.Agent(0.);
+	UTacticalAISubsystem* Subsystem = UTacticalAISubsystem::Get(Test.World);
+	TestTrue(TEXT("target added"), Subsystem->AddTarget(Test.Spawn(900.)));
+	TestFalse(TEXT("agents do not fight each other"), Subsystem->AddTarget(Agent->GetOwner()));
+	Test.Run(3.f); // it wants to shoot, and OnOrder is not bound
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTacticalAICloakTest, "Reuse.TacticalAI.DoesNotSeeTheCloaked",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FTacticalAICloakTest::RunTest(const FString& Parameters)
+{
+	FScopedTestWorld Test;
+	UTacticalAIComponent* Agent = Test.Agent(0.);
+	UTacticalAISubsystem* Subsystem = UTacticalAISubsystem::Get(Test.World);
+	ACharacter* Target = Test.Spawn(900.);
+	TestFalse(TEXT("not a target yet"), Subsystem->SetTargetHidden(Target, true));
+	Subsystem->AddTarget(Target);
+	TestTrue(TEXT("cloaked"), Subsystem->SetTargetHidden(Target, true));
+	Test.Run(2.f);
+	TestFalse(TEXT("nothing seen"), Agent->GetOrder().bActive);
+	Subsystem->SetTargetHidden(Target, false);
+	Target->SetActorHiddenInGame(true);
+	Test.Run(2.f);
+	TestFalse(TEXT("hidden actors are cloaked"), Agent->GetOrder().bActive);
+	Target->SetActorHiddenInGame(false);
+	Test.Run(2.f);
+	TestTrue(TEXT("seen"), Agent->GetOrder().bActive);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTacticalAIWantedMoveTest, "Reuse.TacticalAI.TellsOthersWhereItWantsToGo",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FTacticalAIWantedMoveTest::RunTest(const FString& Parameters)
+{
+	FScopedTestWorld Test;
+	UTacticalAIComponent* Agent = Test.Agent(0.);
+	FVector Velocity, Next;
+	float Remaining = 0.f;
+	TestNotNull(TEXT("others look for this name"), Agent->FindFunction(TEXT("GetWantedMove")));
+	TestNotNull(TEXT("and this one"), Agent->FindFunction(TEXT("SetMovedByOthers")));
+	Test.Run(0.5f);
+	TestFalse(TEXT("nothing to do"), Agent->GetWantedMove(Velocity, Next, Remaining));
+	TestTrue(TEXT("so it waits"), Remaining >= 0.f);
+
+	// Without a navmesh path following cannot walk, so here the game would.
+	UTacticalAIComponent* Walker = Test.Agent(300.);
+	Walker->Leave(false);
+	TestFalse(TEXT("out of the fight"), Walker->GetWantedMove(Velocity, Next, Remaining));
+	TestTrue(TEXT("nobody knows a way"), Remaining < 0.f);
+	Walker->Archetype = NewObject<UTacticalBrute>();
+	Walker->Squad = -1;
+	Walker->bMoveCharacter = false;
+	Walker->Join();
+	Walker->SetMovedByOthers(true); // or it would give up after a while, because it does not get any closer
+	UTacticalAISubsystem::Get(Test.World)->AddTarget(Test.Spawn(2500.));
+	Test.Run(3.f);
+	TestTrue(TEXT("on its way"), Walker->GetOrder().bMove);
+	TestTrue(TEXT("and says so"), Walker->GetWantedMove(Velocity, Next, Remaining));
+	TestTrue(TEXT("towards the target"), Velocity.X > 100. && Remaining > 0.f);
+	Test.Run(6.f);
+	TestTrue(TEXT("keeps its aim while others move it"), Walker->GetWantedMove(Velocity, Next, Remaining));
+	Walker->SetMovedByOthers(false);
+	Walker->Status.bDowned = true;
+	Test.Run(0.5f);
+	TestTrue(TEXT("stands on purpose"), !Walker->GetWantedMove(Velocity, Next, Remaining) && Remaining >= 0.f);
 	return true;
 }
 

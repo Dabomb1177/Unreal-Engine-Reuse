@@ -14,9 +14,11 @@ struct BattleSettings
 	AdaptationSettings Adaptation;
 	double ThinkEvery = 0.25;  // seconds between decisions of one agent; surprises are handled at once
 	int MaxThinksPerStep = 8;
+	int NodesPerStep = 3000;   // map nodes to search per step; whoever is still to think then has to wait for the next one
 	int SightTraces = 60;      // line traces per step to look for enemies
 	int MapTraces = 80;        // line traces per step to read the map and to check places
 	bool bCoordinate = true;   // false: everybody fights alone and says nothing
+	int ExpectedEnemies = 0;   // how many squads reckon with before they have met them; 0: as many as they are themselves
 	std::uint64_t Seed = 1;
 };
 
@@ -25,11 +27,13 @@ struct AgentInput
 {
 	Vec3 Position; // feet
 	Vec3 Facing{1.0, 0.0, 0.0};
+	double EyeHeight = 150.0; // above the feet; lower while ducking, and then nothing is seen over the cover
 	double Health = 1.0; // 0 to 1
 	double Ammo = 1.0;   // share of the magazine
 	bool bHasReserve = true;
 	int Throwables = 0;
 	bool bDowned = false; // alive, but only an ally can get them up
+	bool bMovedByOthers = false; // for a moment, for instance to free it: no progress is no reason to give up
 };
 
 /** The truth about one enemy. Agents get to know it only through their senses. */
@@ -38,6 +42,7 @@ struct EnemyInput
 	Vec3 Position; // feet
 	Vec3 Velocity;
 	double Height = 180.0;
+	bool bHidden = false; // cloaked: nobody can see it and nobody gets a hint, but it is still heard and felt
 };
 
 /** What an agent should be doing right now. */
@@ -51,6 +56,7 @@ struct Order
 	bool bMove = false;
 	Vec3 Destination;          // the next waypoint; walk there by the usual shortest way
 	Vec3 FinalDestination;
+	double WayLeft = 0.0;      // cm to FinalDestination; negative when it just heads straight for its target without knowing a way
 	Vec3 LookAt;
 	EnemyId Target = NoId;
 	AgentId Ally = NoId;       // the comrade to help up
@@ -92,7 +98,7 @@ struct Duty
 {
 	Role Task = Role::None;
 	int Side = 0;
-	double GoAt = Never;       // flankers and rushers wait for this moment
+	double GoAt = Never;       // flankers and rushers wait for this moment; the signal moves it forward
 	double ConfirmedAt = Never;
 	NodeId Watch = NoId;       // where the enemy is expected to come through
 	NodeId Post = NoId;        // from where to receive it
@@ -112,6 +118,7 @@ struct AgentView
 	FactSet Facts = 0;
 	bool bLeader = false;
 	Tactic SquadTactic = Tactic::None;
+	int Unanswered = 0; // blows, reloads and the like that ran out of time since FinishAction was last called
 };
 
 /** All squads of one side and what they know, plan and do. Copying it copies the whole situation. */
@@ -132,7 +139,8 @@ public:
 	/** Only agents that see it happen know that an enemy died. */
 	bool RemoveEnemy(EnemyId Foe, bool bDied);
 
-	/** A sound made by an enemy that carries Radius cm in the open. It follows walkable space and is dampened by walls. */
+	/** A sound made by an enemy that carries Radius cm in the open. It follows walkable space and is dampened by walls.
+	 * It is heard during the next steps, a few sounds in each. */
 	void ReportNoise(EnemyId Foe, const Vec3& Position, double Radius);
 	void ReportHit(AgentId Who, EnemyId By, double Damage);
 	/** Bullets passed close by. Amount 1 pins an agent down completely. */
@@ -143,6 +151,9 @@ public:
 	bool SetFact(AgentId Who, int CustomFact, bool bValue);
 	/** The game carried out the action of the order with this serial, or could not. Late answers are ignored. */
 	bool FinishAction(AgentId Who, std::uint32_t Serial, bool bSuccess);
+
+	/** Squads know how many opponents came, for example how many players there are, but not where or how they are. */
+	void SetExpectedEnemies(int Count) { Settings.ExpectedEnemies = Count; }
 
 	/** Senses, thinks and updates orders. Time must not go backwards. */
 	void Step(double Now, WorldQuery& World);
@@ -162,6 +173,8 @@ public:
 	std::vector<LogEntry> RecentLog(AgentId Who, int MaxCount) const;
 	/** Traces used by the last step. */
 	int TracesUsed() const { return LastTraces; }
+	/** Map nodes searched by the last step. */
+	int NodesUsed() const { return LastNodes; }
 
 private:
 	struct SightMeter
@@ -205,6 +218,8 @@ private:
 		int Step = 0;
 		int Action = -1;
 		double ActionSince = Never;
+		int Unanswered = 0;           // see AgentView
+		double Tallest = 0.0;         // the height of its eyes while it stands
 		double PlannedAt = Never;
 		std::vector<double> ActionBlocked;
 		std::vector<double> GoalRested;
@@ -235,6 +250,7 @@ private:
 		double NoiseAt = Never;
 		double NoiseRadius = 0.0;
 		Vec3 NoisePosition;
+		bool bNoisePending = false; // nobody has heard it yet
 		// what agents saw during this step
 		double SeenRange = Infinite;
 		Vec3 SeenFrom;
@@ -251,6 +267,7 @@ private:
 		double Since = Never;
 		double NextPlan = Never;
 		double AttackSince = Never;
+		double ReadyAt = Never;   // since when a flanker has been waiting for the signal
 		Vec3 TargetAnchor;        // where the target has been staying
 		double SettledSince = Never;
 		double Coming = 0.7;      // see SquadView; until somebody has been seen, expect them to come
@@ -259,6 +276,7 @@ private:
 		double ContactAt = Never; // when somebody last saw an enemy, as far as the leader knows
 		double Patience = 1.0;    // see SquadView
 		int Losses = 0;
+		int Kills = 0;            // during the present fight, as far as the leader knows
 		double ThrownAt = Never;
 		NodeId Watch = NoId;
 		Vec3 Rally;
@@ -281,6 +299,8 @@ private:
 	// senses
 	void Look(WorldQuery& World);
 	void LookAt(Agent& Viewer, AgentId Id, int EnemySlot, WorldQuery& World);
+	void Listen(std::int64_t MaxWalked);
+	void Hear(const Enemy& Maker);
 	void WatchHabits(double Elapsed);
 	void GiveHints();
 	Vec3 Blur(const Vec3& Position, double Error);
@@ -305,7 +325,9 @@ private:
 		}
 	}
 	void ChooseLeader(Squad& Group);
-	void Command(Squad& Group, Tracer& Trace);
+	void CountKill(const Agent& Member, AgentId Id);
+	/** Gives the signal when it is time. Plans as well when that is due and allowed; returns whether it did. */
+	bool Command(Squad& Group, bool bMayPlan, Tracer& Trace);
 	void PlanAmbush(Squad& Group, const SquadView& Situation, Tracer& Trace);
 	void Launch(Agent& Flanker, double GoAt);
 	void SynchroniseAttack(Squad& Group);
@@ -318,7 +340,8 @@ private:
 	void ReadFacts(Agent& Me, AgentId Id, Tracer& Trace);
 	int ChooseGoal(Agent& Me) const;
 	void BuildActions(const Agent& Me);
-	bool UpdatePlan(Agent& Me, AgentId Id);
+	void Decide(Agent& Me, AgentId Id, Tracer& Trace);
+	bool UpdatePlan(Agent& Me, AgentId Id, int Goal);
 	void Fail(Agent& Me, AgentId Id, int Which);
 	bool IsStillGood(const Agent& Me, Tracer& Trace);
 	bool CanShootFrom(const Agent& Me, NodeId Where, Tracer& Trace);
@@ -354,9 +377,13 @@ private:
 	int PairCursor = 0;
 	int ThinkCursor = 0;
 	int LastTraces = 0;
+	int LastNodes = 0;
+	int NoiseCursor = 0;
+	std::size_t SquadCursor = 0;
 
 	// Working memory.
 	KnowledgeScratch MindScratch;
+	std::vector<std::uint8_t> Hopeless; // goals nothing can be done about, for the agent that thinks
 	MarkSet<double> Heard; // walking distance from a noise
 	Planner Plans;
 	std::vector<PlannerAction> Actions;

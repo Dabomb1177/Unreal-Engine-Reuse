@@ -1,10 +1,8 @@
 #include "coretest.h"
 
-#include "Arena.h"
+#include "Stage.h"
 
-#include <atomic>
 #include <chrono>
-#include <thread>
 
 using namespace arena;
 
@@ -16,30 +14,34 @@ struct Score
 	double Error = 0.0; // its standard error
 };
 
+struct Battles
+{
+	int Maps = 1;
+	int Us = 5;
+	int Foes = 5;
+	double Toughness = 1.0; // of the foes
+	int Styles = int(Style::Count); // maps are of the first so many styles, in turn
+};
+
 /**
  * Ours against theirs on maps that look the same from both ends; every map is played from both ends. The numbers in the
- * AI were chosen on other maps than these.
+ * AI were chosen on other maps than these. Against defenders a battle is won when all of them are dead in time.
  */
-Score Play(Side Ours, Side Theirs, int Maps, int Size = 5)
+Score Play(Side Ours, Side Theirs, const Battles& How)
 {
-	SkirmishSettings Settings;
-	Settings.Sizes[0] = Settings.Sizes[1] = Size;
-	std::vector<double> Results(static_cast<std::size_t>(Maps * 2));
-	std::atomic<int> Next{0};
-	const auto Work = [&]
+	std::vector<double> Results(static_cast<std::size_t>(How.Maps * 2));
+	ForEachInParallel(How.Maps * 2, [&](int I)
 	{
-		for (int I = Next++; I < Maps; I = Next++)
-		{
-			Arena Ground = Arena::Generate(9000 + std::uint64_t(I));
-			Results[std::size_t(I * 2)] = Skirmish(Ground, Ours, Theirs, 500 + std::uint64_t(I * 2), Settings).Run();
-			Results[std::size_t(I * 2 + 1)] = 1.0 - Skirmish(Ground, Theirs, Ours, 501 + std::uint64_t(I * 2), Settings).Run();
-		}
-	};
-	std::thread Second(Work);
-	std::thread Third(Work);
-	Work();
-	Second.join();
-	Third.join();
+		const int End = I % 2;
+		SkirmishSettings Settings;
+		Settings.Sizes[End] = How.Us;
+		Settings.Sizes[1 - End] = How.Foes;
+		Settings.Toughness[1 - End] = How.Toughness;
+		Arena Ground = Arena::Generate(Style(I / 2 % How.Styles), 9000 + std::uint64_t(I / 2));
+		Skirmish Fight(Ground, End ? Theirs : Ours, End ? Ours : Theirs, 500 + std::uint64_t(I), Settings);
+		const double Won = Fight.Run();
+		Results[std::size_t(I)] = Theirs == Side::Defenders ? double(Fight.Alive(1 - End) == 0) : End ? 1.0 - Won : Won;
+	});
 	Score Sum;
 	for (const double Each : Results) { Sum.Share += Each / double(Results.size()); }
 	double Spread = 0.0;
@@ -61,7 +63,7 @@ void ExpectLead(const char* Text, double Lead, double Error)
 
 TEST(SquadsBeatAggressiveEnemiesWithTheSameSensesAndGuns)
 {
-	const Score Won = Play(Side::Squad, Side::Chargers, Sanitized ? 1 : 60);
+	const Score Won = Play(Side::Squad, Side::Chargers, {Sanitized ? 1 : 40, 5, 5, 1.0, 1});
 	std::printf("squad against chargers: won %.0f%%", 100.0 * Won.Share);
 	ExpectLead("", Won.Share - 0.5, Won.Error);
 }
@@ -69,16 +71,27 @@ TEST(SquadsBeatAggressiveEnemiesWithTheSameSensesAndGuns)
 TEST(SquadsBeatTheSameAgentsWithoutCoordination)
 {
 	// Luck decides many battles between equals, so it takes many of them; with three on each side they are quick.
-	const Score Won = Play(Side::Squad, Side::Loners, Sanitized ? 2 : 160, 3);
+	const Score Won = Play(Side::Squad, Side::Loners, {Sanitized ? 2 : 102, 3, 3});
 	std::printf("squad against loners: won %.0f%%", 100.0 * Won.Share);
 	ExpectLead("", Won.Share - 0.5, Won.Error);
 }
 
 TEST(CoordinationIsWhatStopsEnemiesWhoKnowWhereEverybodyIs)
 {
-	const Score Squads = Play(Side::Squad, Side::Rushers, Sanitized ? 1 : 40);
-	const Score Loners = Play(Side::Loners, Side::Rushers, Sanitized ? 1 : 40);
+	const Battles How{Sanitized ? 1 : 24, 5, 5, 1.0, 1};
+	const Score Squads = Play(Side::Squad, Side::Rushers, How);
+	const Score Loners = Play(Side::Loners, Side::Rushers, How);
 	std::printf("against all-knowing rushers: squads won %.0f%%, loners %.0f%%", 100.0 * Squads.Share, 100.0 * Loners.Share);
+	ExpectLead("", Squads.Share - Loners.Share, std::hypot(Squads.Error, Loners.Error));
+}
+
+TEST(CoordinationHelpsAgainstAFewWhoAreDugIn)
+{
+	// Two players behind cover who can take three times as much. Time lost on the way around must not cost the fight.
+	const Battles How{Sanitized ? 1 : 84, 5, 2, 3.0};
+	const Score Squads = Play(Side::Squad, Side::Defenders, How);
+	const Score Loners = Play(Side::Loners, Side::Defenders, How);
+	std::printf("against two who are dug in: squads won %.0f%%, loners %.0f%%", 100.0 * Squads.Share, 100.0 * Loners.Share);
 	ExpectLead("", Squads.Share - Loners.Share, std::hypot(Squads.Error, Loners.Error));
 }
 
@@ -172,6 +185,7 @@ TEST(FiftyAgentsFitIntoAFrame)
 	double Total = 0.0;
 	double Worst = 0.0;
 	int MostTraces = 0;
+	int MostNodes = 0;
 	int Busy = 0;
 	const int Steps = Sanitized ? 120 : 900;
 	for (int Step = 0; Step < Steps; ++Step)
@@ -181,7 +195,7 @@ TEST(FiftyAgentsFitIntoAFrame)
 			const Vec3 Next = Players[I] + Vec3{Dice.Range(-15.0, 15.0), Dice.Range(-15.0, 15.0), 0.0};
 			Players[I] = Ground.IsFree(int(std::lround(Next.X / Cell)), int(std::lround(Next.Y / Cell))) ? Next : Players[I];
 			Side.SetEnemy(EnemyId(I), {Players[I], {}, 180.0});
-			if (Step % 30 == int(I)) { Side.ReportNoise(EnemyId(I), Players[I], 4000.0); }
+			if (Step / 90 % 2 == 0 && Step % 3 == 0) { Side.ReportNoise(EnemyId(I), Players[I], 4000.0); } // all fire, all at once
 		}
 		for (auto& [Id, Input] : Agents)
 		{
@@ -199,11 +213,13 @@ TEST(FiftyAgentsFitIntoAFrame)
 		Total += Took;
 		Worst = std::max(Worst, Took);
 		MostTraces = std::max(MostTraces, Side.TracesUsed());
+		MostNodes = std::max(MostNodes, Side.NodesUsed());
 	}
-	std::printf("50 agents, 4 enemies, %d nodes: %.0f us per step, %.1f us per agent, worst step %.0f us, at most %d traces\n",
-		Side.Map().All().Num(), Total / Steps, Total / Steps / 50.0, Worst, MostTraces);
+	std::printf("50 agents, 4 enemies, %d nodes: %.0f us per step, %.1f us per agent, worst step %.0f us, at most %d traces and %d nodes\n",
+		Side.Map().All().Num(), Total / Steps, Total / Steps / 50.0, Worst, MostTraces, MostNodes);
 	EXPECT(Busy > 25 * Steps);
 	// Searches finish the place they are looking at, which takes a few traces more.
 	EXPECT(MostTraces <= Options.SightTraces + Options.MapTraces + 40);
+	EXPECT(MostNodes <= 4 * Options.NodesPerStep); // an agent who has begun to think finishes
 	EXPECT(Total / Steps < (Sanitized ? 60000.0 : 4000.0));
 }

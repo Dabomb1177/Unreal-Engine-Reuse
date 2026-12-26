@@ -28,11 +28,18 @@ public:
 	bool AddTarget(AActor* Target);
 
 	/**
-	 * Agents forget about this actor until AddTarget, or until the player has another pawn. For players who are down,
-	 * dead or invisible. bDied: agents who see it know that they won, the others keep looking.
+	 * Agents forget about this actor until AddTarget, or until the player has another pawn. For players who are down or
+	 * dead. bDied: agents who see it know that they won, the others keep looking. Otherwise all forget it at once.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "Tactical AI")
 	bool RemoveTarget(AActor* Target, bool bDied);
+
+	/**
+	 * For a target that is cloaked or in disguise: nobody can see it, but it can be heard, and agents remember where it was.
+	 * Actors hidden with Set Actor Hidden In Game are cloaked by themselves. False when the actor is no target.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Tactical AI")
+	bool SetTargetHidden(AActor* Target, bool bHidden);
 
 	/** A sound made by a target. Range is how many cm it carries in the open; walls and detours shorten that. */
 	UFUNCTION(BlueprintCallable, Category = "Tactical AI")
@@ -77,6 +84,7 @@ private:
 		TWeakObjectPtr<AActor> Actor;
 		bool bAutomatic = false; // the pawn of a player
 		bool bPresent = false;
+		bool bHidden = false;
 		double NextStep = 0.;
 	};
 

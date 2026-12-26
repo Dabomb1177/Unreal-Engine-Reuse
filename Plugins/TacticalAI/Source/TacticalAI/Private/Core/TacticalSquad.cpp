@@ -176,6 +176,7 @@ SquadPlan PlanSquad(const SquadView& View, Tactic Current, double CurrentAge)
 	double Health = 0.0;
 	double Morale = 0.0;
 	int Guns = 0;
+	int Loose = 0; // flankers on their way to the target
 	Vec3 Center;
 	for (const MemberView& Member : View.Members)
 	{
@@ -188,6 +189,7 @@ SquadPlan PlanSquad(const SquadView& View, Tactic Current, double CurrentAge)
 		Health += Bound01(Member.Health);
 		Morale += Bound01(Member.Morale);
 		Guns += Member.bHasGun;
+		Loose += Member.Current == Role::Flank && View.SinceGo > 0.0 && View.SinceGo < 10.0;
 		Center = Center + Member.Position;
 	}
 	const int Count = int(Able.size());
@@ -218,11 +220,13 @@ SquadPlan PlanSquad(const SquadView& View, Tactic Current, double CurrentAge)
 		const double Settled = Bound01(View.TargetStill / 5.0);
 		const double DugIn = Settled * Bound01(View.Shelter);
 		const double Thin = Bound01(1.0 - Strength / 0.4); // without superior numbers, splitting up loses fights
-		At(Tactic::Assault) = Fresh * (0.2 + 0.3 * Strength + 0.1 * Settled + 0.35 * DugIn + 0.15 * View.Camping - 0.1 * View.Rushing - 0.6 * Thin);
-		// Trading shots from afar is no way to use superior numbers: once the assault has had its time, close in.
 		const double Superior = Bound01(Strength * 1.5 - 0.3);
-		const double Ripe = Bound01((View.SinceGo - 2.0) / 6.0);
-		At(Tactic::Push) = Fresh * (0.75 * Melee + (0.6 * Bound01(1.6 - Range / 2000.0) + 0.8 * Ripe) * Superior + 0.1 * View.Camping);
+		// Getting around a target takes time in which only half of the squad fights. Whoever is clearly superior does better
+		// to go in together at once, and so does everybody after the flankers have been let loose.
+		At(Tactic::Assault) = Fresh * (0.2 + 0.3 * Strength + 0.1 * Settled + 0.35 * DugIn + 0.15 * View.Camping - 0.1 * View.Rushing - 0.6 * Thin)
+			* (1.0 - 0.5 * Superior);
+		const double Near = Bound01(1.9 - Range / 2500.0);
+		At(Tactic::Push) = Fresh * (0.75 * Melee + (0.7 * Near + (View.SinceGo > 0.0 ? 0.5 : 0.0)) * Superior + 0.1 * View.Camping);
 		At(Tactic::Hold) = Fresh * (0.5 + 0.3 * Bound01(View.Coming) - 0.3 * Strength - 0.3 * DugIn + 0.25 * View.Rushing - 0.5 * (1.0 - Bound01(View.Patience))) * (1.0 - Melee);
 		At(Tactic::Fallback) = Bound01(1.1 * LossShare + 0.9 * (1.0 - Morale) - 0.55) * (Strength < 0.3 ? 1.0 : 0.5);
 	}
@@ -252,11 +256,11 @@ SquadPlan PlanSquad(const SquadView& View, Tactic Current, double CurrentAge)
 	case Tactic::Assault:
 		if (Count > 1)
 		{
-			// Hit the target from the side while the rest pin it down from the front. Until the signal they stay in cover,
-			// so that all guns open up at once.
-			const Role Front = View.SinceGo > 0.0 ? Role::Suppress : Role::Hold;
+			// Hit the target from the side while the rest keep it busy from the front. Until the signal only one of them has
+			// orders to pin it down; the others fight as they see fit, because waiting in silence loses more than it gains.
+			const Role Front = View.SinceGo > 0.0 ? Role::Suppress : Role::None;
 			const bool bWide = View.Camping > 0.3 && Count >= 4;
-			Add(Front);
+			Add(Role::Suppress);
 			Add(Role::Flank);
 			Add(Front);
 			Add(View.Flanking > 0.3 ? Role::Overwatch : Role::Flank);
@@ -273,9 +277,13 @@ SquadPlan PlanSquad(const SquadView& View, Tactic Current, double CurrentAge)
 		{
 			Add(Role::Suppress);
 		}
+		for (int I = 0; I < Loose; ++I)
+		{
+			Add(Role::Flank); // whoever has just been let loose finishes that first
+		}
 		while (int(Slots.size()) < Count)
 		{
-			Add(Slots.size() % 3 == 2 ? Role::Flank : Role::Rush);
+			Add(!Loose && Slots.size() % 3 == 2 ? Role::Flank : Role::Rush);
 		}
 		break;
 	case Tactic::Hold:

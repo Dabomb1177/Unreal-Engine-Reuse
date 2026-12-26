@@ -53,10 +53,9 @@ double Battle::UsefulRange(const Agent& Me) const
 
 void Battle::RuleOutSeenPlaces(Agent& Me, WorldQuery& World, Tracer& Trace)
 {
-	const MapNode* Here = Terrain.Find(Me.Node);
-	if (!Here)
+	if (!Terrain.Find(Me.Node) || Me.Input.EyeHeight < 0.75 * Me.Tallest)
 	{
-		return;
+		return; // what can be seen from a place is only known for those who stand
 	}
 	const Archetype& Type = TypeOf(Me);
 	const double Edge = std::cos(Bound(Type.FieldOfView, 1.0, 360.0) * 0.5 * 0.0174532925);
@@ -242,6 +241,10 @@ int Battle::ChooseGoal(Agent& Me) const
 	for (std::size_t I = 0; I < Rules.Goals.size(); ++I)
 	{
 		const GoalDef& Goal = Rules.Goals[I];
+		if (Hopeless[I])
+		{
+			continue;
+		}
 		double Score = Goal.Utility(Me.Axes);
 		const double Plain = Score;
 		if (Goal.Wants.HoldsIn(Me.Facts) || Time < Me.GoalRested[I])
@@ -251,7 +254,7 @@ int Battle::ChooseGoal(Agent& Me) const
 		else if (int(I) == Me.Goal)
 		{
 			// Stick with it, most of all right after starting, unless something is clearly more important.
-			Score = Score * (1.1 + 0.25 * std::exp(-(Time - Me.GoalSince) / 2.0)) + 0.02;
+			Score = Score * (1.1 + 0.35 * std::exp(-(Time - Me.GoalSince) / 2.0)) + 0.02;
 		}
 		if (Score > BestScore)
 		{
@@ -289,14 +292,21 @@ void Battle::BuildActions(const Agent& Me)
 	}
 }
 
-/** Makes sure there is a plan and that Action is its current step. Returns false when nothing can be done about the goal. */
-bool Battle::UpdatePlan(Agent& Me, AgentId Id)
+/**
+ * Makes sure there is a plan for this goal and that Action is its current step. When nothing can be done about the goal,
+ * returns false and leaves everything as it was, so that whatever is going on for another one is not interrupted.
+ */
+bool Battle::UpdatePlan(Agent& Me, AgentId Id, int Goal)
 {
-	const Condition& Wants = TypeOf(Me).Rules.Goals[std::size_t(Me.Goal)].Wants;
-	int First = Me.Steps.bFound ? Planner::Resume(Actions, Me.Steps, Me.Facts, Wants) : -1;
+	const Condition& Wants = TypeOf(Me).Rules.Goals[std::size_t(Goal)].Wants;
+	int First = Goal == Me.Goal && Me.Steps.bFound ? Planner::Resume(Actions, Me.Steps, Me.Facts, Wants) : -1;
 	if (First < 0 || Time - Me.PlannedAt > 1.5)
 	{
 		const Plan Fresh = Plans.Find(Actions, Me.Facts, Wants);
+		if (First < 0 && (!Fresh.bFound || Fresh.Count == 0))
+		{
+			return false;
+		}
 		Me.PlannedAt = Time;
 		double Left = 0.0;
 		for (int I = First; First >= 0 && I < Me.Steps.Count; ++I)
@@ -304,19 +314,19 @@ bool Battle::UpdatePlan(Agent& Me, AgentId Id)
 			Left += Actions[std::size_t(Me.Steps.Steps[std::size_t(I)])].Cost;
 		}
 		// A plan under way is only dropped for one that is clearly cheaper.
-		if (First < 0 || (Fresh.bFound && Fresh.Cost < 0.6 * Left))
+		if (First < 0 || (Fresh.bFound && Fresh.Count > 0 && Fresh.Cost < 0.6 * Left))
 		{
+			if (Goal != Me.Goal)
+			{
+				Me.Goal = Goal;
+				Me.GoalSince = Time;
+				Me.Action = -1;
+				Note(Id, LogKind::Goal, Goal, Me.NextBest, Me.GoalScore, Me.NextBestScore);
+			}
 			Me.Steps = Fresh;
 			First = 0;
-			if (Fresh.bFound)
-			{
-				Note(Id, LogKind::Plan, Me.Goal, Fresh.Count, Fresh.Cost, Fresh.Expanded);
-			}
+			Note(Id, LogKind::Plan, Goal, Fresh.Count, Fresh.Cost, Fresh.Expanded);
 		}
-	}
-	if (!Me.Steps.bFound || Me.Steps.Count == 0)
-	{
-		return false;
 	}
 	const int Next = Me.Steps.Steps[std::size_t(First)];
 	Me.Step = First;
@@ -374,31 +384,41 @@ void Battle::Think(Agent& Me, AgentId Id, WorldQuery& World, Tracer& Trace)
 	ReadFacts(Me, Id, Trace);
 	BuildActions(Me);
 
-	for (int Attempt = 0; Attempt < 5; ++Attempt)
+	const int Was = Me.Action;
+	const double Since = Me.ActionSince;
+	const std::uint32_t Serial = Me.Out.Serial;
+	const double Lasts = Was >= 0 ? TypeOf(Me).Rules.Actions[std::size_t(Was)].Duration : 0.0;
+	Decide(Me, Id, Trace);
+	if (Was >= 0 && Me.Action == Was && !(Lasts > 0.0 && Time - Since >= Lasts))
+	{
+		// It thought of something else and came back to what it is doing. For the game nothing has happened.
+		Me.ActionSince = Since;
+		Me.Out.Serial = Serial;
+	}
+}
+
+/** Chooses goal, plan, action and place. */
+void Battle::Decide(Agent& Me, AgentId Id, Tracer& Trace)
+{
+	Hopeless.assign(TypeOf(Me).Rules.Goals.size(), 0);
+	for (int Attempt = 0; Attempt < 5;)
 	{
 		const int Goal = ChooseGoal(Me);
-		if (Goal != Me.Goal)
-		{
-			Me.Goal = Goal;
-			Me.GoalSince = Time;
-			Me.Steps = {};
-			Me.Action = -1;
-			if (Goal >= 0)
-			{
-				Note(Id, LogKind::Goal, Goal, Me.NextBest, Me.GoalScore, Me.NextBestScore);
-			}
-		}
 		if (Goal < 0)
 		{
+			Me.Goal = Me.Action = -1;
+			Me.Steps = {};
 			Me.GoesFor = Spot::Here;
 			Me.Path.clear();
 			return;
 		}
-		if (!UpdatePlan(Me, Id))
+		if (!UpdatePlan(Me, Id, Goal))
 		{
 			Me.GoalRested[std::size_t(Goal)] = Time + 1.0; // look at it again soon
+			Hopeless[std::size_t(Goal)] = 1;
 			continue;
 		}
+		++Attempt;
 		const ActionDef& Doing = TypeOf(Me).Rules.Actions[std::size_t(Me.Action)];
 		const double Age = Time - Me.ActionSince;
 		if (Doing.Duration > 0.0 && Age >= Doing.Duration)
@@ -410,6 +430,7 @@ void Battle::Think(Agent& Me, AgentId Id, WorldQuery& World, Tracer& Trace)
 		}
 		if (Age > Doing.Timeout)
 		{
+			Me.Unanswered += Me.Out.Do != Verb::None && Me.Out.Do != Verb::Fire && Me.Out.Do != Verb::Suppress;
 			Fail(Me, Id, Me.Action);
 			continue;
 		}
@@ -602,7 +623,7 @@ Battle::Placing Battle::FindSpot(Agent& Me, AgentId Id, Spot Where, Tracer& Trac
 		{
 			Found = Terrain.FindFlank(Query, Front, 0, Trace);
 		}
-		if (Found.IsFound() && Found.LastHidden < 0 && Me.Task.Task == Role::Flank && Me.Task.GoAt == Infinite)
+		if (Found.IsFound() && Found.LastHidden < 0 && Me.Task.Task == Role::Flank && Me.Task.GoAt > Time)
 		{
 			ReportReady(Me, Id); // in view from the first step on: keep fighting from here until the signal
 			Found = {};
@@ -824,6 +845,7 @@ bool Battle::FinishAction(AgentId Who, std::uint32_t Serial, bool bSuccess)
 	{
 		return false;
 	}
+	Me->Unanswered = 0;
 	if (!bSuccess)
 	{
 		BuildActions(*Me);
@@ -913,7 +935,12 @@ void Battle::Drive(Agent& Me, AgentId Id)
 			Out.Destination = Me.Path[std::size_t(Me.NextPoint)];
 			Out.FinalDestination = Me.Path.back();
 			const double Left = Distance(Me.Input.Position, Out.Destination);
-			if (Left < Me.ClosestYet - 20.0 || !Out.bMove)
+			Out.WayLeft = Me.Goes.IsFound() ? Left : -1.0;
+			for (std::size_t I = std::size_t(Me.NextPoint) + 1; I < Me.Path.size(); ++I)
+			{
+				Out.WayLeft += Distance(Me.Path[I - 1], Me.Path[I]);
+			}
+			if (Left < Me.ClosestYet - 20.0 || !Out.bMove || Me.Input.bMovedByOthers)
 			{
 				Me.ClosestYet = Left;
 				Me.ProgressAt = Time;
@@ -931,6 +958,7 @@ void Battle::Drive(Agent& Me, AgentId Id)
 	{
 		Out.bMove = true;
 		Out.Destination = Out.FinalDestination = Target->Position; // close enough to simply go for it
+		Out.WayLeft = -1.0;
 	}
 
 	// ---- how to fight on the way
@@ -982,6 +1010,7 @@ void Battle::Drive(Agent& Me, AgentId Id)
 		}
 		Out.Destination = Out.FinalDestination = Me.bDucking ? Cover->Position : Peek->Position;
 		Out.bMove = !IsNear(Me.Input.Position, Out.Destination, 0.4 * Reached);
+		Out.WayLeft = Distance(Me.Input.Position, Out.Destination);
 		Out.bCrouch = Me.bDucking;
 		Out.bMayFire &= !Me.bDucking;
 	}
@@ -989,6 +1018,7 @@ void Battle::Drive(Agent& Me, AgentId Id)
 	{
 		Out.bCrouch = !Out.bMove;
 	}
+	Out.WayLeft = Out.bMove ? Out.WayLeft : 0.0;
 	if (Previous.Serial == Out.Serial && Previous.bActive && Was == Out.Do)
 	{
 		return;
