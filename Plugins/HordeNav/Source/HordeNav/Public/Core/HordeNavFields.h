@@ -7,13 +7,22 @@ namespace reuse::hordenav
 /** Who a field is for: agents of one size and ability. */
 struct FieldSpec
 {
-	float Radius = 0;
+	/** Room it needs on the surface, and the size of its body, which counts for gates and crossings. */
+	float Radius = 0, Body = 0;
 	LinkKinds Kinds = AllKinds;
 	bool operator==(const FieldSpec&) const = default;
 };
 
+/** A cell that a field leads to. Arriving there may have a cost, which makes it a last resort. */
+struct FieldGoal
+{
+	std::int32_t Cell = NoIndex;
+	std::uint32_t Cost = 0;
+	bool operator==(const FieldGoal&) const = default;
+};
+
 /**
- * Flow fields: for every cell, the cost to the nearest of a field's goals and the link to follow.
+ * Flow fields: for every cell, the cost to the cheapest of a field's goals and the link to follow.
  *
  * When goals move or costs change a field is repaired in a second copy, a bounded amount of work per
  * call, while the first copy stays in use. The repair keeps every part of the old field that still
@@ -30,8 +39,8 @@ public:
 	std::int32_t Add(const FieldSpec& Spec);
 	/** The slot may be handed out again by Add. */
 	void Remove(std::int32_t Index);
-	/** Cells to lead to. An unchanged list costs nothing. */
-	void SetGoals(std::int32_t Index, std::span<const std::int32_t> Cells);
+	/** Where to lead to. An unchanged list costs nothing. */
+	void SetGoals(std::int32_t Index, std::span<const FieldGoal> Goals);
 
 	/** Does up to Budget units of work and returns how much it did. One unit is about one cell. */
 	std::int32_t Update(std::int32_t Budget);
@@ -53,13 +62,13 @@ private:
 	{
 		std::vector<std::uint32_t> Costs, Lengths;
 		std::vector<std::int32_t> Next;
-		std::vector<std::int32_t> Goals;
+		std::vector<FieldGoal> Goals;
 	};
 	struct Field
 	{
 		FieldSpec Spec;
 		Layer Front;
-		std::vector<std::int32_t> Wanted;
+		std::vector<FieldGoal> Wanted;
 		std::uint32_t GraphVersion = 0;
 		std::uint32_t LastRepair = 0;
 		bool bUsed = false, bReady = false;
@@ -80,7 +89,10 @@ private:
 	};
 
 	bool IsDirty(const Field& F) const { return F.bUsed && (!F.bReady || F.GraphVersion != G->Version() || F.Wanted != F.Front.Goals); }
-	bool Allows(const FieldSpec& Spec, float Clearance, LinkKind Kind) const { return Clearance >= Spec.Radius && (Spec.Kinds & KindBit(Kind)); }
+	static bool Allows(const FieldSpec& Spec, float Clearance, LinkKind Kind)
+	{
+		return Clearance >= (Kind > LinkKind::Stairs ? Spec.Body : Spec.Radius) && (Spec.Kinds & KindBit(Kind));
+	}
 
 	const Layer& View(std::int32_t Index, std::int32_t Cell) const
 	{

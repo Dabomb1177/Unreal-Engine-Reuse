@@ -139,7 +139,7 @@ struct Split
 	int Changes = 0, MostChanges = 0;
 };
 
-Split RunSplit(bool bNarrow, bool bWide, int Count, float Congestion, const char* Name)
+Split RunSplit(bool bNarrow, bool bWide, int Count, float Congestion, const char* Name, std::uint32_t Seed = 0)
 {
 	HordeConfig Config;
 	Config.Congestion = Congestion;
@@ -147,6 +147,12 @@ Split RunSplit(bool bNarrow, bool bWide, int Count, float Congestion, const char
 	S.bRemoveArrived = true;
 	S.AddPlayer({700, 2200, 300});
 	S.AddCrowd(Count, 100, 60, 1500, 940);
+	Dice D(Seed);
+	for (Sim::Walker& W : S.Walkers)
+	{
+		W.P.X += D.Real(-4, 4);
+		W.P.Y += D.Real(-4, 4);
+	}
 	std::vector<int> Way(S.Walkers.size()), Heads(S.Walkers.size()), Changes(S.Walkers.size());
 	Split R;
 	while (S.Now < 200 && S.Arrived() < Count)
@@ -181,6 +187,22 @@ Split RunSplit(bool bNarrow, bool bWide, int Count, float Congestion, const char
 	std::printf("       narrow %d, wide %d, minds changed %d times, at most %d by one agent\n", R.Narrow, R.Wide, R.Changes, R.MostChanges);
 	return R;
 }
+
+/** Crowds are chaotic: moving everyone by a few centimetres changes the time by some seconds. */
+Split RunSplits(int Count, float Congestion, const char* Name)
+{
+	constexpr int Starts = Slow ? 1 : 3;
+	Split Mean;
+	for (std::uint32_t Seed = 0; Seed < Starts; ++Seed)
+	{
+		const Split One = RunSplit(true, true, Count, Congestion, Name, Seed);
+		Mean.Seconds += One.Seconds / Starts;
+		Mean.Narrow += One.Narrow;
+		Mean.Wide += One.Wide;
+		Mean.Changes += One.Changes;
+	}
+	return Mean;
+}
 }
 
 TEST(HordeSplitsAcrossStaircasesByThroughput)
@@ -188,15 +210,16 @@ TEST(HordeSplitsAcrossStaircasesByThroughput)
 	const int Count = Slow ? 80 : 180;
 	const Split Narrow = RunSplit(true, false, Count, 1, "narrow only");
 	const Split Wide = RunSplit(false, true, Count, 1, "wide only");
-	const Split Blind = RunSplit(true, true, Count, 0, "both, shortest way");
-	const Split Both = RunSplit(true, true, Count, 1, "both, congestion");
+	const Split Blind = RunSplits(Count, 0, "both, shortest way");
+	const Split Both = RunSplits(Count, 1, "both, congestion");
 	const double NarrowRate = Count / Narrow.Seconds, WideRate = Count / Wide.Seconds;
-	const double Ideal = Count / (NarrowRate + WideRate), Share = NarrowRate / (NarrowRate + WideRate), Got = double(Both.Narrow) / Count;
-	std::printf("     perfect split would take %.1f s with %.2f on the narrow one; got %.2f\n", Ideal, Share, Got);
+	const double Ideal = Count / (NarrowRate + WideRate), Share = NarrowRate / (NarrowRate + WideRate), Got = double(Both.Narrow) / (Both.Narrow + Both.Wide);
+	std::printf("     perfect split would take %.1f s with %.2f on the narrow one; got %.1f s with %.2f, and %.1f s the shortest way\n",
+		Ideal, Share, Both.Seconds, Got, Blind.Seconds);
 	EXPECT(Both.Seconds < Blind.Seconds * (Slow ? 0.9 : 0.75));
 	EXPECT(Both.Seconds < Ideal * 1.35);
 	EXPECT(std::fabs(Got - Share) < 0.15);
-	EXPECT(Both.Changes < Count * 3 / 2);
+	EXPECT(Both.Changes < (Both.Narrow + Both.Wide) * 3 / 2);
 }
 
 TEST(DoorClosesInTheMiddleOfTheRush)
@@ -328,7 +351,8 @@ TEST(LoneAgentsNeverHesitate)
 			for (const double End = S.Now + 25; S.Now < End && !W.bArrived;)
 			{
 				S.Tick();
-				bRoute = S.H.State(W.Handle) != AgentState::NoRoute;
+				// Where no route leads it goes as near as it can, and says so once it is there.
+				bRoute = S.H.State(W.Handle) != AgentState::NoRoute && S.H.State(W.Handle) != AgentState::OutOfReach;
 				if (S.H.State(W.Handle) != AgentState::Travelling || (W.P.Flat() - At.Flat()).Length() > 20)
 				{
 					At = W.P;
@@ -337,7 +361,7 @@ TEST(LoneAgentsNeverHesitate)
 				Longest = std::max(Longest, S.Now - Since);
 			}
 			Trips += bRoute;
-			Arrived += W.bArrived;
+			Arrived += W.bArrived && bRoute;
 			S.H.RemoveAgent(W.Handle);
 		}
 	}
@@ -442,8 +466,9 @@ TEST(NobodyStaysStuck)
 		const std::int32_t Goal = D.Int(0, G.CellCount() - 1);
 		S.AddPlayer(G.Position(Goal));
 		FieldSet Reach(G);
-		const std::int32_t Field = Reach.Add({0, AllKinds});
-		Reach.SetGoals(Field, std::span(&Goal, 1));
+		const std::int32_t Field = Reach.Add({});
+		const FieldGoal Lead{Goal};
+		Reach.SetGoals(Field, std::span(&Lead, 1));
 		Reach.Update(1 << 30);
 		while (S.Walkers.size() < 60)
 		{

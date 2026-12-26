@@ -1,5 +1,7 @@
 #include "Core/HordeNavGraph.h"
 
+#include <map>
+
 namespace reuse::hordenav
 {
 namespace
@@ -85,6 +87,7 @@ public:
 		PlaceCells();
 		JoinCells();
 		MakeZones();
+		MakeIslands();
 		return true;
 	}
 
@@ -132,6 +135,7 @@ private:
 	std::vector<Poly> Polys;
 	/** Input index to index in Polys, or NoIndex when rejected. */
 	std::vector<std::int32_t> Accepted;
+	std::vector<std::int32_t> SourceOf;
 	std::vector<Portal> Portals;
 	std::vector<Covered> Covers;
 	std::vector<Piece> Pieces;
@@ -177,6 +181,7 @@ private:
 				continue;
 			}
 			Accepted[I] = std::int32_t(Polys.size());
+			SourceOf.push_back(Input[I].Source == NoIndex ? -2 - std::int32_t(I) : Input[I].Source);
 			Polys.push_back({First, Count, 0, 0, 0, 0, 0});
 			for (std::int32_t K = 0; K < Count; ++K)
 			{
@@ -237,6 +242,7 @@ private:
 		Wanted.erase(std::unique(Wanted.begin(), Wanted.end()), Wanted.end());
 
 		constexpr float Tolerance = 3;
+		std::map<std::pair<std::int32_t, std::int32_t>, bool> Sources;
 		for (const auto& [PIndex, QIndex] : Wanted)
 		{
 			const Poly& P = Polys[PIndex];
@@ -277,7 +283,18 @@ private:
 					Covers.push_back({Q.First + K, std::clamp(Tc - To, 0.f, VLength), std::clamp(Tc - From, 0.f, VLength)});
 				}
 			}
-			Stats.PairsWithoutEdge += !bFound;
+			// Pieces of two polygons are all listed as neighbours, though few of them touch.
+			const std::int32_t PSource = SourceOf[PIndex], QSource = SourceOf[QIndex];
+			if (PSource != QSource)
+			{
+				bool& bTouch = Sources[{std::min(PSource, QSource), std::max(PSource, QSource)}];
+				bTouch = bTouch || bFound;
+			}
+		}
+		for (const auto& [Pair, bTouch] : Sources)
+		{
+			++Stats.Pairs;
+			Stats.PairsWithoutEdge += !bTouch;
 		}
 		std::sort(Covers.begin(), Covers.end());
 	}
@@ -313,6 +330,15 @@ private:
 			}
 		}
 		const auto IsIslet = [&](std::int32_t I) { return Areas[Root(I)] < Graph::SmallestIsland; };
+		for (std::size_t I = 0; I < Polys.size(); ++I)
+		{
+			if (Leader[I] == std::int32_t(I) && !IsIslet(std::int32_t(I)))
+			{
+				++Stats.Islands;
+				Stats.Area += Areas[I] / 1e4f;
+				Stats.LargestIsland = std::max(Stats.LargestIsland, Areas[I] / 1e4f);
+			}
+		}
 		std::erase_if(Portals, [&](const Portal& D) { return IsIslet(D.P); });
 		for (std::size_t I = 0; I < Polys.size(); ++I)
 		{
@@ -1042,7 +1068,64 @@ private:
 		G.Paces.assign(G.ZoneStart.size(), 1.f);
 		G.ZoneStart.push_back(std::int32_t(G.ZoneCells.size()));
 	}
+
+	void MakeIslands()
+	{
+		G.Islands.assign(G.CellCount(), NoIndex);
+		std::vector<std::int32_t> Open;
+		std::int32_t Island = 0;
+		for (std::int32_t First = 0; First < G.CellCount(); ++First)
+		{
+			if (G.Islands[First] != NoIndex)
+			{
+				continue;
+			}
+			Open.assign(1, First);
+			G.Islands[First] = Island;
+			while (!Open.empty())
+			{
+				const std::int32_t Cell = Open.back();
+				Open.pop_back();
+				for (std::int32_t L = G.FirstLink[Cell]; L < G.FirstLink[Cell + 1]; ++L)
+				{
+					const std::int32_t To = G.Links[L].To;
+					if (G.Islands[To] == NoIndex)
+					{
+						G.Islands[To] = Island;
+						Open.push_back(To);
+					}
+				}
+			}
+			++Island;
+		}
+	}
 };
+
+const char* FindNonsense(const BuildStats& Stats)
+{
+	const std::int32_t Usable = Stats.PolygonsUsed + Stats.PolygonsIgnored;
+	if (Usable + Stats.PolygonsRejected == 0)
+	{
+		return "it has no polygons";
+	}
+	if (Stats.PolygonsUsed == 0 || Stats.Area < 1)
+	{
+		return "it has no area worth walking on";
+	}
+	if (Stats.PolygonsRejected > Usable / 4)
+	{
+		return "many of its polygons have no sensible shape";
+	}
+	if (Stats.Pairs == 0 && Usable > 20)
+	{
+		return "no polygon has a neighbour";
+	}
+	if (Stats.PairsWithoutEdge > 4 + Stats.Pairs / 4)
+	{
+		return "many neighbours do not touch each other";
+	}
+	return nullptr;
+}
 
 std::unique_ptr<Graph> Graph::Build(std::span<const Polygon> Polygons, const GraphConfig& Wanted, BuildStats* OutStats)
 {
@@ -1132,6 +1215,51 @@ std::int32_t Graph::Locate(Vec3 P, float MaxDistance, float MaxDown) const
 	return NoIndex;
 }
 
+void Graph::LocateOnOtherIslands(Vec3 P, std::int32_t Cell, float Reach, float Up, float Down, std::span<std::int32_t> Found) const
+{
+	constexpr std::size_t Most = 8;
+	float Scores[Most];
+	Found = Found.first(std::min(Found.size(), Most));
+	std::fill(Found.begin(), Found.end(), NoIndex);
+	std::fill(Scores, Scores + Most, 1e30f);
+	if (Found.empty() || !P.IsFinite())
+	{
+		return;
+	}
+	for (std::int32_t R = CellGrid.Row(P.Y - Reach); R <= CellGrid.Row(P.Y + Reach); ++R)
+	{
+		for (std::int32_t C = CellGrid.Column(P.X - Reach); C <= CellGrid.Column(P.X + Reach); ++C)
+		{
+			for (std::int32_t I = CellStart[CellGrid.Index(C, R)]; I < CellStart[CellGrid.Index(C, R) + 1]; ++I)
+			{
+				const std::int32_t Other = CellItems[I];
+				const Vec3 Q = Positions[Other];
+				const float Dz = Q.Z - P.Z, Flat = (Q.Flat() - P.Flat()).LengthSq(), Score = Flat + Dz * Dz;
+				if ((Cell != NoIndex && Islands[Other] == Islands[Cell]) || Dz > Up || Dz < -Down || Flat > Reach * Reach)
+				{
+					continue;
+				}
+				// One entry an island: its own if it has one, else the worst.
+				std::size_t At = 0;
+				for (std::size_t K = 0; K < Found.size(); ++K)
+				{
+					if (Found[K] != NoIndex && Islands[Found[K]] == Islands[Other])
+					{
+						At = K;
+						break;
+					}
+					At = Scores[K] > Scores[At] ? K : At;
+				}
+				if (Score < Scores[At])
+				{
+					Scores[At] = Score;
+					Found[At] = Other;
+				}
+			}
+		}
+	}
+}
+
 Vec3 Graph::PullInside(Vec3 P, std::int32_t Cell) const
 {
 	const Vec3 Q = Positions[Cell];
@@ -1167,6 +1295,24 @@ bool Graph::ClearLine(Vec3 A, Vec3 B, float Radius) const
 		const float Dz = Mix(A, B, S).Z - Mix(W.A, W.B, T).Z;
 		return std::fabs(Dz) < Settings.FloorHeight;
 	});
+}
+
+std::int32_t Graph::WallsBetween(Vec3 A, Vec3 B) const
+{
+	// Walls can turn up more than once, and two that meet on the line are one.
+	std::int32_t Count = 0;
+	float Before[8];
+	AnyWall(A.Flat(), B.Flat(), 0, [&](const Wall& W)
+	{
+		float S = 0, T = 0;
+		if (SegmentGapSq(A.Flat(), B.Flat(), W.A.Flat(), W.B.Flat(), S, T) == 0 && std::fabs(Mix(A, B, S).Z - Mix(W.A, W.B, T).Z) < Settings.FloorHeight
+			&& std::none_of(Before, Before + Count, [S](float Other) { return std::fabs(Other - S) < 1e-3f; }))
+		{
+			Before[Count++] = S;
+		}
+		return Count == 8;
+	});
+	return Count;
 }
 
 float Graph::WallDistance(Vec3 P, float Reach) const
@@ -1246,7 +1392,7 @@ std::int32_t Graph::AddSpecial(Vec3 From, Vec3 To, LinkKind Kind, std::int32_t O
 	ExtraCost.push_back(0);
 	ShutCount.push_back(0);
 	const std::int32_t Index = SurfaceLinks + S;
-	Specials[S] = {FromCell, PullInside(From, FromCell), To, Owner, SpecialFrom[FromCell], SpecialTo[ToCell]};
+	Specials[S] = {FromCell, PullInside(From, FromCell), To, Owner, SpecialFrom[FromCell], SpecialTo[ToCell], 0};
 	SpecialFrom[FromCell] = SpecialTo[ToCell] = S;
 	Links[Index] = {ToCell, Unreachable, Unreachable, NoIndex, std::uint16_t(std::clamp(MaxRadius, 0.f, 60000.f)), Kind};
 	const Vec2 Flat = To.Flat() - From.Flat();
@@ -1332,6 +1478,7 @@ bool Graph::AttachGate(std::int32_t Slot, const Gate& Shape)
 	const float Floor = std::min(Shape.A.Z, Shape.B.Z);
 	const float Size = Settings.CellSize * 2;
 	const Vec2 A = Shape.A.Flat(), B = Shape.B.Flat();
+	double Height = 0;
 	for (std::int32_t R = CellGrid.Row(std::min(A.Y, B.Y) - Size); R <= CellGrid.Row(std::max(A.Y, B.Y) + Size); ++R)
 	{
 		for (std::int32_t C = CellGrid.Column(std::min(A.X, B.X) - Size); C <= CellGrid.Column(std::max(A.X, B.X) + Size); ++C)
@@ -1350,6 +1497,7 @@ bool Graph::AttachGate(std::int32_t Slot, const Gate& Shape)
 					if (bCrosses && Z > -Settings.MaxStep && Z < std::max(Shape.Height, 50.f))
 					{
 						Record.Links.push_back(L);
+						Height += Mix(P, Q, S).Z;
 					}
 				}
 			}
@@ -1357,36 +1505,68 @@ bool Graph::AttachGate(std::int32_t Slot, const Gate& Shape)
 	}
 	if (Record.Links.empty())
 	{
-		// The doorway is not walkable surface, usually because the closed door cut it. Bridge it.
-		const Vec3 Middle = Mix(Shape.A, Shape.B, 0.5f);
-		const Vec2 Across = (B - A).Unit().Left();
-		Vec3 Ends[2];
-		bool bFound = true;
-		for (const std::int32_t Side : {0, 1})
-		{
-			std::int32_t Cell = NoIndex;
-			for (float Away = 20; Cell == NoIndex && Away <= 200; Away += 20)
-			{
-				const Vec2 At = Middle.Flat() + Across * (Side ? -Away : Away);
-				const Vec3 P{At.X, At.Y, Middle.Z};
-				Cell = Locate(P, std::min(Width / 2, 60.f));
-				const float Beyond = Cell == NoIndex ? 0 : (Positions[Cell].Flat() - Middle.Flat()).Dot(Across) * (Side ? -1.f : 1.f);
-				Cell = Beyond > 0 ? Cell : NoIndex;
-			}
-			bFound = bFound && Cell != NoIndex;
-			Ends[Side] = Cell == NoIndex ? Middle : Positions[Cell];
-		}
-		for (const std::int32_t Side : {0, 1})
-		{
-			Record.Bridges[Side] = bFound
-				? AddSpecial(Ends[Side], Ends[1 - Side], LinkKind::Bridge, NoIndex, 0, true, Width / 2) : NoIndex;
-		}
+		BridgeGate(Record);
+	}
+	else
+	{
+		GateWalls[Slot].A.Z = GateWalls[Slot].B.Z = float(Height / double(Record.Links.size()));
 	}
 	RebuildGateWalls();
 	Record.Shape.Open = true;
 	Record.Shape.Penalty = 0;
 	UpdateGate(Slot, Shape.Open, Shape.Penalty);
 	return !Record.Links.empty() || Record.Bridges[0] != NoIndex;
+}
+
+/** The doorway is not walkable surface, usually because the closed door cut it. Agents then walk straight across, through its middle. */
+void Graph::BridgeGate(GateRecord& Record)
+{
+	const Gate& Shape = Record.Shape;
+	const Vec3 Middle = Mix(Shape.A, Shape.B, 0.5f);
+	const Vec2 Across = (Shape.B.Flat() - Shape.A.Flat()).Unit().Left();
+	const float Width = (Shape.B.Flat() - Shape.A.Flat()).Length();
+	Vec3 Ends[2];
+	for (const std::int32_t Side : {0, 1})
+	{
+		const Vec2 Way = Across * (Side ? -1.f : 1.f);
+		float Least = Width / 4;
+		bool bFound = false;
+		for (float Away = 10; Away <= 200 && Least > 1; Away += 10)
+		{
+			// The gate need not begin exactly at the floor.
+			const Vec2 At = Middle.Flat() + Way * Away;
+			const float Above = std::max(Shape.Height, 50.f) / 2;
+			const std::int32_t Cell = Locate({At.X, At.Y, Middle.Z + Above}, 100, Above + Settings.MaxStep);
+			if (Cell == NoIndex)
+			{
+				continue;
+			}
+			// Right in front of the gate if there is surface, else as near to that as it comes.
+			const Vec3 On = PullInside({At.X, At.Y, Positions[Cell].Z}, Cell);
+			const float Aside = std::fabs((On.Flat() - Middle.Flat()).Cross(Way));
+			if ((On.Flat() - Middle.Flat()).Dot(Way) > 0 && Aside < Least)
+			{
+				Least = Aside;
+				Ends[Side] = On;
+				bFound = true;
+			}
+		}
+		if (!bFound)
+		{
+			return;
+		}
+	}
+	for (const std::int32_t Side : {0, 1})
+	{
+		Record.Bridges[Side] = AddSpecial(Ends[Side], Ends[1 - Side], LinkKind::Bridge, NoIndex, 0, true, Width / 2);
+	}
+	for (const std::int32_t Bridge : Record.Bridges)
+	{
+		if (Bridge != NoIndex)
+		{
+			Specials[Bridge - SurfaceLinks].Width = Width;
+		}
+	}
 }
 
 void Graph::UpdateGate(std::int32_t Slot, bool bOpen, float Penalty)

@@ -2,6 +2,8 @@
 
 #include "Core/HordeNavFields.h"
 
+#include <array>
+
 namespace reuse::hordenav
 {
 struct HordeConfig
@@ -20,6 +22,8 @@ struct HordeConfig
 	float SurroundDistance = 110;
 	float PlaceSpacing = 85;
 	std::int32_t Rings = 3;
+	/** How much higher or lower than an agent a goal may stand and still be in reach. */
+	float ReachHeight = 150;
 
 	/** An agent changes goal only for one closer by this much, and not again within the delay. */
 	float SwitchAdvantage = 400;
@@ -55,12 +59,14 @@ enum class AgentState : std::uint8_t
 	Travelling,
 	/** Close to its goal and moving to a place around it. */
 	Engaging,
-	/** In the first ring around its goal. */
+	/** Next to its goal. */
 	InReach,
 	/** Between the two ends of a crossing. The caller moves it. */
 	Crossing,
 	/** No goal can be reached. */
-	NoRoute
+	NoRoute,
+	/** As near as it can get to a goal that stands too high or too low, or where no way leads. */
+	OutOfReach
 };
 
 /** An agent has reached a crossing and is allowed through. Move it to To, then call FinishCrossing. */
@@ -93,13 +99,16 @@ public:
 	const Graph* Map() const { return Now.Map.get(); }
 	bool IsChangingGraph() const { return Next.Map != nullptr; }
 
-	Id AddGoal(Vec3 Position);
+	/** Agents keep off a goal's radius, as they do from each other. */
+	Id AddGoal(Vec3 Position, float Radius = 35);
 	bool MoveGoal(Id Goal, Vec3 Position);
 	/** A disabled goal attracts nobody. Appeal makes a goal seem that many centimetres closer. */
 	bool SetGoal(Id Goal, bool bEnabled, float Appeal);
 	bool RemoveGoal(Id Goal);
 	/** How many agents are after it. */
 	std::int32_t Pursuers(Id Goal) const;
+	/** For how many seconds agents have been standing by the goal while none of them could reach it. */
+	float SafeFor(Id Goal) const;
 
 	Id AddGate(const Gate& Shape);
 	bool UpdateGate(Id Handle, bool bOpen, float Penalty = 0);
@@ -113,12 +122,21 @@ public:
 
 	Id AddAgent(const AgentSetup& Setup);
 	bool MoveAgent(Id Agent, Vec3 Position, Vec2 Velocity);
-	bool SetSpeed(Id Agent, float MaxSpeed);
+	/** Interval: seconds between two moves of the character, when it does not move every tick. */
+	bool SetSpeed(Id Agent, float MaxSpeed, float Interval = 0);
 	/** A held agent stands still and others go round it. */
 	bool HoldAgent(Id Agent, bool bHold);
+	/** Somebody else moves a lent agent for a moment. It keeps its goal and route, and others make way for it. */
+	bool LendAgent(Id Agent, bool bLend);
 	/** The only goal it goes for, as long as that is enabled. Zero lets the agent choose for itself. Ignored with a shared field. */
 	bool AssignGoal(Id Agent, Id Goal);
 	bool FinishCrossing(Id Agent);
+	/** Where its crossing ends now. That changes when a goal steps into the way. */
+	Vec3 Landing(Id Agent) const;
+	/** Whether it stands inside a goal or another agent, as it may after a crossing. */
+	bool Overlaps(Id Agent) const;
+	/** Whether it is too far from the surface to be steered. */
+	bool IsLost(Id Agent) const;
 	bool RemoveAgent(Id Agent);
 
 	/** Advances by Dt seconds, spending at most about Budget cells of work on routes. */
@@ -126,6 +144,8 @@ public:
 
 	AgentState State(Id Agent) const;
 	Vec2 Velocity(Id Agent) const;
+	/** What it should do now to get on, also while it is lent. False when it should not: held, crossing, arrived, without a route, waiting for others or making room. */
+	bool WantedMove(Id Agent, Vec2& Velocity, Vec3& Next, float& Remaining) const;
 	Id GoalOf(Id Agent) const;
 	/** Where the agent is heading for right now. */
 	Vec3 Heading(Id Agent) const;
@@ -136,13 +156,24 @@ public:
 	std::int32_t AgentCount() const { return Agents.Num(); }
 
 private:
+	/** Where a goal is on the surface. */
+	struct Spot
+	{
+		std::int32_t Cell = NoIndex;
+		/** Where routes lead. That follows the cell with a small delay, because a new route costs work and hardly differs. */
+		std::int32_t Lead = NoIndex;
+		/** The nearest places on surface that is not connected to that: the ground round a crate or below a roof. */
+		std::array<std::int32_t, 3> Beside{NoIndex, NoIndex, NoIndex};
+		Vec3 At;
+		double NextLead = 0, Retry = 0;
+	};
 	struct Nav
 	{
 		std::unique_ptr<Graph> Map;
 		std::unique_ptr<FieldSet> Fields;
 		/** Field for each goal slot and profile, or NoIndex. A shared field has goal slot 0. */
 		std::vector<std::int32_t> FieldOf;
-		std::vector<std::int32_t> GoalCell;
+		std::vector<Spot> Spots;
 	};
 	struct Place
 	{
@@ -154,15 +185,24 @@ private:
 	struct Goal
 	{
 		Vec3 Position;
-		/** Position, moved inside the walkable surface. */
+		float Radius = 35;
+		/** The ground below it, moved inside the walkable surface. */
 		Vec3 Anchor;
+		/** The middle of the places around it: itself, unless it is far from the surface. */
+		Vec3 Centre;
+		/** Until when it counts as low enough, and as standing on the ground. Jumps do not change that. */
+		double LowUntil = 0, GroundUntil = 0;
 		float Appeal = 0;
 		bool bEnabled = true;
 		std::int32_t Assigned = 0;
+		float Safe = 0;
+		std::int32_t Reaching = 0, StandingBy = 0;
 		std::vector<Place> Places;
 		Vec3 PlacesAt{1e30f, 0, 0};
 		/** In a passage or a corner with no place next to it. Agents queue instead of taking places. */
 		bool bTight = false;
+		/** It stands on something. */
+		bool bOnTop = false;
 	};
 	struct GateItem
 	{
@@ -183,8 +223,13 @@ private:
 		float Radius = 35, MaxSpeed = 300;
 		LinkKinds Kinds = AllKinds;
 		AgentState State = AgentState::Idle;
-		bool bHeld = false, bEngaged = false, bArriving = false;
+		bool bHeld = false, bLent = false, bEngaged = false, bArriving = false;
+		/** No way leads to its goal: it goes as near as it can. bAtEnd: it sees that place. */
+		bool bStranded = false, bAtEnd = false;
 		std::int32_t Profile = 0, Cell = NoIndex, Goal = NoIndex, Place = NoIndex;
+		/** The bridge it is on. */
+		std::int32_t Bridge = NoIndex;
+		float Interval = 0;
 		Id Assigned = 0;
 		double NextChoice = 0, NextLook = 0, LastSwitch = -1e9;
 		/** Which side of the best line it prefers, -1 to 1. */
@@ -205,9 +250,10 @@ private:
 		std::int32_t Special = NoIndex;
 		/** While crossing: where to, how, until when, and which crossing it counts against. */
 		Vec3 Landing;
-		LinkKind Kind = LinkKind::Walk;
 		double GiveUp = 0;
 		Id Using = 0;
+		/** Since when it has been waiting for somebody to leave the other end. */
+		double WaitsSince = -1;
 	};
 	/** What an agent needs to know about another, packed for speed and sorted by place. */
 	struct Body
@@ -239,7 +285,12 @@ private:
 	void Look(std::int32_t Index);
 	void LookAlongRoute(Agent& A, std::int32_t Field);
 	void TryCrossing(std::int32_t Index);
+	void TryBridge(std::int32_t Index);
+	bool FindLanding(const Agent& A, Vec3 Wanted, std::int32_t Cell, Vec3& Found) const;
 	void EndCrossing(Agent& A);
+	bool CanReach(const Agent& A, const Goal& G, float Enough) const;
+	/** Distance from the middle of a goal to the first ring of places. */
+	float FirstRing(const Goal& G) const { return Config.SurroundDistance + std::max(0.f, G.Radius - 35); }
 	void ArrangePlaces(std::int32_t GoalSlot);
 	void SortBodies(float Dt);
 	Vec2 PlaceTarget(const Agent& A) const;
@@ -271,6 +322,7 @@ private:
 	std::vector<Body> Bodies;
 	std::vector<Limit> WallLimits, BodyLimits;
 	std::vector<std::int32_t> Chain;
+	std::vector<FieldGoal> FieldGoals;
 	std::vector<std::pair<float, std::int32_t>> Queue;
 };
 }

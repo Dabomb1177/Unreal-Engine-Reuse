@@ -217,6 +217,11 @@ TEST(GatesCloseEveryWayThroughAndReopen)
 	G->DetachGate(1);
 	EXPECT_EQ(Reach(), 1);
 	EXPECT(!G->Blocked(Left, Right));
+	// A box around the origin of a door that stands on the floor reaches far below it, and must still close the way.
+	REQUIRE(G->AttachGate(1, {{500, 200, -130}, {500, 320, -130}, 260, false}));
+	EXPECT_EQ(Reach(), 0);
+	EXPECT(G->Blocked(Left, Right));
+	G->DetachGate(1);
 	EXPECT(!G->AttachGate(2, {{0, 5000, 0}, {100, 5000, 0}}));
 	EXPECT(!G->AttachGate(-1, {{0, 0, 0}, {100, 0, 0}}));
 	EXPECT(!G->AttachGate(3, {{NAN, 0, 0}, {100, 0, 0}}));
@@ -243,6 +248,9 @@ TEST(GateBridgesAHoleInTheSurface)
 	EXPECT_EQ(Bridges, 2);
 	G->DetachGate(0);
 	EXPECT(Islands(*G)[A] != Islands(*G)[B]);
+	EXPECT(G->AttachGate(0, {{500, 200, -130}, {500, 320, -130}, 260}));
+	G->DetachGate(0);
+	EXPECT(!G->AttachGate(0, {{500, 200, 400}, {500, 320, 400}, 260})); // the door of the floor above
 }
 
 TEST(GraphSurvivesHostilePolygons)

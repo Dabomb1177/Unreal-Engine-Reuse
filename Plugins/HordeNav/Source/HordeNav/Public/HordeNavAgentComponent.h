@@ -7,13 +7,15 @@
 
 class APawn;
 class UHordeNavSubsystem;
+class UPawnMovementComponent;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FHordeNavReachChanged, bool, bInReach);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FHordeNavCrossingChanged, const FHordeNavCrossingMove&, Crossing);
 
 /**
  * Add this to an AI character and it joins the horde: it chases targets through the character's own
- * movement component. Nothing else may move it meanwhile, such as Move To.
+ * movement component. Nothing else may move it while the horde does. While it is held, has no target or no
+ * route, or a player controls it, others may.
  *
  * Runs on the server. Clients see the movement through normal replication and get the crossing events.
  */
@@ -53,6 +55,14 @@ public:
 	/** Server. Stand still and let others go round: while attacking, stunned or climbing out of the ground. */
 	UFUNCTION(BlueprintCallable, Category = "HordeNav")
 	void SetHeld(bool bHold);
+
+	/** Server. What the horde asks of this character now. False while it is held, crossing, in reach, waiting or without a route. Velocity in cm/s; Next is the point on the floor to head for; Remaining is the way left in centimetres. */
+	UFUNCTION(BlueprintPure, Category = "Horde Nav")
+	bool GetWantedMove(FVector& OutVelocity, FVector& OutNext, float& OutRemaining) const;
+
+	/** Server. On while somebody else moves this character for a moment, for instance to free it. It keeps its target, others go round it, and nothing is stopped or warned about. */
+	UFUNCTION(BlueprintCallable, Category = "Horde Nav")
+	void SetMovedByOthers(bool bOthers);
 
 	/** Server. Chase only this target. None: choose freely again. False if it is not a target. */
 	UFUNCTION(BlueprintCallable, Category = "HordeNav")
@@ -100,30 +110,61 @@ private:
 
 	UFUNCTION()
 	void OnRep_Crossing(const FHordeNavCrossingMove& Previous);
+	UFUNCTION()
+	void OnRep_PassesPawns();
 
 	void BeginCrossing(const FHordeNavCrossingMove& Move, float InArcHeight);
-	/** Moves the character along its crossing. True when it has arrived. */
-	bool AdvanceCrossing(float DeltaTime);
+	/** Moves the character along its crossing, to a landing that may change meanwhile. False when the crossing is over. */
+	bool AdvanceCrossing(const FVector& Landing, float DeltaTime);
 	void EndCrossing();
+	void SetPassesPawns(bool bPass);
+
+	/** Whether the horde leaves it alone for now, because somebody else moves it. */
+	bool IsMovedByOthers() const;
+	bool HasOwnMove() const;
 	void Drive(const FVector& Velocity, float DeltaTime);
 	/** Another system moving the same character makes it stutter. */
 	void StopOtherMovement();
+	void FaceTarget(float DeltaTime);
+	/** Logs what keeps characters of this kind from moving well. */
+	void CheckSetup(float NavigationRadius) const;
 
 	UPROPERTY(ReplicatedUsing = OnRep_Crossing)
 	FHordeNavCrossingMove Crossing;
 
+	/** During a crossing, and after it until nobody stands in the same place, players and others walk through it instead of being pushed. */
+	UPROPERTY(ReplicatedUsing = OnRep_PassesPawns)
+	bool bPassesPawns = false;
+
 	UPROPERTY(Transient)
 	TObjectPtr<APawn> Pawn;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UPawnMovementComponent> Movement;
 
 	/** Number of the agent in the subsystem, or 0. */
 	uint32 Handle = 0;
 	EHordeNavState State = EHordeNavState::Idle;
 	bool bHeld = false;
+	bool bMovedByOthers = false;
+	/** The horde has asked for a velocity that the character may not have used yet. */
+	bool bDriven = false;
 	bool bWarned = false;
+	/** This crossing is carried out here, with the character's own movement switched off. */
+	bool bCarried = false;
+	bool bPawnsIgnored = false;
+	/** ECollisionResponse and EMovementMode before the crossing. */
+	uint8 ResponseBefore = 0;
 	uint8 ModeBefore = 0;
 	float CrossingTime = 0.f;
 	float ArcHeight = 0.f;
+	/** Where its feet would be without the arc. */
+	FVector CrossingAt = FVector::ZeroVector;
 	/** From the feet to the actor's location. */
 	FVector FeetToActor = FVector::ZeroVector;
 	double NextMovementCheck = 0.0;
+	/** World time since when it has been without a controller, or a negative number. */
+	double AloneSince = -1.0;
+	/** World time since when it has had no route. */
+	double LostSince = -1.0;
 };

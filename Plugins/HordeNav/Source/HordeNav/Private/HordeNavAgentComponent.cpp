@@ -1,6 +1,8 @@
 #include "HordeNavAgentComponent.h"
 
 #include "AIController.h"
+#include "Components/PrimitiveComponent.h"
+#include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
@@ -20,12 +22,14 @@ void UHordeNavAgentComponent::GetLifetimeReplicatedProps(TArray<FLifetimePropert
 {
 	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
 	DOREPLIFETIME(UHordeNavAgentComponent, Crossing);
+	DOREPLIFETIME(UHordeNavAgentComponent, bPassesPawns);
 }
 
 void UHordeNavAgentComponent::BeginPlay()
 {
 	Super::BeginPlay();
 	Pawn = Cast<APawn>(GetOwner());
+	Movement = Pawn ? Pawn->GetMovementComponent() : nullptr;
 	if (!Pawn)
 	{
 		UE_LOG(LogHordeNav, Error, TEXT("%s is not a pawn: its Horde Nav Agent does nothing"), *GetOwner()->GetName());
@@ -51,17 +55,24 @@ void UHordeNavAgentComponent::SetInHorde(bool bJoin)
 	}
 	if (bJoin)
 	{
-		NextMovementCheck = 0.0;
+		AloneSince = LostSince = -1.0;
 		Horde->Join(*this);
 		return;
 	}
 	Horde->Leave(*this);
+	const bool bWasInReach = State == EHordeNavState::InReach;
+	State = EHordeNavState::Idle;
+	if (bDriven && Movement)
+	{
+		Movement->StopActiveMovement();
+	}
+	bDriven = false;
 	EndCrossing();
-	if (State == EHordeNavState::InReach)
+	SetPassesPawns(false);
+	if (bWasInReach)
 	{
 		OnReachChanged.Broadcast(false);
 	}
-	State = EHordeNavState::Idle;
 }
 
 void UHordeNavAgentComponent::SetHeld(bool bHold)
@@ -70,6 +81,27 @@ void UHordeNavAgentComponent::SetHeld(bool bHold)
 	if (UHordeNavSubsystem* Horde = UHordeNavSubsystem::Get(this))
 	{
 		Horde->Horde.HoldAgent(Handle, bHold);
+	}
+}
+
+bool UHordeNavAgentComponent::GetWantedMove(FVector& OutVelocity, FVector& OutNext, float& OutRemaining) const
+{
+	const UHordeNavSubsystem* Horde = UHordeNavSubsystem::Get(this);
+	reuse::hordenav::Vec2 Velocity;
+	reuse::hordenav::Vec3 Next;
+	OutRemaining = 0.f;
+	const bool bWanted = Horde && Handle && !Pawn->IsPlayerControlled() && Horde->Horde.WantedMove(Handle, Velocity, Next, OutRemaining);
+	OutVelocity = FVector(Velocity.X, Velocity.Y, 0);
+	OutNext = bWanted ? Horde->ToWorld(Next) : FVector::ZeroVector;
+	return bWanted;
+}
+
+void UHordeNavAgentComponent::SetMovedByOthers(bool bOthers)
+{
+	bMovedByOthers = bOthers;
+	if (UHordeNavSubsystem* Horde = UHordeNavSubsystem::Get(this))
+	{
+		Horde->Horde.LendAgent(Handle, bOthers);
 	}
 }
 
@@ -111,6 +143,31 @@ void UHordeNavAgentComponent::OnRep_Crossing(const FHordeNavCrossingMove& Previo
 	}
 }
 
+void UHordeNavAgentComponent::OnRep_PassesPawns()
+{
+	UPrimitiveComponent* Body = Cast<UPrimitiveComponent>(GetOwner()->GetRootComponent());
+	if (!Body || bPassesPawns == bPawnsIgnored)
+	{
+		return;
+	}
+	if (bPassesPawns)
+	{
+		ResponseBefore = static_cast<uint8>(Body->GetCollisionResponseToChannel(ECC_Pawn));
+		Body->SetCollisionResponseToChannel(ECC_Pawn, ECR_Ignore);
+	}
+	else if (Body->GetCollisionResponseToChannel(ECC_Pawn) == ECR_Ignore) // Or the game has changed it meanwhile.
+	{
+		Body->SetCollisionResponseToChannel(ECC_Pawn, static_cast<ECollisionResponse>(ResponseBefore));
+	}
+	bPawnsIgnored = bPassesPawns;
+}
+
+void UHordeNavAgentComponent::SetPassesPawns(bool bPass)
+{
+	bPassesPawns = bPass;
+	OnRep_PassesPawns();
+}
+
 void UHordeNavAgentComponent::BeginCrossing(const FHordeNavCrossingMove& Move, float InArcHeight)
 {
 	const uint8 Number = Crossing.Number + 1;
@@ -119,32 +176,48 @@ void UHordeNavAgentComponent::BeginCrossing(const FHordeNavCrossingMove& Move, f
 	Crossing.bActive = true;
 	CrossingTime = 0.f;
 	ArcHeight = InArcHeight;
+	CrossingAt = Move.Start;
 	FeetToActor = Pawn->GetActorLocation() - Pawn->GetNavAgentLocation();
-	UCharacterMovementComponent* Movement = Cast<UCharacterMovementComponent>(Pawn->GetMovementComponent());
-	if (Movement && bMoveDuringCrossing)
+	bCarried = bMoveDuringCrossing && Movement != nullptr;
+	if (bCarried)
 	{
-		ModeBefore = static_cast<uint8>(Movement->MovementMode.GetValue());
 		Movement->StopMovementImmediately();
-		Movement->DisableMovement();
+		if (UCharacterMovementComponent* Walking = Cast<UCharacterMovementComponent>(Movement))
+		{
+			ModeBefore = static_cast<uint8>(Walking->MovementMode.GetValue());
+			Walking->DisableMovement();
+		}
+		SetPassesPawns(true);
 	}
+	bDriven = false;
 	Pawn->SetActorRotation(FRotator(0, (Move.End - Move.Start).Rotation().Yaw, 0));
 	Pawn->ForceNetUpdate();
 	OnCrossingStarted.Broadcast(Crossing);
 }
 
-bool UHordeNavAgentComponent::AdvanceCrossing(float DeltaTime)
+bool UHordeNavAgentComponent::AdvanceCrossing(const FVector& Landing, float DeltaTime)
 {
-	if (!bMoveDuringCrossing)
+	if (!bCarried)
 	{
-		return false;
+		return true;
 	}
+	const UCharacterMovementComponent* Walking = Cast<UCharacterMovementComponent>(Movement);
+	if (Walking && Walking->MovementMode != MOVE_None)
+	{
+		return false; // The game has given it another movement mode: possessed, knocked away, killed. It stays where it is.
+	}
+	const float Seconds = FMath::Max(Crossing.Seconds, 0.05f), Before = Seconds - CrossingTime;
 	CrossingTime += DeltaTime;
-	const float T = FMath::Clamp(CrossingTime / FMath::Max(Crossing.Seconds, 0.05f), 0.f, 1.f);
-	const FVector Way = Crossing.End - Crossing.Start;
+	const float T = FMath::Clamp(CrossingTime / Seconds, 0.f, 1.f);
+	const FVector Left = Landing - CrossingAt;
+	const double Share = Before > DeltaTime ? DeltaTime / Before : 1.0;
+	CrossingAt.X += Left.X * Share;
+	CrossingAt.Y += Left.Y * Share;
+	const double Rise = Crossing.End.Z - Crossing.Start.Z;
 	const bool bDrop = Crossing.Kind == EHordeNavCrossing::Drop;
-	const double Height = bDrop ? Way.Z * T * T : Way.Z * T + ArcHeight * 4 * T * (1 - T);
-	Pawn->SetActorLocation(Crossing.Start + FeetToActor + FVector(Way.X * T, Way.Y * T, Height));
-	return T >= 1.f;
+	CrossingAt.Z = Crossing.Start.Z + (bDrop ? Rise * T * T : Rise * T + ArcHeight * 4 * T * (1 - T));
+	Pawn->SetActorLocation(CrossingAt + FeetToActor);
+	return T < 1.f;
 }
 
 void UHordeNavAgentComponent::EndCrossing()
@@ -154,12 +227,13 @@ void UHordeNavAgentComponent::EndCrossing()
 		return;
 	}
 	Crossing.bActive = false;
-	UCharacterMovementComponent* Movement = Cast<UCharacterMovementComponent>(Pawn->GetMovementComponent());
-	if (Movement && Movement->MovementMode == MOVE_None && ModeBefore != MOVE_None)
+	UCharacterMovementComponent* Walking = Cast<UCharacterMovementComponent>(Movement);
+	if (bCarried && Walking && Walking->MovementMode == MOVE_None)
 	{
-		Movement->SetMovementMode(static_cast<EMovementMode>(ModeBefore));
+		Walking->SetMovementMode(ModeBefore == MOVE_NavWalking ? MOVE_NavWalking : MOVE_Walking); // Which turns into falling where there is no floor.
 	}
-	ModeBefore = MOVE_None;
+	bCarried = false;
+	State = Handle ? EHordeNavState::Travelling : EHordeNavState::Idle;
 	Pawn->ForceNetUpdate();
 	OnCrossingFinished.Broadcast(Crossing);
 }
@@ -173,21 +247,53 @@ void UHordeNavAgentComponent::FinishCrossing()
 	}
 }
 
+bool UHordeNavAgentComponent::HasOwnMove() const
+{
+	const AAIController* Controller = Cast<AAIController>(Pawn->GetController());
+	return Controller && Controller->GetMoveStatus() != EPathFollowingStatus::Idle;
+}
+
+bool UHordeNavAgentComponent::IsMovedByOthers() const
+{
+	const bool bFree = bHeld || State == EHordeNavState::Idle || State == EHordeNavState::NoRoute;
+	return bMovedByOthers || Pawn->IsPlayerControlled() || (bFree && HasOwnMove());
+}
+
 void UHordeNavAgentComponent::Drive(const FVector& Velocity, float DeltaTime)
 {
-	if (UPawnMovementComponent* Movement = Pawn->GetMovementComponent())
+	if (!Movement || IsMovedByOthers())
 	{
+		bDriven = false;
+		return;
+	}
+	// Next to its target it stands, rather than turning this way and that to give way by a hand's breadth.
+	const double Least = State == EHordeNavState::InReach ? 20 : 1;
+	if (Velocity.SizeSquared() < Least * Least)
+	{
+		if (bDriven)
+		{
+			Movement->StopActiveMovement(); // Or a character that ticks seldom would still use the last velocity.
+		}
+		bDriven = false;
+	}
+	else
+	{
+		const double Now = GetWorld()->GetTimeSeconds();
+		if (!bDriven || Now >= NextMovementCheck)
+		{
+			NextMovementCheck = Now + 0.5;
+			StopOtherMovement();
+			if (!Handle)
+			{
+				return; // That ran code of the game, which took it out of the horde.
+			}
+		}
+		bDriven = true;
 		Movement->RequestDirectMove(Velocity, false);
 	}
-	const AActor* Target = bFaceTarget && !bHeld && State == EHordeNavState::InReach && Velocity.SizeSquared() < 50 * 50 ? GetTarget() : nullptr;
-	if (Target)
+	if (bFaceTarget && !bHeld && !bDriven && (State == EHordeNavState::InReach || State == EHordeNavState::OutOfReach))
 	{
-		const ACharacter* Character = Cast<ACharacter>(Pawn);
-		const float Rate = Character && Character->GetCharacterMovement()->RotationRate.Yaw > 0 ? Character->GetCharacterMovement()->RotationRate.Yaw : 360.f;
-		const FRotator Now = Pawn->GetActorRotation();
-		const double Turn = FMath::FindDeltaAngleDegrees(Now.Yaw, (Target->GetActorLocation() - Pawn->GetActorLocation()).Rotation().Yaw);
-		const double Most = Rate * DeltaTime;
-		Pawn->SetActorRotation(FRotator(Now.Pitch, Now.Yaw + FMath::Clamp(Turn, -Most, Most), Now.Roll));
+		FaceTarget(DeltaTime);
 	}
 }
 
@@ -196,11 +302,50 @@ void UHordeNavAgentComponent::StopOtherMovement()
 	AAIController* Controller = Cast<AAIController>(Pawn->GetController());
 	if (Controller && Controller->GetMoveStatus() != EPathFollowingStatus::Idle)
 	{
-		Controller->StopMovement();
-		if (!bWarned)
+		// A move from before the horde took over is no mistake. One that begins later is.
+		if (bDriven && !bWarned)
 		{
-			UE_LOG(LogHordeNav, Warning, TEXT("%s was also moved by its AI controller. Remove its Move To, or call Set In Horde(false) first."), *Pawn->GetName());
+			UE_LOG(LogHordeNav, Warning, TEXT("%s was also moved by its AI controller. Remove its Move To, or call Set Held(true) or Set Moved By Others(true) first."), *Pawn->GetName());
+			bWarned = true;
 		}
-		bWarned = true;
+		Controller->StopMovement();
+	}
+}
+
+void UHordeNavAgentComponent::FaceTarget(float DeltaTime)
+{
+	const AActor* Target = GetTarget();
+	if (!Target)
+	{
+		return;
+	}
+	const UCharacterMovementComponent* Walking = Cast<UCharacterMovementComponent>(Movement);
+	const double Rate = Walking && Walking->RotationRate.Yaw > 0 ? Walking->RotationRate.Yaw : 360.0;
+	const FRotator Now = Pawn->GetActorRotation();
+	const double Turn = FMath::FindDeltaAngleDegrees(Now.Yaw, (Target->GetActorLocation() - Pawn->GetActorLocation()).Rotation().Yaw);
+	const double Most = Rate * DeltaTime;
+	if (FMath::Abs(Turn) > 1.0)
+	{
+		Pawn->SetActorRotation(FRotator(Now.Pitch, Now.Yaw + FMath::Clamp(Turn, -Most, Most), Now.Roll));
+	}
+}
+
+void UHordeNavAgentComponent::CheckSetup(float NavigationRadius) const
+{
+	const FString Kind = Pawn->GetClass()->GetName();
+	if (!Movement)
+	{
+		UE_LOG(LogHordeNav, Error, TEXT("%s has no pawn movement component: the horde cannot move it"), *Kind);
+	}
+	const UCharacterMovementComponent* Walking = Cast<UCharacterMovementComponent>(Movement);
+	if (Walking && Walking->bUseRVOAvoidance)
+	{
+		UE_LOG(LogHordeNav, Warning, TEXT("%s has Use RVO Avoidance on, which works against the horde. Turn it off on its movement component."), *Kind);
+	}
+	const float Radius = Pawn->GetSimpleCollisionRadius();
+	if (NavigationRadius > 0 && Radius > NavigationRadius + 2)
+	{
+		UE_LOG(LogHordeNav, Log, TEXT("%s has a collision radius of %.0f cm, the navigation mesh was made for %.0f. %s"), *Kind, Radius, NavigationRadius,
+			Radius > NavigationRadius + 10 ? TEXT("It uses only ways that are wide enough.") : TEXT("It may scrape along walls."));
 	}
 }

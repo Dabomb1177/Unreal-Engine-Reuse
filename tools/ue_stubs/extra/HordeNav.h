@@ -8,3 +8,10 @@ namespace ENavLinkDirection { enum Type : int { BothWays, LeftToRight, RightToLe
 struct FNavigationLink { FVector Left, Right; TEnumAsByte<ENavLinkDirection::Type> Direction; };
 
 struct FWorldDelegates { static TStubMulticast<ULevel*, UWorld*> LevelAddedToWorld, LevelRemovedFromWorld; };
+
+struct FKBoxElem { FKBoxElem(); FKBoxElem(float InX, float InY, float InZ); };
+struct FKAggregateGeom { TArray<FKBoxElem> BoxElems; };
+class UBodySetup : public UObject { public: FKAggregateGeom AggGeom; static UClass* StaticClass(); };
+class UBrushComponent : public UPrimitiveComponent { public: TObjectPtr<UBodySetup> BrushBodySetup; static UClass* StaticClass(); };
+
+enum class FNavigationSystemRunMode : uint8 { InvalidMode, GameMode, EditorMode, SimulationMode, PIEMode };

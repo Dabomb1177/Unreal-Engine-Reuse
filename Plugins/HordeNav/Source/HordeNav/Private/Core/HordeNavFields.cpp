@@ -38,12 +38,12 @@ void FieldSet::Remove(std::int32_t Index)
 	}
 }
 
-void FieldSet::SetGoals(std::int32_t Index, std::span<const std::int32_t> Cells)
+void FieldSet::SetGoals(std::int32_t Index, std::span<const FieldGoal> Goals)
 {
-	std::vector<std::int32_t>& Wanted = Fields[Index].Wanted;
-	if (!std::equal(Cells.begin(), Cells.end(), Wanted.begin(), Wanted.end()))
+	std::vector<FieldGoal>& Wanted = Fields[Index].Wanted;
+	if (!std::equal(Goals.begin(), Goals.end(), Wanted.begin(), Wanted.end()))
 	{
-		Wanted.assign(Cells.begin(), Cells.end());
+		Wanted.assign(Goals.begin(), Goals.end());
 	}
 }
 
@@ -114,12 +114,17 @@ bool FieldSet::Begin()
 	// A new goal is worth what it cost before, so the part of the field that already runs through it is still exact.
 	Base = Unreachable;
 	BaseLength = 0;
-	for (const std::int32_t Goal : Back.Goals)
+	for (const FieldGoal& Goal : Back.Goals)
 	{
-		if (F.Front.Costs[Goal] < Base)
+		if (F.Front.Next[Goal.Cell] == NoIndex && F.Front.Costs[Goal.Cell] == Goal.Cost)
 		{
-			Base = F.Front.Costs[Goal];
-			BaseLength = F.Front.Lengths[Goal];
+			Base = BaseLength = 0; // It was a goal already, so everything that leads to it is exact as it is.
+			break;
+		}
+		if (Goal.Cost == 0 && F.Front.Costs[Goal.Cell] < Base)
+		{
+			Base = F.Front.Costs[Goal.Cell];
+			BaseLength = F.Front.Lengths[Goal.Cell];
 		}
 	}
 	Cursor = 0;
@@ -148,9 +153,12 @@ std::int32_t FieldSet::Copy(std::int32_t Budget)
 	}
 	if (Cursor == Count)
 	{
-		for (const std::int32_t Goal : Back.Goals)
+		for (const FieldGoal& Goal : Back.Goals)
 		{
-			Marks[Goal] = Back.Costs[Goal] == 0 ? Keep : Broken;
+			// Where another goal is cheaper than arriving here, this is a cell like any other.
+			const std::uint32_t Cost = Back.Costs[Goal.Cell];
+			const bool bSame = Cost == Goal.Cost && Back.Lengths[Goal.Cell] == 0;
+			Marks[Goal.Cell] = bSame ? Keep : Cost >= Goal.Cost ? Broken : Marks[Goal.Cell];
 		}
 		Cursor = 0;
 		Step = Phase::Classify;
@@ -210,14 +218,16 @@ std::int32_t FieldSet::Reseed(std::int32_t Budget)
 	const FieldSpec& Spec = Fields[Current].Spec;
 	if (Cursor == 0)
 	{
-		for (const std::int32_t Goal : Back.Goals)
+		for (const FieldGoal& Goal : Back.Goals)
 		{
-			if (Marks[Goal] != Keep)
+			if (Marks[Goal.Cell] != Keep || Back.Costs[Goal.Cell] > Goal.Cost)
 			{
-				Improve(Goal, 0, NoIndex, NoIndex);
+				Improve(Goal.Cell, Goal.Cost, NoIndex, NoIndex);
 			}
-			Back.Lengths[Goal] = 0;
-			Back.Next[Goal] = NoIndex;
+			else if (Back.Costs[Goal.Cell] == Goal.Cost)
+			{
+				Back.Next[Goal.Cell] = NoIndex;
+			}
 		}
 	}
 	const std::int32_t Count = G->CellCount();
@@ -310,9 +320,9 @@ std::int32_t FieldSet::Expand(std::int32_t Budget)
 void FieldSet::CheckOldGoals()
 {
 	const Field& F = Fields[Current];
-	bOldGoalsDone = !F.bReady || std::all_of(F.Front.Goals.begin(), F.Front.Goals.end(), [&](std::int32_t Goal)
+	bOldGoalsDone = !F.bReady || std::all_of(F.Front.Goals.begin(), F.Front.Goals.end(), [&](const FieldGoal& Goal)
 	{
-		return Marks[Goal] == Keep && Back.Costs[Goal] <= Reached;
+		return Marks[Goal.Cell] == Keep && Back.Costs[Goal.Cell] <= Reached;
 	});
 }
 

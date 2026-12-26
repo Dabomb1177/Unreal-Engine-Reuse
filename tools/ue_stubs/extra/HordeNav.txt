@@ -1,3 +1,5 @@
 Async/Async.h AsyncTask ENamedThreads
 Navigation/NavLinkProxy.h ANavLinkProxy
 GameFramework/PawnMovementComponent.h UPawnMovementComponent
+Components/BrushComponent.h UBrushComponent
+PhysicsEngine/BodySetup.h UBodySetup FKBoxElem

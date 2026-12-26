@@ -6,7 +6,9 @@
 
 /**
  * A doorway that can close. Size the box so that it fills the opening, on a part of the door that does
- * not move. Call Set Open on the server whenever the door, barricade or gate changes.
+ * not swing. Call Set Open on the server whenever the door, barricade or gate changes.
+ *
+ * It may appear at any time, by spawning or with a streamed level, and be moved: it counts where it rests.
  */
 UCLASS(ClassGroup = "AI", meta = (BlueprintSpawnableComponent))
 class HORDENAV_API UHordeNavDoorComponent : public UBoxComponent
@@ -40,7 +42,14 @@ protected:
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
 private:
+	friend class UHordeNavSubsystem;
+
+	void Place(class UHordeNavSubsystem& Horde);
+	/** Counts at a new place once it rests there. */
+	void Follow();
 	void Update();
 
 	uint32 Handle = 0;
+	bool bWarned = false;
+	FVector PlacedAt = FVector::ZeroVector, PlacedAlong = FVector::ZeroVector, SeenAt = FVector::ZeroVector;
 };

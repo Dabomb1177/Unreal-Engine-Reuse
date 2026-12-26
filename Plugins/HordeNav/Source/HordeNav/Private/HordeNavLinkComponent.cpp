@@ -14,18 +14,39 @@ void UHordeNavLinkComponent::BeginPlay()
 	UHordeNavSubsystem* Horde = UHordeNavSubsystem::Get(this);
 	if (Horde && Horde->IsServer())
 	{
-		reuse::hordenav::Crossing Way;
-		Way.From = Horde->ToCore(GetComponentLocation());
-		Way.To = Horde->ToCore(GetComponentTransform().TransformPosition(End));
-		Way.Kind = Kind == EHordeNavCrossing::Drop ? reuse::hordenav::LinkKind::Drop
-			: Kind == EHordeNavCrossing::Vault ? reuse::hordenav::LinkKind::Vault : reuse::hordenav::LinkKind::Window;
-		Way.TwoWay = bTwoWay;
-		Way.Open = bOpen;
-		Way.Penalty = ExtraDistance;
-		Way.MaxUsers = MaxUsers;
-		Way.MaxRadius = MaxRadius;
-		Handle = Horde->Horde.AddCrossing(Way);
-		Horde->Links.Add(Handle, this);
+		Place(*Horde);
+	}
+}
+
+void UHordeNavLinkComponent::Place(UHordeNavSubsystem& Horde)
+{
+	PlacedAt = SeenAt = GetComponentLocation();
+	PlacedEnd = GetComponentTransform().TransformPosition(End);
+	reuse::hordenav::Crossing Way;
+	Way.From = Horde.ToCore(PlacedAt);
+	Way.To = Horde.ToCore(PlacedEnd);
+	Way.Kind = Kind == EHordeNavCrossing::Drop ? reuse::hordenav::LinkKind::Drop
+		: Kind == EHordeNavCrossing::Vault ? reuse::hordenav::LinkKind::Vault : reuse::hordenav::LinkKind::Window;
+	Way.TwoWay = bTwoWay;
+	Way.Open = bOpen;
+	Way.Penalty = ExtraDistance;
+	Way.MaxUsers = MaxUsers;
+	Way.MaxRadius = MaxRadius;
+	Horde.Horde.RemoveCrossing(Handle);
+	Horde.Links.Remove(Handle);
+	Handle = Horde.Horde.AddCrossing(Way);
+	Horde.Links.Add(Handle, this);
+}
+
+void UHordeNavLinkComponent::Follow()
+{
+	const FVector Now = GetComponentLocation();
+	const bool bRests = Now.Equals(SeenAt, 1.0);
+	SeenAt = Now;
+	UHordeNavSubsystem* Horde = UHordeNavSubsystem::Get(this);
+	if (Horde && bRests && (!Now.Equals(PlacedAt, 5.0) || !GetComponentTransform().TransformPosition(End).Equals(PlacedEnd, 5.0)))
+	{
+		Place(*Horde);
 	}
 }
 

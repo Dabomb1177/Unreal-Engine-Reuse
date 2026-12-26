@@ -121,7 +121,7 @@ TEST(NoPlayerIsSafeInATightSpot)
 		}
 	}
 	std::printf("     %d spots, attackers moved %.0f cm in 10 s, others up to %.0f, %d ran into the player\n", Spots, Attacker, Furthest, OnTop);
-	EXPECT(OnTop <= 1);
+	EXPECT_EQ(OnTop, 0);
 	EXPECT(Attacker < 20);
 	EXPECT(Furthest < 150);
 }
@@ -316,6 +316,17 @@ TEST(CrossingsOnlyWorkForThoseWhoCan)
 	EXPECT(S.H.Heading(S.Walkers[0].Handle).Y < 600);
 	EXPECT(S.H.Heading(Clumsy).Y > 600);
 	EXPECT(S.H.Heading(Fat).Y > 600);
+
+	// Even one the whole surface was made for can be too wide for a window.
+	Sim T(WindowHouse());
+	T.AddPlayer({300, 400, 0});
+	Drop.MaxRadius = 30;
+	T.H.AddCrossing(Drop);
+	T.AddWalker({1500, 400, 0}, 35);
+	T.AddWalker({1500, 600, 0}, 28);
+	RunFor(T, 1);
+	EXPECT(T.H.Heading(T.Walkers[0].Handle).Y > 600);
+	EXPECT(T.H.Heading(T.Walkers[1].Handle).Y < 600);
 }
 
 TEST(CrossingsSurviveEverythingThatCanGoWrong)
@@ -408,6 +419,130 @@ TEST(HeldAgentsStandAndOthersGoRound)
 	EXPECT((S.Walkers[0].P.Flat() - Vec2{900, 300}).Length() < 1);
 	S.H.HoldAgent(S.Walkers[0].Handle, false);
 	EXPECT(S.Run(10));
+}
+
+/** What another plugin sees that frees characters caught on something the navigation mesh does not know. */
+TEST(WantedMoveTellsStuckFromWaiting)
+{
+	Sim S(Hall(2000, 600));
+	S.AddPlayer({1900, 300, 0});
+	S.AddWalker({300, 300, 0});
+	const Id Agent = S.Walkers[0].Handle;
+	Vec2 Velocity;
+	Vec3 Next;
+	float Remaining = 0;
+	EXPECT(!S.H.WantedMove(Agent, Velocity, Next, Remaining)); // no route yet
+	RunFor(S, 1);
+	EXPECT(S.H.WantedMove(Agent, Velocity, Next, Remaining));
+	EXPECT(Velocity.X > 280);
+	EXPECT(Next.X > S.Walkers[0].P.X + 100);
+	EXPECT_NEAR(Remaining, 1900 - S.Walkers[0].P.X, 60);
+
+	// It runs into something that is not on the map. That is not waiting, however long it takes.
+	const Vec3 Caught = S.Walkers[0].P;
+	for (int I = 0; I < 90; ++I)
+	{
+		S.Tick();
+		S.Walkers[0].P = Caught;
+		S.Walkers[0].V = {};
+	}
+	EXPECT(S.H.WantedMove(Agent, Velocity, Next, Remaining));
+	// Someone moves it aside. It still says where it wants to go, nobody runs into it, and it is not sent through windows.
+	S.H.LendAgent(Agent, true);
+	S.AddCrowd(6, 60, 240, 200, 400);
+	for (int I = 0; I < 60; ++I)
+	{
+		S.Tick();
+		S.Walkers[0].P = {Caught.X, Caught.Y - 2 * float(std::min(I, 40)), 0};
+		S.Walkers[0].V = {0, I < 40 ? -60.f : 0};
+		EXPECT(S.H.WantedMove(Agent, Velocity, Next, Remaining));
+	}
+	EXPECT(S.H.GoalOf(Agent) == S.Players[0]);
+	S.H.LendAgent(Agent, false);
+	RunFor(S, 9);
+	EXPECT(S.H.State(Agent) == AgentState::InReach || S.H.State(Agent) == AgentState::Engaging);
+
+	// Those with a place want nothing more, nor do those that are held, or the end of a queue.
+	for (const Sim::Walker& W : S.Walkers)
+	{
+		EXPECT(S.H.State(W.Handle) != AgentState::InReach || !S.H.WantedMove(W.Handle, Velocity, Next, Remaining));
+	}
+	Sim Q(TwoDoors(false));
+	Q.AddPlayer({2200, 180, 0});
+	Q.AddCrowd(12, 700, 100, 1000, 340);
+	const Id Plug = Q.H.AddAgent({{1200, 180, 0}, 80, 0}); // stands in the only door
+	Sim::Walker Fat;
+	Fat.Handle = Plug;
+	Fat.P = {1200, 180, 0};
+	Fat.Radius = 80;
+	Fat.Speed = 0;
+	Q.Walkers.push_back(Fat);
+	Q.H.HoldAgent(Plug, true);
+	RunFor(Q, 12);
+	int Pushing = 0;
+	for (const Sim::Walker& W : Q.Walkers)
+	{
+		Pushing += Q.H.WantedMove(W.Handle, Velocity, Next, Remaining);
+	}
+	EXPECT(Pushing <= 1);
+	Q.H.HoldAgent(Q.Walkers[0].Handle, true);
+	Q.Walkers.pop_back();
+	Q.H.RemoveAgent(Plug);
+	RunFor(Q, 0.5);
+	EXPECT(!Q.H.WantedMove(Q.Walkers[0].Handle, Velocity, Next, Remaining));
+	EXPECT(!Q.H.WantedMove(0, Velocity, Next, Remaining));
+	EXPECT(!Q.H.LendAgent(0, true));
+
+	// Whoever moves it now is not to be surprised by a jump through a window.
+	Sim W(WindowHouse());
+	W.AddPlayer({1700, 400, 0});
+	Crossing Window;
+	Window.From = Outside;
+	Window.To = Inside;
+	W.H.AddCrossing(Window);
+	W.AddWalker(Outside);
+	W.H.LendAgent(W.Walkers[0].Handle, true);
+	W.Acceleration = 1;
+	RunFor(W, 2);
+	EXPECT_EQ(W.Crossed, 0);
+	EXPECT(W.H.State(W.Walkers[0].Handle) == AgentState::Travelling);
+	W.H.LendAgent(W.Walkers[0].Handle, false);
+	RunFor(W, 2);
+	EXPECT_EQ(W.Crossed, 1);
+}
+
+/** Also those that are nearer to their goal, for whom any other agent would make way. */
+TEST(OthersGoRoundLentAgents)
+{
+	Sim S(Hall(3000, 600));
+	S.AddPlayer({200, 300, 0});
+	S.AddPlayer({2900, 300, 0});
+	S.AddWalker({700, 300, 0});
+	const Id Lent = S.Walkers[0].Handle;
+	S.H.AssignGoal(Lent, S.Players[1]);
+	S.H.LendAgent(Lent, true);
+	S.AddCrowd(14, 900, 100, 1400, 500);
+	for (std::size_t I = 1; I < S.Walkers.size(); ++I)
+	{
+		S.H.AssignGoal(S.Walkers[I].Handle, S.Players[0]);
+	}
+	float Least = 1e9f;
+	while (S.Now < 4)
+	{
+		S.Tick();
+		S.Walkers[0].P = {700, 300, 0};
+		S.Walkers[0].V = {};
+		for (std::size_t I = 1; I < S.Walkers.size(); ++I)
+		{
+			Least = std::min(Least, (S.Walkers[I].P.Flat() - Vec2{700, 300}).Length() - 70);
+		}
+	}
+	std::printf("     least distance %.1f cm\n", Least);
+	EXPECT(Least > 4);
+	for (std::size_t I = 1; I < S.Walkers.size(); ++I)
+	{
+		EXPECT(S.Walkers[I].P.X < 650);
+	}
 }
 
 TEST(OneSharedFieldLeadsToTheNearestPlayer)

@@ -13,6 +13,8 @@ struct Polygon
 	std::vector<Vec3> Points;
 	/** Polygons that can be walked to from this one. Listing the pair on one side is enough. */
 	std::vector<std::int32_t> Neighbors;
+	/** Which polygon of the source it is a piece of, when that was cut up: see Surface. */
+	std::int32_t Source = NoIndex;
 };
 
 struct GraphConfig
@@ -63,9 +65,15 @@ struct BuildStats
 	std::int32_t PolygonsRejected = 0;
 	/** On islands smaller than Graph::SmallestIsland. */
 	std::int32_t PolygonsIgnored = 0;
-	/** Neighbour pairs with no common edge. They are not connected. */
-	std::int32_t PairsWithoutEdge = 0;
+	/** Neighbours in the source, and how many of them have no common edge. Those are not connected. */
+	std::int32_t Pairs = 0, PairsWithoutEdge = 0;
+	/** Of the polygons used, in square metres. */
+	float Area = 0, LargestIsland = 0;
+	std::int32_t Islands = 0;
 };
+
+/** Why this cannot be the surface of a level, or null when nothing speaks against it. */
+const char* FindNonsense(const BuildStats& Stats);
 
 /** Costs are integers, in sixteenths of a centimetre, so equal inputs give equal routes everywhere. */
 inline constexpr float CostPerCm = 16;
@@ -92,6 +100,8 @@ struct SpecialLink
 	/** The crossing it belongs to, or NoIndex for a bridge. */
 	std::int32_t Owner = NoIndex;
 	std::int32_t NextFrom = NoIndex, NextTo = NoIndex;
+	/** Bridges only: the width of the gate. */
+	float Width = 0;
 };
 
 /**
@@ -118,6 +128,10 @@ public:
 
 	/** The best cell to stand for a position, or NoIndex when none is that close. */
 	std::int32_t Locate(Vec3 P, float MaxDistance, float MaxDown = 0) const;
+	/** Cells of the same island are connected by walking, not counting whether gates are open, nor crossings and bridges. */
+	std::int32_t Island(std::int32_t Cell) const { return Islands[Cell]; }
+	/** The cell nearest to P on each of the nearest islands other than the one of Cell, at most this far to the side, up and down. */
+	void LocateOnOtherIslands(Vec3 P, std::int32_t Cell, float Reach, float Up, float Down, std::span<std::int32_t> Found) const;
 	/** P, moved toward the cell just far enough that no wall touches the line between them. */
 	Vec3 PullInside(Vec3 P, std::int32_t Cell) const;
 
@@ -125,6 +139,8 @@ public:
 	bool ClearLine(Vec3 A, Vec3 B, float Radius) const;
 	/** Whether a wall lies between A and B. */
 	bool Blocked(Vec3 A, Vec3 B) const { return !ClearLine(A, B, 0); }
+	/** How many walls and edges of the surface a line from A to B passes. */
+	std::int32_t WallsBetween(Vec3 A, Vec3 B) const;
 	/** Distance to the nearest wall, up to Reach. */
 	float WallDistance(Vec3 P, float Reach) const;
 
@@ -333,6 +349,7 @@ private:
 	std::int32_t AddSpecial(Vec3 From, Vec3 To, LinkKind Kind, std::int32_t CrossingSlot, float Penalty, bool bOpen, float MaxRadius);
 	void SetSpecial(std::int32_t Index, bool bOpen, float Penalty);
 	void RemoveSpecial(std::int32_t& Index);
+	void BridgeGate(GateRecord& Record);
 	void RebuildGateWalls();
 
 	GraphConfig Settings;
@@ -340,7 +357,7 @@ private:
 
 	std::vector<Vec3> Positions;
 	std::vector<float> Clearances;
-	std::vector<std::int32_t> Zones;
+	std::vector<std::int32_t> Zones, Islands;
 	BucketGrid CellGrid;
 	std::vector<std::int32_t> CellStart, CellItems;
 

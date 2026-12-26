@@ -6,36 +6,46 @@
 #include "NavigationSystem.h"
 #include "NavMesh/RecastNavMesh.h"
 
+using namespace reuse;
+
 namespace
 {
 constexpr float SampleHeight = 100.f;
-constexpr int32 MostSamplesPerSide = 1000;
+/** Samples are asked for one by one, so a large level gets fewer. */
+constexpr double MostSamples = 1.5e6;
 }
 
 void FHordeNavBuild::Run()
 {
-	Result = reuse::hordenav::Graph::Build(Polygons, Config);
-	Polygons = {};
+	const std::vector<hordenav::Polygon> Polygons = Surface.Take();
+	Fingerprint = hordenav::Surface::Fingerprint(Polygons);
+	if (Fingerprint != Known)
+	{
+		Result = hordenav::Graph::Build(Polygons, Config, &Stats);
+	}
 	bDone = true;
 }
 
-FHordeNavReader::FHordeNavReader(ANavigationData& InData, const FVector& InOrigin, float CellSize)
+FHordeNavReader::FHordeNavReader(ANavigationData& InData, const FVector& InOrigin, float CellSize, bool bSample)
 	: Data(&InData)
 	, Origin(InOrigin)
 	, Bounds(InData.GetBounds())
 {
-	if (const ARecastNavMesh* Mesh = Cast<ARecastNavMesh>(&InData))
+	const ARecastNavMesh* Mesh = Cast<ARecastNavMesh>(&InData);
+	if (Mesh && !bSample)
 	{
 		Inset = Mesh->AgentRadius;
 		return;
 	}
 	const FVector Size = Bounds.GetSize();
-	Spacing = FMath::Max(CellSize, static_cast<float>(FMath::Max(Size.X, Size.Y)) / MostSamplesPerSide);
-	Columns = FMath::CeilToInt32(Size.X / Spacing);
-	Rows = FMath::CeilToInt32(Size.Y / Spacing);
+	const double Layers = Size.Z / SampleHeight + 2;
+	// Half a cell finds doorways of a metre that a whole cell can miss.
+	Spacing = static_cast<float>(FMath::Max(CellSize / 2.0, FMath::Sqrt(Size.X * Size.Y * Layers / MostSamples)));
+	Columns = FMath::Max(1, FMath::CeilToInt32(Size.X / Spacing));
+	Rows = FMath::Max(1, FMath::CeilToInt32(Size.Y / Spacing));
 	// A square around a sample reaches beyond what the sample proves to be walkable.
 	Inset = FMath::Max(0.f, InData.GetConfig().AgentRadius - Spacing / 2);
-	UE_LOG(LogHordeNav, Log, TEXT("%s is not a Recast navigation mesh: sampling it every %.0f cm"), *InData.GetName(), Spacing);
+	UE_LOG(LogHordeNav, Log, TEXT("Sampling %s every %.0f cm"), *InData.GetName(), Spacing);
 }
 
 bool FHordeNavReader::Advance(double Seconds)
@@ -54,15 +64,15 @@ bool FHordeNavReader::Advance(double Seconds)
 	return bRecast ? ReadTileLinks(Until) : LinkSamples(Until);
 }
 
-void FHordeNavReader::AddPolygon(const TArray<FVector>& Points)
+hordenav::Vec3 FHordeNavReader::ToCore(const FVector& V) const
 {
-	reuse::hordenav::Polygon& Polygon = Polygons.emplace_back();
-	Polygon.Points.reserve(Points.Num());
-	for (const FVector& Point : Points)
-	{
-		const FVector Local = Point - Origin;
-		Polygon.Points.push_back({static_cast<float>(Local.X), static_cast<float>(Local.Y), static_cast<float>(Local.Z)});
-	}
+	const FVector Local = V - Origin;
+	return {static_cast<float>(Local.X), static_cast<float>(Local.Y), static_cast<float>(Local.Z)};
+}
+
+FVector FHordeNavReader::ToWorld(const hordenav::Vec3& V) const
+{
+	return Origin + FVector(V.X, V.Y, V.Z);
 }
 
 bool FHordeNavReader::ReadTiles(double Until)
@@ -71,6 +81,7 @@ bool FHordeNavReader::ReadTiles(double Until)
 	const int32 Tiles = Mesh->GetNavMeshTilesCount();
 	TArray<FNavPoly> Polys;
 	TArray<FVector> Points;
+	// A tile is read at once, because its polygons are only valid until it is built again.
 	for (; Next < Tiles; ++Next)
 	{
 		if (FPlatformTime::Seconds() > Until)
@@ -82,12 +93,24 @@ bool FHordeNavReader::ReadTiles(double Until)
 		for (const FNavPoly& Poly : Polys)
 		{
 			Points.Reset();
-			// Links inside the mesh are polygons with two corners.
-			if (Mesh->GetPolyVerts(Poly.Ref, Points) && Points.Num() >= 3)
+			// Links inside the mesh would be polygons with two corners.
+			if (!Mesh->GetPolyVerts(Poly.Ref, Points) || Points.Num() < 3)
 			{
-				IndexOf.Add(Poly.Ref, References.Add(Poly.Ref));
-				AddPolygon(Points);
+				continue;
 			}
+			std::vector<hordenav::Vec3> Corners;
+			for (const FVector& Point : Points)
+			{
+				Corners.push_back(ToCore(Point));
+			}
+			// The corners do not tell the height between them, the closest point does.
+			const int32 Index = Surface.Add(MoveTemp(Corners), [&](hordenav::Vec3 P)
+			{
+				FVector OnGround;
+				return Mesh->GetClosestPointOnPoly(Poly.Ref, ToWorld(P), OnGround) ? static_cast<float>(OnGround.Z - Origin.Z) : P.Z;
+			});
+			IndexOf.Add(Poly.Ref, Index);
+			References.Add(Poly.Ref);
 		}
 	}
 	return true;
@@ -104,12 +127,12 @@ bool FHordeNavReader::ReadTileLinks(double Until)
 			return false;
 		}
 		Around.Reset();
-		Mesh->GetPolyNeighbors(References[Next], Around);
+		Torn += !Mesh->GetPolyNeighbors(References[Next], Around);
 		for (const NavNodeRef Neighbor : Around)
 		{
 			if (const int32* Index = IndexOf.Find(Neighbor))
 			{
-				Polygons[Next].Neighbors.push_back(*Index);
+				Surface.Join(Next, *Index);
 			}
 		}
 	}
@@ -138,8 +161,8 @@ bool FHordeNavReader::Sample(double Until)
 			}
 			Samples.Add(Found.Location);
 			const float Half = Spacing / 2;
-			AddPolygon({Found.Location + FVector(-Half, -Half, 0), Found.Location + FVector(Half, -Half, 0),
-				Found.Location + FVector(Half, Half, 0), Found.Location + FVector(-Half, Half, 0)});
+			Surface.Add({ToCore(Found.Location + FVector(-Half, -Half, 0)), ToCore(Found.Location + FVector(Half, -Half, 0)),
+				ToCore(Found.Location + FVector(Half, Half, 0)), ToCore(Found.Location + FVector(-Half, Half, 0))});
 		}
 	}
 	ColumnStart.Add(Samples.Num());
@@ -161,9 +184,10 @@ bool FHordeNavReader::LinkSamples(double Until)
 				for (int32 B = ColumnStart[Other]; B < ColumnStart[Other + 1]; ++B)
 				{
 					FVector Hit;
-					if (FMath::Abs(Samples[A].Z - Samples[B].Z) < Spacing && !UNavigationSystemV1::NavigationRaycast(Data->GetWorld(), Samples[A], Samples[B], Hit))
+					if (FMath::Abs(Samples[A].Z - Samples[B].Z) < 1.2f * Spacing + 10
+						&& !UNavigationSystemV1::NavigationRaycast(Data->GetWorld(), Samples[A], Samples[B], Hit))
 					{
-						Polygons[A].Neighbors.push_back(B);
+						Surface.Join(A, B);
 					}
 				}
 			}

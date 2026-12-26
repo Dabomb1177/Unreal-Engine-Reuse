@@ -17,12 +17,14 @@ enum class EHordeNavState : uint8
 	Travelling,
 	/** Close to its target and moving to a place around it. */
 	Engaging,
-	/** Next to its target. */
+	/** Next to its target, and that is not too high or low to be hit. */
 	InReach,
 	/** Going through a window, over an obstacle or down a ledge. */
 	Crossing,
 	/** No target can be reached. */
-	NoRoute
+	NoRoute,
+	/** As near as it can get to a target that stands too high or low, on a car or a roof, or where no way leads. */
+	OutOfReach
 };
 
 UENUM(BlueprintType)
@@ -79,6 +81,10 @@ struct HORDENAV_API FHordeNavStats
 	UPROPERTY(BlueprintReadOnly, Category = "HordeNav")
 	bool bRebuilding = false;
 
+	/** The polygons of the navigation mesh made no sense, so it was sampled on a grid, which is coarser. See the log. */
+	UPROPERTY(BlueprintReadOnly, Category = "HordeNav")
+	bool bSampled = false;
+
 	UPROPERTY(BlueprintReadOnly, Category = "HordeNav")
 	int32 Cells = 0;
 
@@ -87,6 +93,9 @@ struct HORDENAV_API FHordeNavStats
 
 	UPROPERTY(BlueprintReadOnly, Category = "HordeNav")
 	int32 AgentsWithoutRoute = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "HordeNav")
+	int32 AgentsOutOfReach = 0;
 
 	UPROPERTY(BlueprintReadOnly, Category = "HordeNav")
 	int32 Targets = 0;

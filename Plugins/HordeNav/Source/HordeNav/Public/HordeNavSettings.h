@@ -59,6 +59,10 @@ public:
 	UPROPERTY(Config, EditAnywhere, Category = "Surround", meta = (ClampMin = "20", Units = "cm"))
 	float SurroundDistance = 110.f;
 
+	/** How much higher or lower than an agent its target may stand and still be in reach. Jumps do not count. */
+	UPROPERTY(Config, EditAnywhere, Category = "Surround", meta = (ClampMin = "0", Units = "cm"))
+	float ReachHeight = 150.f;
+
 	/** Between two places. More than twice the capsule radius. */
 	UPROPERTY(Config, EditAnywhere, Category = "Surround", meta = (ClampMin = "20", Units = "cm"))
 	float PlaceSpacing = 85.f;

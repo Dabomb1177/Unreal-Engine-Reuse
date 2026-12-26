@@ -15,20 +15,40 @@ void UHordeNavDoorComponent::BeginPlay()
 {
 	Super::BeginPlay();
 	UHordeNavSubsystem* Horde = UHordeNavSubsystem::Get(this);
-	if (!Horde || !Horde->IsServer())
+	if (Horde && Horde->IsServer())
 	{
-		return;
+		Horde->Doors.Add(this);
+		Place(*Horde);
 	}
+}
+
+void UHordeNavDoorComponent::Place(UHordeNavSubsystem& Horde)
+{
+	PlacedAt = SeenAt = GetComponentLocation();
+	PlacedAlong = GetForwardVector();
 	const FVector Extent = GetScaledBoxExtent();
 	const FVector Along = GetComponentQuat().RotateVector(Extent.X > Extent.Y ? FVector(Extent.X, 0, 0) : FVector(0, Extent.Y, 0));
 	const FVector Floor = GetComponentLocation() - FVector(0, 0, Extent.Z);
 	reuse::hordenav::Gate Gate;
-	Gate.A = Horde->ToCore(Floor - Along);
-	Gate.B = Horde->ToCore(Floor + Along);
+	Gate.A = Horde.ToCore(Floor - Along);
+	Gate.B = Horde.ToCore(Floor + Along);
 	Gate.Height = static_cast<float>(Extent.Z) * 2;
 	Gate.Open = bOpen;
 	Gate.Penalty = ExtraDistance;
-	Handle = Horde->Horde.AddGate(Gate);
+	Horde.Horde.RemoveGate(Handle);
+	Handle = Horde.Horde.AddGate(Gate);
+}
+
+void UHordeNavDoorComponent::Follow()
+{
+	const FVector Now = GetComponentLocation();
+	const bool bRests = Now.Equals(SeenAt, 1.0);
+	SeenAt = Now;
+	UHordeNavSubsystem* Horde = UHordeNavSubsystem::Get(this);
+	if (Horde && bRests && (!Now.Equals(PlacedAt, 5.0) || !GetForwardVector().Equals(PlacedAlong, 0.05)))
+	{
+		Place(*Horde);
+	}
 }
 
 void UHordeNavDoorComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)

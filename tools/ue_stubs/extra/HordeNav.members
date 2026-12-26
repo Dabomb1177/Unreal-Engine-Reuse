@@ -1,3 +1,10 @@
 // Members Plugins/HordeNav uses that the shared stand-ins lack, one class a line.
 AActor: float GetSimpleCollisionRadius() const; void DispatchBeginPlay(bool bFromLevelStreaming = false);
 ANavLinkProxy: TArray<struct FNavigationLink> PointLinks; static UClass* StaticClass();
+ARecastNavMesh: bool GetClosestPointOnPoly(NavNodeRef PolyID, const FVector& TestPt, FVector& PointOnPoly) const;
+UNavMovementComponent: virtual void StopActiveMovement();
+UCharacterMovementComponent: uint8 bRunPhysicsWithNoController;
+FCollisionResponseParams: struct FStubResponses { bool SetResponse(ECollisionChannel Channel, ECollisionResponse NewResponse); } CollisionResponse; // FCollisionResponseContainer
+ANavMeshBoundsVolume: class UBrushComponent* GetBrushComponent() const; static UClass* StaticClass(); // From ABrush.
+USceneComponent: virtual void UpdateBounds();
+FNavigationSystem: template <class T> static void AddNavigationSystemToWorld(UWorld& WorldOwner, T FNavigationSystemRunMode_RunMode); // A namespace in the engine.

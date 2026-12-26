@@ -14,10 +14,11 @@ struct Sim
 		Id Handle = 0;
 		Vec3 P;
 		Vec2 V;
-		float Radius = 35;
+		float Radius = 35, Speed = 300;
 		bool bArrived = false;
-		Vec3 Landing;
 		float Flight = 0;
+		/** Seconds since it last moved. */
+		float Since = 0;
 	};
 
 	Level L;
@@ -33,8 +34,15 @@ struct Sim
 	/** Take agents away once they get to a player, as if killed. */
 	bool bRemoveArrived = false;
 	float ArriveDistance = 160;
-	/** Whether agents bump into each other. */
+	/** Whether agents bump into each other and into players. */
 	bool bBodies = true;
+	/** Characters move this seldom, as when their tick rate is lowered. Zero: every tick. */
+	float Interval = 0;
+	/** Seconds a crossing takes. */
+	float FlightTime = 1;
+	float PlayerRadius = 35;
+	/** Closest that an agent got to the middle of a player on its floor, beyond both radii. */
+	float LeastToPlayer = 1e9f;
 
 	/** Ticks in which someone touched a wall by itself, and because someone else was in the way. */
 	int Scrapes = 0, Squeezes = 0, WalkerTicks = 0;
@@ -53,7 +61,7 @@ struct Sim
 
 	void AddPlayer(Vec3 P)
 	{
-		Players.push_back(H.AddGoal(P));
+		Players.push_back(H.AddGoal(P, PlayerRadius));
 		PlayerAt.push_back(P);
 	}
 	void AddWalker(Vec3 P, float Radius = 35, float Speed = 300)
@@ -66,6 +74,8 @@ struct Sim
 		W.Handle = H.AddAgent(Setup);
 		W.P = P;
 		W.Radius = Radius;
+		W.Speed = Speed;
+		W.Since = Interval * float(Walkers.size() % 7) / 7;
 		Walkers.push_back(W);
 	}
 	/** Fills a rectangle with agents in a loose grid. */
@@ -101,30 +111,32 @@ struct Sim
 		{
 			float First = 1;
 			Vec2 Normal;
-			for (const Walker& O : bBodies ? std::span<const Walker>(Walkers) : std::span<const Walker>())
+			const auto Hit = [&](Vec3 Other, float R)
 			{
-				const Vec2 D = O.P.Flat() - W.P.Flat();
-				const float R = O.Radius + W.Radius, Near2 = R + 40;
-				if (&O == &W || !O.Handle || std::fabs(D.X) > Near2 || std::fabs(D.Y) > Near2 || std::fabs(O.P.Z - W.P.Z) > 150 || O.Flight > 0)
+				const Vec2 D = Other.Flat() - W.P.Flat();
+				const float Near2 = R + 40 + Move.Length(), Into = Move.Dot(D);
+				if (std::fabs(D.X) > Near2 || std::fabs(D.Y) > Near2 || std::fabs(Other.Z - W.P.Z) > 150 || Into <= 0)
 				{
-					continue;
-				}
-				const float Into = Move.Dot(D);
-				if (Into <= 0)
-				{
-					continue;
+					return;
 				}
 				const float A = Move.LengthSq(), C = D.LengthSq() - R * R, Disc = Into * Into - A * C;
-				if (Disc < 0)
-				{
-					continue;
-				}
-				const float T = std::max(0.f, (Into - std::sqrt(Disc)) / A);
+				const float T = Disc < 0 ? 1 : std::max(0.f, (Into - std::sqrt(Disc)) / A);
 				if (T < First)
 				{
 					First = T;
 					Normal = D.Unit();
 				}
+			};
+			for (const Walker& O : bBodies ? std::span<const Walker>(Walkers) : std::span<const Walker>())
+			{
+				if (&O != &W && O.Handle && O.Flight <= 0)
+				{
+					Hit(O.P, O.Radius + W.Radius);
+				}
+			}
+			for (const Vec3 P : bBodies ? std::span<const Vec3>(PlayerAt) : std::span<const Vec3>())
+			{
+				Hit(P, PlayerRadius + W.Radius);
 			}
 			W.P.X += Move.X * First;
 			W.P.Y += Move.Y * First;
@@ -177,6 +189,7 @@ struct Sim
 			if (W.Handle)
 			{
 				H.MoveAgent(W.Handle, W.P, W.V);
+				H.SetSpeed(W.Handle, W.Speed, Interval);
 			}
 		}
 		const std::clock_t Start = std::clock();
@@ -188,8 +201,7 @@ struct Sim
 			{
 				if (W.Handle == C.Agent)
 				{
-					W.Flight = 1;
-					W.Landing = C.To;
+					W.Flight = FlightTime;
 				}
 			}
 		}
@@ -204,19 +216,26 @@ struct Sim
 				W.Flight -= Step;
 				if (W.Flight <= 0)
 				{
-					W.P = W.Landing;
+					W.P = H.Landing(W.Handle);
 					W.V = {};
 					++Crossed;
 					H.FinishCrossing(W.Handle);
 				}
 				continue;
 			}
+			W.Since += Step;
+			if (W.Since < Interval)
+			{
+				continue;
+			}
 			const Vec2 Wish = H.Velocity(W.Handle), Change = Wish - W.V;
-			const float Most = Acceleration * Step;
+			const float Most = Acceleration * W.Since;
 			W.V = Acceleration <= 0 || Change.Length() <= Most ? Wish : W.V + Change.Unit() * Most;
-			Collide(W, W.V * Step);
+			Collide(W, W.V * W.Since);
+			W.Since = 0;
 			for (const Vec3 P : PlayerAt)
 			{
+				LeastToPlayer = std::abs(P.Z - W.P.Z) < 150 ? std::min(LeastToPlayer, (P.Flat() - W.P.Flat()).Length() - W.Radius - PlayerRadius) : LeastToPlayer;
 				if (!W.bArrived && (P.Flat() - W.P.Flat()).Length() < ArriveDistance && std::fabs(P.Z - W.P.Z) < 100)
 				{
 					W.bArrived = true;

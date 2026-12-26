@@ -1,7 +1,5 @@
 #include "Core/HordeNavHorde.h"
 
-#include <array>
-
 namespace reuse::hordenav
 {
 namespace
@@ -9,14 +7,26 @@ namespace
 constexpr float Huge = 1e30f;
 constexpr double SampleEvery = 0.5;
 constexpr double PlacesEvery = 0.15;
+constexpr double LeadEvery = 0.25;
 /** Agents that come closer to where they are heading at less than this share of their speed do not get on. */
 constexpr float Stuck = 0.1f;
+/** Agents told to approach it slower than this share of their speed are waiting. */
+constexpr float Waits = 0.2f;
 /** Seconds. Agents that wedge each other step back for twice as long each time, up to this. */
 constexpr float LongestBack = 5;
 /** Agents further than this from walkable surface are not steered. */
 constexpr float LostDistance = 300;
 /** Goals may be further off: on furniture, in the air, on a ledge. */
 constexpr float GoalDistance = 400, GoalDrop = 260;
+/** Cost of ending beside a goal instead of at it. More than any route, so it only counts where there is none. */
+constexpr std::uint32_t LastResort = std::uint32_t(1e6f * CostPerCm);
+/** And of each centimetre that is left to the goal then. */
+constexpr float BesideCost = 20 * CostPerCm;
+/** Agents up to this much wider than the navigation mesh was made for use all of it, because it keeps further from walls than it has to. */
+constexpr float SpareWidth = 10;
+/** Seconds a goal may be too high, as in a jump, and still count as in reach. */
+constexpr double JumpTime = 2;
+constexpr float BodyHeight = 150;
 
 struct Turn
 {
@@ -68,6 +78,7 @@ void Horde::Configure(const HordeConfig& Wanted)
 	Config.Congestion = Sane(Wanted.Congestion, 0, 10, Default.Congestion);
 	Config.CongestionMemory = Sane(Wanted.CongestionMemory, 0.1f, 60, Default.CongestionMemory);
 	Config.bSharedField = Wanted.bSharedField;
+	Config.ReachHeight = Sane(Wanted.ReachHeight, 0, 1e5f, Default.ReachHeight);
 	Config.CrossingTimeout = Sane(Wanted.CrossingTimeout, 0.1f, 1e6f, Default.CrossingTimeout);
 	for (std::int32_t I = 0; I < Goals.SlotCount(); ++I)
 	{
@@ -131,9 +142,9 @@ void Horde::SwitchGraph()
 	{
 		Agent& A = Agents[I];
 		A.Cell = NoIndex;
-		A.Special = NoIndex;
+		A.Special = A.Bridge = NoIndex;
 		A.NextLook = A.NextChoice = 0;
-		A.bEngaged = false;
+		A.bEngaged = A.bAtEnd = false;
 		if (Agents.InUse(I))
 		{
 			A.Profile = FindProfile(A);
@@ -157,8 +168,8 @@ void Horde::SwitchGraph()
 std::int32_t Horde::FindProfile(const Agent& A)
 {
 	const float Inset = Now.Map ? Now.Map->Config().Inset : 0;
-	constexpr float Step = 10;
-	const FieldSpec Spec{A.Radius <= Inset + 2 ? 0 : Inset + std::ceil((A.Radius - Inset) / Step) * Step,
+	constexpr float Step = 5;
+	const FieldSpec Spec{A.Radius <= Inset + SpareWidth ? 0 : Inset + std::ceil((A.Radius - Inset) / Step) * Step, std::ceil(A.Radius / Step) * Step,
 		LinkKinds(A.Kinds | KindBit(LinkKind::Walk) | KindBit(LinkKind::Stairs) | KindBit(LinkKind::Bridge))};
 	for (std::size_t I = 0; I < Profiles.size(); ++I)
 	{
@@ -180,18 +191,30 @@ std::int32_t Horde::FieldFor(const Nav& N, std::int32_t GoalSlot, std::int32_t P
 
 void Horde::PlaceGoals(Nav& N)
 {
-	N.GoalCell.resize(Goals.SlotCount(), NoIndex);
+	N.Spots.resize(Goals.SlotCount());
 	for (std::int32_t I = 0; I < Goals.SlotCount(); ++I)
 	{
-		if (Goals.InUse(I))
+		if (!Goals.InUse(I))
 		{
-			// Someone in the air or on a crate stays where they last stood.
-			const std::int32_t Cell = N.Map->Locate(Goals[I].Position, GoalDistance, GoalDrop);
-			N.GoalCell[I] = Cell == NoIndex ? N.GoalCell[I] : Cell;
+			continue;
 		}
-		else
+		Spot& S = N.Spots[I];
+		const Vec3 P = Goals[I].Position;
+		std::int32_t Cell = N.Map->Locate(P, GoalDistance, GoalDrop);
+		if (Cell == NoIndex && S.Cell == NoIndex && Time >= S.Retry)
 		{
-			N.GoalCell[I] = NoIndex;
+			S.Retry = Time + 0.5;
+			Cell = N.Map->Locate(P, 3000, 2000);
+		}
+		// Someone who leaves the surface stays where they were last.
+		S.Cell = Cell == NoIndex ? S.Cell : Cell;
+		const bool bMoved = S.Cell != S.Lead || !(FlatDistance(P, S.At) < 50);
+		if (S.Cell != NoIndex && bMoved && (Time >= S.NextLead || !(FlatDistance(P, S.At) < 200)))
+		{
+			S.Lead = S.Cell;
+			S.At = P;
+			S.NextLead = Time + LeadEvery;
+			N.Map->LocateOnOtherIslands(P, S.Cell, 500, 300, 600, S.Beside);
 		}
 	}
 }
@@ -212,12 +235,26 @@ void Horde::SyncFields(Nav& N)
 		}
 		N.FieldOf.assign(Stride * Profiles.size(), NoIndex);
 	}
-	Chain.clear();
-	for (std::int32_t I = 0; I < Goals.SlotCount(); ++I)
+	const auto AddGoals = [&](std::int32_t Slot)
 	{
-		if (Goals.InUse(I) && Goals[I].bEnabled && N.GoalCell[I] != NoIndex)
+		const Spot& S = N.Spots[Slot];
+		FieldGoals.push_back({S.Lead});
+		for (const std::int32_t Beside : S.Beside)
 		{
-			Chain.push_back(N.GoalCell[I]);
+			if (Beside != NoIndex)
+			{
+				const Vec3 P = N.Map->Position(Beside);
+				FieldGoals.push_back({Beside, LastResort + std::uint32_t((FlatDistance(P, S.At) + std::fabs(P.Z - S.At.Z)) * BesideCost)});
+			}
+		}
+	};
+	const auto IsWanted = [&](std::int32_t Slot) { return Goals.InUse(Slot) && Goals[Slot].bEnabled && N.Spots[Slot].Lead != NoIndex; };
+	FieldGoals.clear();
+	for (std::int32_t I = 0; Config.bSharedField && I < Goals.SlotCount(); ++I)
+	{
+		if (IsWanted(I))
+		{
+			AddGoals(I);
 		}
 	}
 	for (std::size_t Profile = 0; Profile < Profiles.size(); ++Profile)
@@ -227,7 +264,7 @@ void Horde::SyncFields(Nav& N)
 			const std::int32_t GoalSlot = std::int32_t(Slot) - 1;
 			const bool bShared = Slot == 0;
 			const bool bWanted = ProfileUsers[Profile] > 0 && bShared == Config.bSharedField
-				&& (bShared ? !Chain.empty() : Goals.InUse(GoalSlot) && Goals[GoalSlot].bEnabled && N.GoalCell[GoalSlot] != NoIndex);
+				&& (bShared ? !FieldGoals.empty() : IsWanted(GoalSlot));
 			std::int32_t& Field = N.FieldOf[Profile * Stride + Slot];
 			if (bWanted && Field == NoIndex)
 			{
@@ -240,7 +277,12 @@ void Horde::SyncFields(Nav& N)
 			}
 			if (bWanted)
 			{
-				N.Fields->SetGoals(Field, bShared ? std::span<const std::int32_t>(Chain) : std::span<const std::int32_t>(&N.GoalCell[GoalSlot], 1));
+				if (!bShared)
+				{
+					FieldGoals.clear();
+					AddGoals(GoalSlot);
+				}
+				N.Fields->SetGoals(Field, FieldGoals);
 			}
 		}
 	}
@@ -350,10 +392,11 @@ bool Horde::IsCrossingConnected(Id Handle) const
 
 // ---------------------------------------------------------------- goals and agents
 
-Id Horde::AddGoal(Vec3 Position)
+Id Horde::AddGoal(Vec3 Position, float Radius)
 {
 	Goal G;
-	G.Position = G.Anchor = Position;
+	G.Position = G.Anchor = G.Centre = Position;
+	G.Radius = std::isfinite(Radius) ? std::clamp(Radius, 0.f, 1000.f) : 0;
 	return Position.IsFinite() ? Goals.Add(std::move(G)) : 0;
 }
 
@@ -393,6 +436,13 @@ bool Horde::RemoveGoal(Id Handle)
 			SetAgentGoal(Agents[I], NoIndex);
 		}
 	}
+	for (Nav* N : {&Now, &Next})
+	{
+		if (Slot < std::int32_t(N->Spots.size()))
+		{
+			N->Spots[Slot] = {}; // The next goal in this slot has nothing to do with where this one was.
+		}
+	}
 	return Goals.Remove(Handle);
 }
 
@@ -400,6 +450,12 @@ std::int32_t Horde::Pursuers(Id Handle) const
 {
 	const Goal* G = Goals.Find(Handle);
 	return G ? G->Assigned : 0;
+}
+
+float Horde::SafeFor(Id Handle) const
+{
+	const Goal* G = Goals.Find(Handle);
+	return G ? G->Safe : 0;
 }
 
 Id Horde::AddAgent(const AgentSetup& Setup)
@@ -434,7 +490,7 @@ bool Horde::MoveAgent(Id Handle, Vec3 Position, Vec2 Moving)
 	return true;
 }
 
-bool Horde::SetSpeed(Id Handle, float MaxSpeed)
+bool Horde::SetSpeed(Id Handle, float MaxSpeed, float Interval)
 {
 	Agent* A = Agents.Find(Handle);
 	if (!A || !std::isfinite(MaxSpeed))
@@ -442,6 +498,7 @@ bool Horde::SetSpeed(Id Handle, float MaxSpeed)
 		return false;
 	}
 	A->MaxSpeed = std::clamp(MaxSpeed, 0.f, 1e4f);
+	A->Interval = std::isfinite(Interval) ? std::clamp(Interval, 0.f, 0.5f) : 0;
 	return true;
 }
 
@@ -451,6 +508,16 @@ bool Horde::HoldAgent(Id Handle, bool bHold)
 	if (A)
 	{
 		A->bHeld = bHold;
+	}
+	return A != nullptr;
+}
+
+bool Horde::LendAgent(Id Handle, bool bLend)
+{
+	Agent* A = Agents.Find(Handle);
+	if (A)
+	{
+		A->bLent = bLend;
 	}
 	return A != nullptr;
 }
@@ -476,6 +543,46 @@ bool Horde::FinishCrossing(Id Handle)
 	}
 	EndCrossing(*A);
 	return true;
+}
+
+Vec3 Horde::Landing(Id Handle) const
+{
+	const Agent* A = Agents.Find(Handle);
+	return !A ? Vec3{} : A->State == AgentState::Crossing ? A->Landing : A->Position;
+}
+
+bool Horde::Overlaps(Id Handle) const
+{
+	const Agent* A = Agents.Find(Handle);
+	if (!A)
+	{
+		return false;
+	}
+	const auto Touches = [&](Vec3 P, float Radius)
+	{
+		return FlatDistance(P, A->Position) < Radius + A->Radius && std::fabs(P.Z - A->Position.Z) < BodyHeight;
+	};
+	for (std::int32_t I = 0; I < Goals.SlotCount(); ++I)
+	{
+		if (Goals.InUse(I) && Touches(Goals[I].Position, Goals[I].Radius))
+		{
+			return true;
+		}
+	}
+	for (std::int32_t I = 0; I < Agents.SlotCount(); ++I)
+	{
+		if (Agents.InUse(I) && &Agents[I] != A && Agents[I].State != AgentState::Crossing && Touches(Agents[I].Position, Agents[I].Radius))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+bool Horde::IsLost(Id Handle) const
+{
+	const Agent* A = Agents.Find(Handle);
+	return A && Now.Map && Time > 0 && A->Cell == NoIndex && A->State == AgentState::NoRoute;
 }
 
 bool Horde::RemoveAgent(Id Handle)
@@ -510,7 +617,7 @@ void Horde::SetAgentGoal(Agent& A, std::int32_t GoalSlot)
 	}
 	A.Goal = GoalSlot;
 	A.Place = NoIndex;
-	A.bEngaged = false;
+	A.bEngaged = A.bAtEnd = false;
 	A.NextLook = 0;
 	A.LastSwitch = Time;
 }
@@ -525,6 +632,20 @@ Vec2 Horde::Velocity(Id Handle) const
 {
 	const Agent* A = Agents.Find(Handle);
 	return A ? A->Wish : Vec2{};
+}
+
+bool Horde::WantedMove(Id Handle, Vec2& OutVelocity, Vec3& OutNext, float& OutRemaining) const
+{
+	const Agent* A = Agents.Find(Handle);
+	if (!A || A->bHeld || (A->State != AgentState::Travelling && A->State != AgentState::Engaging) || Time < A->BackUntil
+		|| A->Wish.Dot((A->Aim.Flat() - A->Position.Flat()).Unit()) <= Waits * A->MaxSpeed)
+	{
+		return false;
+	}
+	OutVelocity = A->Wish;
+	OutNext = A->Aim;
+	OutRemaining = A->Remaining;
+	return true;
 }
 
 Id Horde::GoalOf(Id Handle) const
@@ -579,9 +700,15 @@ void Horde::Tick(float Dt, std::int32_t Budget)
 
 	for (std::int32_t I = 0; I < Goals.SlotCount(); ++I)
 	{
-		if (Goals.InUse(I) && Now.GoalCell[I] != NoIndex)
+		if (Goals.InUse(I) && Now.Spots[I].Cell != NoIndex)
 		{
-			Goals[I].Anchor = Now.Map->PullInside(Goals[I].Position, Now.GoalCell[I]);
+			Goal& G = Goals[I];
+			const float Ground = Now.Map->Position(Now.Spots[I].Cell).Z;
+			const bool bOnGround = std::fabs(G.Position.Z - Ground) < Now.Map->Config().MaxStep;
+			G.Anchor = Now.Map->PullInside({G.Position.X, G.Position.Y, bOnGround ? G.Position.Z : Ground}, Now.Spots[I].Cell);
+			G.Centre = FlatDistance(G.Anchor, G.Position) < FirstRing(G) + 50 ? Vec3{G.Position.X, G.Position.Y, G.Anchor.Z} : G.Anchor;
+			G.LowUntil = std::fabs(G.Position.Z - Ground) <= Config.ReachHeight ? Time + JumpTime : G.LowUntil;
+			G.GroundUntil = bOnGround ? Time + JumpTime : G.GroundUntil;
 		}
 	}
 	for (std::int32_t I = 0; I < Agents.SlotCount(); ++I)
@@ -589,6 +716,11 @@ void Horde::Tick(float Dt, std::int32_t Budget)
 		if (Agents.InUse(I))
 		{
 			Agent& A = Agents[I];
+			if (A.Bridge != NoIndex)
+			{
+				A.Inside = A.Position;
+				continue;
+			}
 			LocateAgent(A);
 			if (A.State != AgentState::Crossing && A.Cell != NoIndex)
 			{
@@ -596,7 +728,9 @@ void Horde::Tick(float Dt, std::int32_t Budget)
 				{
 					ChooseGoal(I);
 				}
-				if (Time >= A.NextLook)
+				// Where it is too tight to see far, it is there long before it would look again.
+				if (Time >= A.NextLook || (A.State == AgentState::Travelling && !A.bArriving
+					&& FlatDistance(A.Position, A.Aim) < 2 * A.MaxSpeed * std::max(Dt, A.Interval)))
 				{
 					Look(I);
 				}
@@ -608,7 +742,7 @@ void Horde::Tick(float Dt, std::int32_t Budget)
 		NextPlaces = Time + PlacesEvery;
 		for (std::int32_t I = 0; I < Goals.SlotCount(); ++I)
 		{
-			if (Goals.InUse(I) && Goals[I].bEnabled && Now.GoalCell[I] != NoIndex)
+			if (Goals.InUse(I) && Goals[I].bEnabled && Now.Spots[I].Cell != NoIndex)
 			{
 				ArrangePlaces(I);
 			}
@@ -619,9 +753,21 @@ void Horde::Tick(float Dt, std::int32_t Budget)
 	{
 		if (Agents.InUse(I))
 		{
-			Agents[I].Wish = Steer(I, Dt);
+			Agent& A = Agents[I];
+			A.Wish = Steer(I, Dt);
 			TryCrossing(I);
+			if (A.Goal != NoIndex)
+			{
+				Goals[A.Goal].Reaching += A.State == AgentState::InReach;
+				Goals[A.Goal].StandingBy += A.State == AgentState::OutOfReach;
+			}
 		}
+	}
+	for (std::int32_t I = 0; I < Goals.SlotCount(); ++I)
+	{
+		Goal& G = Goals[I];
+		G.Safe = G.Reaching == 0 && G.StandingBy > 0 ? G.Safe + Dt : 0;
+		G.Reaching = G.StandingBy = 0;
 	}
 }
 
@@ -636,7 +782,7 @@ void Horde::MeasureCongestion(float Dt)
 	for (std::int32_t I = 0; I < Agents.SlotCount(); ++I)
 	{
 		const Agent& A = Agents[I];
-		if (!Agents.InUse(I) || A.State != AgentState::Travelling || A.bHeld || A.Cell == NoIndex || A.MaxSpeed < 1)
+		if (!Agents.InUse(I) || A.State != AgentState::Travelling || A.bHeld || A.bLent || A.Cell == NoIndex || A.MaxSpeed < 1)
 		{
 			continue;
 		}
@@ -732,7 +878,8 @@ void Horde::ChooseGoal(std::int32_t Index)
 		}
 		for (std::int32_t I = 0; I < Goals.SlotCount(); ++I)
 		{
-			if (Field != NoIndex && Goals.InUse(I) && Goals[I].bEnabled && Now.GoalCell[I] == Cell && Now.Fields->Cost(Field, A.Cell) != Unreachable)
+			const auto EndsAt = [&](const Spot& S) { return S.Lead == Cell || std::find(S.Beside.begin(), S.Beside.end(), Cell) != S.Beside.end(); };
+			if (Field != NoIndex && Goals.InUse(I) && Goals[I].bEnabled && EndsAt(Now.Spots[I]) && Now.Fields->Cost(Field, A.Cell) != Unreachable)
 			{
 				Best = I;
 				break;
@@ -804,7 +951,7 @@ void Horde::Look(std::int32_t Index)
 	Agent& A = Agents[Index];
 	A.NextLook = Time + 0.15 + 0.1 * std::fabs(A.Lane);
 	A.Special = NoIndex;
-	A.bArriving = false;
+	A.bArriving = A.bStranded = A.bAtEnd = false;
 	const std::int32_t Field = A.Goal == NoIndex ? NoIndex : FieldFor(Now, A.Goal, A.Profile);
 	if (Field == NoIndex)
 	{
@@ -824,9 +971,11 @@ void Horde::Look(std::int32_t Index)
 	const Goal& G = Goals[A.Goal];
 	const std::uint32_t Cost = Now.Fields->Cost(Field, A.Cell);
 	const float Distance = FlatDistance(A.Inside, G.Anchor);
-	A.bEngaged = Distance < Config.EngageDistance && std::fabs(A.Position.Z - G.Anchor.Z) < Now.Map->Config().FloorHeight && Cost != Unreachable
+	A.bStranded = Cost != Unreachable && Cost >= LastResort;
+	A.bEngaged = Distance < Config.EngageDistance && std::fabs(A.Position.Z - G.Anchor.Z) < Now.Map->Config().FloorHeight && Cost < LastResort
 		&& (Sees(A, G.Anchor, Now.Map->WallDistance(G.Anchor, A.Radius + Config.WallMargin + 1))
-			|| (Distance < Config.SurroundDistance && !Now.Map->Blocked(A.Inside, G.Anchor)));
+			|| (Distance < FirstRing(G) && !Now.Map->Blocked(A.Inside, G.Anchor))
+			|| (G.bOnTop && Now.Map->WallsBetween(A.Inside, G.Centre) == 1));
 	if (!A.bEngaged)
 	{
 		A.Place = NoIndex;
@@ -875,10 +1024,12 @@ void Horde::LookAlongRoute(Agent& A, std::int32_t Field)
 	Chain.assign(1, Cell);
 	float Length = 0;
 	std::int32_t End = NoIndex;
+	bool bGoal = false;
 	while (Length < Config.LookAhead && Chain.size() < 64)
 	{
 		const std::int32_t L = Now.Fields->NextLink(Field, Chain.back());
-		if (L == NoIndex || Map.GetLink(L).Cost == Unreachable)
+		bGoal = L == NoIndex;
+		if (bGoal || Map.GetLink(L).Cost == Unreachable)
 		{
 			break; // At the goal, or in front of something that has just closed.
 		}
@@ -927,6 +1078,11 @@ void Horde::LookAlongRoute(Agent& A, std::int32_t Field)
 		}
 	}
 	A.Aim = Map.Position(Chain[Seen]);
+	if (A.bStranded && bGoal && Seen == Last)
+	{
+		A.bArriving = A.bAtEnd = true;
+		return;
+	}
 	float Room = Map.Clearance(Chain[Seen]);
 	if (Seen < Last)
 	{
@@ -990,7 +1146,7 @@ void Horde::ArrangePlaces(std::int32_t GoalSlot)
 	{
 		for (std::int32_t Ring = 0; Ring < Config.Rings; ++Ring)
 		{
-			const float Away = Config.SurroundDistance + float(Ring) * Config.PlaceSpacing;
+			const float Away = FirstRing(G) + float(Ring) * Config.PlaceSpacing;
 			const std::int32_t Count = std::max(1, std::int32_t(6.2831853f * Away / Config.PlaceSpacing));
 			for (std::int32_t I = 0; I < Count; ++I)
 			{
@@ -1000,15 +1156,18 @@ void Horde::ArrangePlaces(std::int32_t GoalSlot)
 		}
 		G.PlacesAt.X = Huge;
 	}
-	if (!((G.PlacesAt.Flat() - G.Anchor.Flat()).LengthSq() < 20 * 20) || std::fabs(G.PlacesAt.Z - G.Anchor.Z) > 20)
+	const bool bOnTop = Time > G.GroundUntil;
+	if (!((G.PlacesAt.Flat() - G.Centre.Flat()).LengthSq() < 20 * 20) || std::fabs(G.PlacesAt.Z - G.Centre.Z) > 20 || G.bOnTop != bOnTop)
 	{
-		G.PlacesAt = G.Anchor;
+		G.PlacesAt = G.Centre;
+		G.bOnTop = bOnTop;
 		G.bTight = true;
 		for (Place& P : G.Places)
 		{
-			const Vec3 At{G.Anchor.X + P.Offset.X, G.Anchor.Y + P.Offset.Y, G.Anchor.Z};
+			const Vec3 At{G.Centre.X + P.Offset.X, G.Centre.Y + P.Offset.Y, G.Centre.Z};
 			const float Room = std::max(Map.Config().Inset, 35.f);
-			P.bUsable = Map.WallDistance(At, Room + 1) > Room && !Map.Blocked(G.Anchor, At);
+			// What it stands on is a hole in the surface. All sides of that are as good as the one nearest to it.
+			P.bUsable = Map.WallDistance(At, Room + 1) > Room && (!Map.Blocked(G.Anchor, At) || (bOnTop && Map.WallsBetween(At, G.Centre) == 1));
 			G.bTight = G.bTight && !(P.bUsable && P.Ring == 0);
 		}
 		for (Place& P : G.Places)
@@ -1029,12 +1188,12 @@ void Horde::ArrangePlaces(std::int32_t GoalSlot)
 			continue;
 		}
 		Place* Had = A.Place == NoIndex ? nullptr : &G.Places[A.Place];
-		if (Had && Had->Ring == 0 && Had->bUsable && (G.Anchor.Flat() + Had->Offset - A.Position.Flat()).Length() < Config.PlaceSpacing)
+		if (Had && Had->Ring == 0 && Had->bUsable && (G.Centre.Flat() + Had->Offset - A.Position.Flat()).Length() < Config.PlaceSpacing)
 		{
 			Had->Owner = I;
 			continue;
 		}
-		Queue.emplace_back(FlatDistance(A.Position, G.Anchor), I);
+		Queue.emplace_back(FlatDistance(A.Position, G.Centre), I);
 	}
 	std::sort(Queue.begin(), Queue.end());
 	for (const auto& [Distance, I] : Queue)
@@ -1046,7 +1205,7 @@ void Horde::ArrangePlaces(std::int32_t GoalSlot)
 		for (std::size_t K = 0; K < G.Places.size(); ++K)
 		{
 			const Place& P = G.Places[K];
-			const float Score = (G.Anchor.Flat() + P.Offset - A.Position.Flat()).Length() + 4 * Config.PlaceSpacing * float(P.Ring)
+			const float Score = (G.Centre.Flat() + P.Offset - A.Position.Flat()).Length() + 4 * Config.PlaceSpacing * float(P.Ring)
 				- (std::int32_t(K) == Had ? 0.7f * Config.PlaceSpacing : 0.f);
 			if (P.bUsable && P.Owner == NoIndex && Score < Best)
 			{
@@ -1065,12 +1224,12 @@ void Horde::ArrangePlaces(std::int32_t GoalSlot)
 Vec2 Horde::PlaceTarget(const Agent& A) const
 {
 	const Goal& G = Goals[A.Goal];
-	const Vec2 Centre = G.Anchor.Flat(), Out = A.Position.Flat() - Centre;
+	const Vec2 Centre = G.Centre.Flat(), Out = A.Position.Flat() - Centre;
 	const float Away = Out.Length();
 	if (A.Place == NoIndex)
 	{
 		// Everything is taken: come close and wait behind the others.
-		const float Edge = Config.SurroundDistance + (G.bTight ? 0 : float(Config.Rings) * Config.PlaceSpacing);
+		const float Edge = FirstRing(G) + (G.bTight ? 0 : float(Config.Rings) * Config.PlaceSpacing);
 		return Away < Edge ? A.Position.Flat() : Centre;
 	}
 	const Vec2 Offset = G.Places[A.Place].Offset;
@@ -1081,46 +1240,172 @@ Vec2 Horde::PlaceTarget(const Agent& A) const
 	}
 	constexpr float Ahead = 0.7f;
 	const float Way = Out.Cross(Offset) >= 0 ? Ahead : -Ahead;
-	const float Round = std::max(Offset.Length(), std::min(Away, Config.SurroundDistance + Config.PlaceSpacing));
+	const float Round = std::max(Offset.Length(), std::min(Away, FirstRing(G) + Config.PlaceSpacing));
 	return Centre + Rotate(Out.Unit(), {std::cos(Way), std::sin(Way)}) * Round;
+}
+
+bool Horde::CanReach(const Agent& A, const Goal& G, float Enough) const
+{
+	const bool bJumps = !A.bStranded && Time < G.LowUntil;
+	return FlatDistance(A.Position, G.Position) < Enough && (bJumps || std::fabs(G.Position.Z - A.Position.Z) <= Config.ReachHeight);
+}
+
+/** The wanted place, or the nearest one beside it where no goal stands and nobody stays. */
+bool Horde::FindLanding(const Agent& A, Vec3 Wanted, std::int32_t Cell, Vec3& Found) const
+{
+	const Graph& Map = *Now.Map;
+	const auto IsFree = [&](Vec3 P)
+	{
+		const auto Hits = [&](Vec3 Other, float Radius) { return FlatDistance(P, Other) < A.Radius + Radius + Config.AgentGap && std::fabs(P.Z - Other.Z) < BodyHeight; };
+		for (std::int32_t I = 0; I < Goals.SlotCount(); ++I)
+		{
+			if (Goals.InUse(I) && Hits(Goals[I].Position, Goals[I].Radius))
+			{
+				return false;
+			}
+		}
+		for (std::int32_t I = 0; I < Agents.SlotCount(); ++I)
+		{
+			const Agent& B = Agents[I];
+			const bool bStays = B.bHeld || B.State == AgentState::InReach || B.State == AgentState::OutOfReach;
+			if (Agents.InUse(I) && &B != &A && B.State != AgentState::Crossing && bStays && Hits(B.Position, B.Radius))
+			{
+				return false;
+			}
+		}
+		return true;
+	};
+	Found = Wanted;
+	if (IsFree(Wanted))
+	{
+		return true;
+	}
+	const Vec3 Inside = Map.PullInside(Wanted, Cell);
+	const float Room = std::min(A.Radius, Map.WallDistance(Inside, A.Radius + 1)) - 1;
+	for (const float Away : {50.f, 90.f, 130.f, 170.f})
+	{
+		for (int I = 0; I < 12; ++I)
+		{
+			const float Angle = float(I) * 0.5235988f;
+			const Vec3 P{Inside.X + std::cos(Angle) * Away, Inside.Y + std::sin(Angle) * Away, Wanted.Z};
+			if (Map.WallDistance(P, A.Radius + 1) > Room && !Map.Blocked(Inside, P) && IsFree(P))
+			{
+				Found = P;
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 void Horde::TryCrossing(std::int32_t Index)
 {
 	Agent& A = Agents[Index];
+	if (A.Bridge != NoIndex)
+	{
+		// Over it, back where it came from, shut out, or caught on something for far too long.
+		const SpecialLink& Way = Now.Map->Special(A.Bridge);
+		const Vec2 Over = Way.To.Flat() - Way.From.Flat();
+		const float Along = (A.Position.Flat() - Way.From.Flat()).Dot(Over.Unit());
+		if (Along > Over.Length() - 5 || Along < -50 || Now.Map->GetLink(A.Bridge).Cost == Unreachable || Time > A.GiveUp)
+		{
+			A.Bridge = NoIndex;
+			A.Cell = NoIndex;
+			A.NextLook = 0;
+		}
+		return;
+	}
 	if (A.State == AgentState::Crossing)
 	{
-		const bool bThere = A.Kind == LinkKind::Bridge && FlatDistance(A.Position, A.Landing) < 25;
-		if (bThere || Time > A.GiveUp)
+		const CrossingItem* Item = Crossings.Find(A.Using);
+		const std::int32_t Cell = Item ? Now.Map->Locate(A.Landing, 150, 250) : NoIndex;
+		if (Cell != NoIndex)
+		{
+			FindLanding(A, A.Landing, Cell, A.Landing); // Someone may have stepped there meanwhile.
+		}
+		if (Time > A.GiveUp)
 		{
 			EndCrossing(A);
 		}
 		return;
 	}
-	if (A.Special == NoIndex || A.bHeld || Now.Map->GetLink(A.Special).Cost == Unreachable)
+	if (A.Special == NoIndex || A.Cell == NoIndex || A.Goal == NoIndex || A.bHeld || A.bLent || Now.Map->GetLink(A.Special).Cost == Unreachable)
 	{
 		return;
 	}
 	const SpecialLink& Way = Now.Map->Special(A.Special);
-	const float Distance = FlatDistance(A.Position, Way.From);
-	CrossingItem* Item = Way.Owner == NoIndex ? nullptr : &Crossings[Way.Owner];
-	if (Distance > (Item ? 30.f : 60.f) || (Item && Item->Users >= std::max(Item->Shape.MaxUsers, 1)))
+	if (Way.Owner == NoIndex)
+	{
+		TryBridge(Index);
+		return;
+	}
+	CrossingItem& Item = Crossings[Way.Owner];
+	if (FlatDistance(A.Position, Way.From) > 30)
+	{
+		A.WaitsSince = -1;
+		return;
+	}
+	if (Item.Users >= std::max(Item.Shape.MaxUsers, 1))
 	{
 		return;
 	}
+	Vec3 Landing;
+	if (!FindLanding(A, Way.To, Now.Map->GetLink(A.Special).To, Landing))
+	{
+		const Goal& G = Goals[A.Goal];
+		const float Enough = FirstRing(G) + 60;
+		if (FlatDistance(Way.To, G.Position) < Enough && CanReach(A, G, Enough))
+		{
+			A.State = AgentState::InReach; // Its goal blocks the only place to land, right in front of it.
+			return;
+		}
+		A.WaitsSince = A.WaitsSince < 0 ? Time : A.WaitsSince;
+		const bool bGoal = [&]
+		{
+			for (std::int32_t I = 0; I < Goals.SlotCount(); ++I)
+			{
+				if (Goals.InUse(I) && FlatDistance(Goals[I].Position, Way.To) < Goals[I].Radius + A.Radius && std::fabs(Goals[I].Position.Z - Way.To.Z) < BodyHeight)
+				{
+					return true;
+				}
+			}
+			return false;
+		}();
+		if (bGoal || Time - A.WaitsSince < 2)
+		{
+			return;
+		}
+	}
 	A.State = AgentState::Crossing;
-	A.Landing = Way.To;
-	A.Kind = Now.Map->GetLink(A.Special).Kind;
+	A.Landing = Landing;
 	A.GiveUp = Time + Config.CrossingTimeout;
 	A.Special = NoIndex;
+	A.WaitsSince = -1;
 	A.bEngaged = false;
-	A.Aim = Way.To;
-	if (Item)
+	A.Aim = Landing;
+	++Item.Users;
+	A.Using = Crossings.IdOf(Way.Owner);
+	Starts.push_back({Agents.IdOf(Index), A.Using, Item.Shape.Kind, A.Position, Landing});
+}
+
+/** Steps onto a bridge once it stands right in front of it. */
+void Horde::TryBridge(std::int32_t Index)
+{
+	Agent& A = Agents[Index];
+	const SpecialLink& Way = Now.Map->Special(A.Special);
+	const Vec2 Along = (Way.To.Flat() - Way.From.Flat()).Unit(), Off = A.Position.Flat() - Way.From.Flat();
+	if (Off.Dot(Along) < -40 || std::fabs(Off.Cross(Along)) > std::max(3.f, Way.Width / 2 - A.Radius))
 	{
-		++Item->Users;
-		A.Using = Crossings.IdOf(Way.Owner);
-		Starts.push_back({Agents.IdOf(Index), A.Using, A.Kind, A.Position, A.Landing});
+		return;
 	}
+	A.Bridge = A.Special;
+	A.Special = NoIndex;
+	A.bEngaged = false;
+	A.bArriving = false;
+	A.State = AgentState::Travelling;
+	A.GiveUp = Time + Config.CrossingTimeout;
+	A.Cell = Now.Map->GetLink(A.Bridge).To;
+	A.Aim = {Way.To.X + Along.X * 60, Way.To.Y + Along.Y * 60, Way.To.Z};
 }
 
 void Horde::EndCrossing(Agent& A)
@@ -1166,13 +1451,13 @@ void Horde::SortBodies(float Dt)
 			const std::uint32_t Left = Field == NoIndex ? Unreachable : Now.Fields->Length(Field, A.Cell);
 			if (A.bEngaged)
 			{
-				A.Remaining = FlatDistance(A.Position, Goals[A.Goal].Anchor);
+				A.Remaining = FlatDistance(A.Position, Goals[A.Goal].Centre);
 			}
 			else if (Left != Unreachable)
 			{
-				A.Remaining = float(Left) / CostPerCm;
+				A.Remaining = float(Left) / CostPerCm + (A.Bridge != NoIndex ? FlatDistance(A.Position, Map.Special(A.Bridge).To) : 0);
 				const std::int32_t L = Now.Fields->NextLink(Field, A.Cell);
-				if (L != NoIndex && !Map.IsSpecial(L) && Map.GetLink(L).Cost != Unreachable)
+				if (A.Bridge == NoIndex && L != NoIndex && !Map.IsSpecial(L) && Map.GetLink(L).Cost != Unreachable)
 				{
 					// How far it is along the link, so that agents in the same cell are ordered too.
 					const Vec2 Step = Map.Position(Map.GetLink(L).To).Flat() - Map.Position(A.Cell).Flat();
@@ -1184,7 +1469,7 @@ void Horde::SortBodies(float Dt)
 		}
 		const float Headway = A.Moving.Dot((A.Aim.Flat() - A.Position.Flat()).Unit()) / std::max(A.MaxSpeed, 1.f);
 		A.Progress += (Headway - A.Progress) * (1 - std::exp(-Dt));
-		if (A.bHeld)
+		if (A.bHeld || A.bLent)
 		{
 			A.Rank = -2000;
 		}
@@ -1193,9 +1478,10 @@ void Horde::SortBodies(float Dt)
 			A.Rank = -1000;
 		}
 		const std::int32_t Bucket = BodyGrid.Index(BodyGrid.Column(A.Position.X), BodyGrid.Row(A.Position.Y));
-		A.Room = A.Cell == NoIndex ? 0 : Map.WallDistance(A.Inside, 150);
-		Bodies[--BodyStart[Bucket]] = {A.Position, A.bHeld ? Vec2{} : A.Moving, A.bHeld ? Vec2{} : A.Want, A.Radius, A.Rank, A.Room, I,
-			A.Progress > Stuck || A.bQueues || A.bHeld || A.State == AgentState::InReach};
+		const bool bStill = A.bHeld && !A.bLent;
+		A.Room = A.Bridge != NoIndex ? Huge : A.Cell == NoIndex ? 0 : Map.WallDistance(A.Inside, 150);
+		Bodies[--BodyStart[Bucket]] = {A.Position, bStill ? Vec2{} : A.Moving, A.bHeld ? Vec2{} : A.Want, A.Radius, A.Rank, A.Room, I,
+			A.Progress > Stuck || A.bQueues || A.bHeld || A.bLent || A.State == AgentState::InReach || A.State == AgentState::OutOfReach};
 	}
 }
 
@@ -1211,15 +1497,26 @@ Vec2 Horde::Steer(std::int32_t Index, float Dt)
 	}
 	if (A.State == AgentState::Crossing)
 	{
-		return A.Kind == LinkKind::Bridge && !A.bHeld ? (A.Landing.Flat() - P).Unit() * std::min(A.MaxSpeed, FlatDistance(A.Position, A.Landing) / Dt) : Vec2{};
+		return {};
 	}
-	if (A.bEngaged)
+	if (A.bEngaged || A.bAtEnd)
 	{
-		const Vec2 Spot = PlaceTarget(A);
-		A.Aim = {Spot.X, Spot.Y, A.Position.Z};
-		const float Enough = Config.SurroundDistance + (A.State == AgentState::InReach ? 60.f : 25.f);
-		const bool bInFront = A.Place == NoIndex || Goals[A.Goal].Places[A.Place].Ring == 0;
-		A.State = bInFront && FlatDistance(A.Position, Goals[A.Goal].Anchor) < Enough ? AgentState::InReach : AgentState::Engaging;
+		const Goal& G = Goals[A.Goal];
+		const float Enough = FirstRing(G) + (A.State == AgentState::InReach ? 60.f : 25.f);
+		if (A.bEngaged)
+		{
+			const Vec2 To = PlaceTarget(A);
+			A.Aim = {To.X, To.Y, A.Position.Z};
+			const bool bInFront = A.Place == NoIndex || G.Places[A.Place].Ring == 0;
+			A.State = !bInFront || FlatDistance(A.Position, G.Centre) >= Enough ? AgentState::Engaging
+				: CanReach(A, G, Enough) ? AgentState::InReach : AgentState::OutOfReach;
+		}
+		else
+		{
+			// The edge between them may be a wall or that of a crate. A goal that stands higher or lower is not behind a wall.
+			const bool bLedge = std::fabs(G.Position.Z - A.Position.Z) > 40;
+			A.State = A.Remaining >= 250 ? AgentState::Travelling : bLedge && CanReach(A, G, Enough) ? AgentState::InReach : AgentState::OutOfReach;
+		}
 	}
 	if (A.bHeld)
 	{
@@ -1227,28 +1524,42 @@ Vec2 Horde::Steer(std::int32_t Index, float Dt)
 	}
 
 	// Too far off the surface to know where the walls are, it goes back first.
+	const float StepTime = std::max(Dt, A.Interval);
 	const float Off = FlatDistance(A.Position, A.Inside);
 	const bool bOutside = Off > Map.EdgeTolerance();
 	const Vec2 Target = bOutside ? Map.Position(A.Cell).Flat() : A.Aim.Flat();
 	const bool bStop = bOutside || A.bArriving || A.bEngaged;
-	const bool bMoves = bOutside || A.State == AgentState::Travelling || A.State == AgentState::Engaging || A.State == AgentState::InReach;
+	const bool bMoves = bOutside || (A.State != AgentState::Idle && A.State != AgentState::NoRoute);
 	const float Distance = (Target - P).Length();
-	const float Speed = !bMoves || Distance < 1 ? 0 : bStop ? std::min(A.MaxSpeed, Distance / std::max(0.2f, Dt)) : A.MaxSpeed;
+	const float Speed = !bMoves || Distance < 1 ? 0 : std::min(A.MaxSpeed, Distance / (bStop ? std::max(0.2f, StepTime) : StepTime));
 	const Vec2 Ahead = (Target - P).Unit() * (Time < A.BackUntil && !bOutside ? -1.f : 1.f);
 
 	// Walls. No velocity within these limits reaches one before the next tick, and none is run into at speed.
-	const float WallTime = std::max(0.12f, Dt);
-	WallLimits.clear();
-	Map.VisitObstacles(A.Position, A.Radius, A.MaxSpeed * WallTime, Off, [&](Vec2 Normal, float ToWall, bool bCorner)
+	const float WallTime = std::max(0.12f, StepTime);
+	const auto AddWall = [&](Vec2 Normal, float ToWall, bool bCorner)
 	{
 		const float Gap = ToWall - A.Radius;
-		WallLimits.push_back({Normal, Gap / (Gap < 0 ? 0.3f : bCorner ? Dt : WallTime)});
-	});
+		WallLimits.push_back({Normal, Gap / (Gap < 0 ? 0.3f : bCorner ? StepTime : WallTime)});
+	};
+	WallLimits.clear();
+	if (A.Bridge != NoIndex)
+	{
+		// There is no surface here, only as much room as the gate is wide.
+		const SpecialLink& Way = Map.Special(A.Bridge);
+		const Vec2 Left = (Way.To.Flat() - Way.From.Flat()).Unit().Left();
+		const float Aside = (P - Way.From.Flat()).Dot(Left);
+		AddWall(Left, Way.Width / 2 - Aside, false);
+		AddWall(Left * -1, Way.Width / 2 + Aside, false);
+	}
+	else
+	{
+		Map.VisitObstacles(A.Position, A.Radius, A.MaxSpeed * WallTime, Off, AddWall);
+	}
 
 	// Other agents. Those with right of way are followed, passed or made room for; the rest will do the same for us.
 	BodyLimits.clear();
 	bool bQueue = false;
-	const float SettleTime = std::max(0.3f, 2 * Dt);
+	const float SettleTime = std::max(0.3f, 2 * StepTime);
 	const float Reach = A.Radius * 2 + 0.3f * A.MaxSpeed;
 	for (std::int32_t R = BodyGrid.Row(P.Y - Reach); R <= BodyGrid.Row(P.Y + Reach); ++R)
 	{
@@ -1259,7 +1570,7 @@ Vec2 Horde::Steer(std::int32_t Index, float Dt)
 			const Body& B = Bodies[I];
 			const Vec2 D = B.P.Flat() - P;
 			const float LengthSq = D.LengthSq();
-			if (B.Index == Index || LengthSq > Reach * Reach || std::fabs(B.P.Z - A.Position.Z) > 150)
+			if (B.Index == Index || LengthSq > Reach * Reach || std::fabs(B.P.Z - A.Position.Z) > BodyHeight)
 			{
 				continue;
 			}
@@ -1281,7 +1592,7 @@ Vec2 Horde::Steer(std::int32_t Index, float Dt)
 			}
 			else
 			{
-				BodyLimits.push_back({Normal, std::max(0.f, Moving) + std::max(0.f, Gap) / 0.1f});
+				BodyLimits.push_back({Normal, std::max(0.f, Moving) + std::max(0.f, Gap) / std::max(0.1f, StepTime)});
 			}
 		}
 	}
@@ -1296,10 +1607,17 @@ Vec2 Horde::Steer(std::int32_t Index, float Dt)
 	};
 
 	A.Want = Slide(Ahead * Speed);
+	// Made to give way, it needs those behind it to do the same.
+	Vec2 Retreat;
+	for (const Limit& L : BodyLimits)
+	{
+		Retreat = Retreat - L.Normal * std::max(0.f, Retreat.Dot(L.Normal) - std::min(L.Most, 0.f));
+	}
+	A.Want = Retreat.Length() > 20 ? Slide(Retreat) : A.Want;
 
 	// Several can wedge each other so that none can go first. Then some step back, further each time it did not help.
 	A.bQueues = bQueue;
-	A.Waiting = bQueue || A.Progress > Stuck || Speed < 0.3f * A.MaxSpeed ? 0 : A.Waiting + Dt;
+	A.Waiting = bQueue || A.bLent || A.Progress > Stuck || Speed < 0.3f * A.MaxSpeed ? 0 : A.Waiting + Dt;
 	A.Back = A.Waiting == 0 ? 0.3f : A.Back;
 	if (A.Waiting > 3 && Chance(Index, A.Waiting) < 0.3f)
 	{
@@ -1310,6 +1628,18 @@ Vec2 Horde::Steer(std::int32_t Index, float Dt)
 	if (A.Back == LongestBack)
 	{
 		BodyLimits.clear(); // Not even that helps. Whoever is in the way gets pushed.
+	}
+	// Goals are players: never walked into, let alone pushed.
+	for (std::int32_t I = 0; I < Goals.SlotCount(); ++I)
+	{
+		const Goal& G = Goals[I];
+		const Vec2 D = G.Position.Flat() - P;
+		const float Near = A.Radius + G.Radius, LengthSq = D.LengthSq();
+		if (Goals.InUse(I) && G.Radius > 0 && LengthSq < (Near + Reach) * (Near + Reach) && std::fabs(G.Position.Z - A.Position.Z) < BodyHeight)
+		{
+			const float Length = std::sqrt(LengthSq);
+			BodyLimits.push_back({Length > 0.1f ? D * (1 / Length) : Vec2{1, 0}, (Length - Near - Config.AgentGap) / SettleTime});
+		}
 	}
 
 	// Of several directions, the one that makes most headway without running into someone with right of way.
@@ -1337,7 +1667,7 @@ Vec2 Horde::Steer(std::int32_t Index, float Dt)
 	{
 		V = V - L.Normal * (0.7f * std::max(0.f, V.Dot(L.Normal) - L.Most));
 	}
-	V = bOutside ? V : A.Wish + (V - A.Wish) * (1 - std::exp(-Dt / 0.08f));
+	V = bOutside ? V : A.Wish + (V - A.Wish) * (1 - std::exp(-Dt / 0.04f));
 
 	// Away from walls that are too close, then never into any.
 	for (const Limit& L : WallLimits)
